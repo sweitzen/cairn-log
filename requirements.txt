@@ -1,0 +1,16 @@
+# cairn-log Python dependencies (Python 3.10+)
+# Install with: pip install -r requirements.txt
+
+# --- Core GPX parsing & image/EXIF processing (check_alignment.py, export_units.py) ---
+gpxpy>=1.6.0
+Pillow>=10.0.0
+pillow-heif>=0.16.0        # Optional: enables reading .heic / .heif phone photos
+
+# --- Excel workbook generation (gpx_to_excel.py) ---
+openpyxl>=3.1.0
+
+# --- Google Drive upload & Google Sheets conversion (gpx_to_excel.py) ---
+# Optional if you only run gpx_to_excel.py with --local-only
+google-api-python-client>=2.100.0
+google-auth-httplib2>=0.2.0
+google-auth-oauthlib>=1.2.0
