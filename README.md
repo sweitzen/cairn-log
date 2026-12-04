@@ -22,6 +22,7 @@ A local Python pipeline that turns raw multi-day hiking photos, videos, and GPX 
 ```text
 cairn-log/
 ├── README.md
+├── requirements.txt                                 # Python package dependencies
 ├── check_alignment.py                               # Read-only EXIF vs. GPX diagnostic
 ├── export_units.py                                  # Story-unit exporter, sheets & manifest
 ├── gpx_to_excel.py                                  # GPX -> Excel & Google Sheets converter
@@ -62,18 +63,22 @@ Google Drive -> <sheet_title>                        # Native multi-tab Google S
 
 ## Requirements & Setup
 
-Requires **Python 3.10+**. Install dependencies in your virtual environment (or PyCharm terminal):
+Requires **Python 3.10+**. Install all dependencies in your virtual environment (or PyCharm terminal) from `requirements.txt`:
 
 ```bash
-# Core local tools (alignment check, story-unit export, local Excel build)
-pip install gpxpy pillow pillow-heif openpyxl
-
-# Additional packages for Google Drive upload & Google Sheets conversion
-pip install google-api-python-client google-auth-httplib2 google-auth-oauthlib
+pip install -r requirements.txt
 ```
 
+If you only plan to run the local tools (skipping Google Drive upload / Google Sheets conversion), you can install just the core packages instead:
+
+```bash
+pip install gpxpy Pillow pillow-heif openpyxl
+```
+
+Dependencies listed in `requirements.txt`:
+
 - `gpxpy` — Parses GPX tracks, timestamps, elevations, and embedded waypoints.
-- `pillow` — Reads photo EXIF metadata and renders contact sheets.
+- `Pillow` — Reads photo EXIF metadata and renders contact sheets.
 - `pillow-heif` — Optional; enables reading `.heic` / `.heif` images if present.
 - `openpyxl` — Generates formatted multi-sheet `.xlsx` workbooks (`gpx_to_excel.py`).
 - `google-api-python-client`, `google-auth-httplib2`, `google-auth-oauthlib` — Optional; required only when uploading/converting to Google Sheets (`--local-only` works without them).
