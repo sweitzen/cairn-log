@@ -1,8 +1,8 @@
 # cairn-log
 
-A local Python pipeline that turns raw multi-day hiking photos, videos, and GPX tracks into organized, Facebook-ready **story units** (≤ 24 items per subfolder), complete with numbered contact sheets, a telemetry-rich Markdown manifest, and an AI-friendly Excel / Google Sheets GPX workbook for visual analysis and narrative drafting with an LLM.
+A local Python pipeline that turns raw multi-day hiking photos, videos, and GPX tracks into organized, Facebook-ready **story units** (≤ 24 items per subfolder), complete with numbered contact sheets, a telemetry-rich Markdown manifest, an AI-friendly Excel / Google Sheets GPX workbook, and lossless EXIF/IPTC/XMP/QuickTime metadata tagging for Windows File Explorer, Google Photos, and Lightroom.
 
-`cairn-log` is **strictly non-destructive**: your original files in `data/photos/` and `data/gpx/` are never moved, renamed, or modified. All sorted subfolders, review artifacts, and spreadsheets are written under `output/`.
+`cairn-log` is **strictly non-destructive**: your original files in `data/photos/`, `data/gpx/`, and `data/descriptions/` are never moved, renamed, or modified. All sorted subfolders, review artifacts, spreadsheets, and tagged media copies are written under `output/`.
 
 ---
 
@@ -11,7 +11,8 @@ A local Python pipeline that turns raw multi-day hiking photos, videos, and GPX 
 1. **Pre-flight alignment check (`check_alignment.py`):** Verifies that your photo EXIF timestamps, timezone offsets, and GPS coordinates match your GPX tracks across all trip days—catching clock drift, DST mismatches, camera quirks, or GPX recording gaps before exporting.
 2. **GPX-to-spreadsheet conversion (`gpx_to_excel.py`):** Converts verbose raw GPX XML files into a flat, multi-tab Excel workbook (`output/gpx_tracks.xlsx`) and optionally uploads/converts it directly into a native **Google Sheet** in your Google Drive so Gemini and notebook sources can read every trackpoint, mileage marker, and smoothed elevation metric cleanly.
 3. **Deterministic story-unit export (`export_units.py`):** Handles the exact geospatial math—reading raw EXIF metadata, interpolating positions along your GPX tracks, smoothing elevation noise, partitioning each day into natural ≤ 24-item story units via dynamic programming, copying raw media into subfolders, and rendering numbered contact sheets plus a day-level `manifest.md`.
-4. **Visual synthesis & storytelling (LLM):** You upload one day's lightweight `_review/` folder (`manifest.md` + a handful of contact sheets)—optionally alongside the converted Google Sheet as a notebook source—into an AI chat (such as Gemini) to identify landmarks, describe what you are looking at across frames, and draft Facebook story posts backed by exact trail mileage and elevation change from the start of the day.
+4. **Visual synthesis & storytelling (LLM):** You upload one day's lightweight `_review/` folder (`manifest.md` + a handful of contact sheets)—optionally alongside the converted Google Sheet as a notebook source—into an AI chat (such as Gemini) to identify landmarks, draft story-unit narratives and per-photo captions, and save your verified/edited Markdown files into `data/descriptions/`.
+5. **Lossless metadata tagging (`media_metadata_tagger.py`):** Parses each Markdown file in `data/descriptions/`, validates exact file counts and 1-to-1 filenames, and losslessly embeds the unit title, frontmatter tags, and per-item descriptions into the exported photos, screenshots, and `.mp4` clips under `output/` using **ExifTool**.
 
 ---
 
@@ -26,11 +27,16 @@ cairn-log/
 ├── check_alignment.py                               # Read-only EXIF vs. GPX diagnostic
 ├── export_units.py                                  # Story-unit exporter, sheets & manifest
 ├── gpx_to_excel.py                                  # GPX -> Excel & Google Sheets converter
+├── media_metadata_tagger.py                         # Description parser, validator & ExifTool tagger
 ├── credentials/                                     # Optional (keep in .gitignore!)
 │   ├── client_secret.json                           # One-time OAuth Desktop JSON from Google Cloud
 │   └── token.json                                   # Auto-generated & refreshed after first sign-in
 └── data/
     ├── waypoints.csv                                # Optional: named route landmarks
+    ├── descriptions/                                # Human-edited story-unit Markdown files
+    │   ├── day_1_unit_1_descriptions.md             # Flat or nested; matched via frontmatter unit/date
+    │   ├── day_1_unit_2_descriptions.md
+    │   └── ...
     ├── gpx/
     │   ├── onx-20261122-hermit-rest-th-to-santa-maria-spring.gpx
     │   ├── onx-20261123-santa-maria-spring-to-hermit-creek-camp.gpx
@@ -52,7 +58,7 @@ output/
     │   ├── Day01_01_contact_sheet.jpg               # Numbered thumbnail grid matching manifest
     │   ├── Day01_02_contact_sheet.jpg
     │   └── Day01_03_contact_sheet.jpg
-    ├── Day01_01/                                    # Story unit 1 (copied photos & .mp4 videos)
+    ├── Day01_01/                                    # Story unit 1 (copied & tagged photos/videos)
     ├── Day01_02/                                    # Story unit 2
     └── Day01_03/                                    # Story unit 3
 
@@ -63,7 +69,7 @@ Google Drive -> <sheet_title>                        # Native multi-tab Google S
 
 ## Requirements & Setup
 
-Requires **Python 3.10+**. Install all dependencies in your virtual environment (or PyCharm terminal) from `requirements.txt`:
+Requires **Python 3.10+**. Install all Python dependencies in your virtual environment (or PyCharm terminal) from `requirements.txt`:
 
 ```bash
 pip install -r requirements.txt
@@ -82,6 +88,20 @@ Dependencies listed in `requirements.txt`:
 - `pillow-heif` — Optional; enables reading `.heic` / `.heif` images if present.
 - `openpyxl` — Generates formatted multi-sheet `.xlsx` workbooks (`gpx_to_excel.py`).
 - `google-api-python-client`, `google-auth-httplib2`, `google-auth-oauthlib` — Optional; required only when uploading/converting to Google Sheets (`--local-only` works without them).
+- `media_metadata_tagger.py` requires **Python standard library only** (it automatically uses `PyYAML` if installed, or falls back to its built-in YAML frontmatter parser) plus the standalone **ExifTool** executable below.
+
+### One-Time ExifTool Setup (For Media Metadata Tagging)
+
+`media_metadata_tagger.py` uses [ExifTool](https://exiftool.org/) to losslessly write EXIF, IPTC, XMP, and QuickTime/ItemList metadata across JPEGs, screenshots, and `.mp4` videos without re-compressing image pixels or video streams:
+
+1. Download the 64-bit Windows zip archive (e.g., `exiftool-13.65_64.zip`) from [https://exiftool.org/](https://exiftool.org/).
+2. Extract **both** `exiftool(-k).exe` and the companion **`exiftool_files`** folder into `C:\Tools\ExifTool\` (or `cairn-log/tools/`). Keep `exiftool_files` in the same folder as the `.exe`.
+3. Rename `exiftool(-k).exe` to **`exiftool.exe`**.
+4. *(Recommended)* Add `C:\Tools\ExifTool` to your Windows User `PATH` (*Start → Edit environment variables for your account → Path → Edit → New*), then restart PyCharm/terminal and verify with:
+   ```bash
+   exiftool -ver
+   ```
+   *(Even without editing `PATH`, `media_metadata_tagger.py` auto-checks `C:\Tools\ExifTool\exiftool.exe`, `tools/exiftool.exe`, `EXIFTOOL_PATH`, or an explicit `--exiftool` flag.)*
 
 ### One-Time Google Cloud Setup (For Google Sheets Upload)
 
@@ -89,8 +109,8 @@ To let `gpx_to_excel.py` upload and convert `output/gpx_tracks.xlsx` directly in
 
 1. Open [Google Cloud Console](https://console.cloud.google.com/) and create (or select) a personal project (e.g., `cairn-log`).
 2. Under **APIs & Services → Library**, enable the **Google Drive API**.
-3. Under **APIs & Services → OAuth consent screen**, choose **External** (leave in **Testing** mode—no app verification required) and add your Google email under **Test users**.
-4. Under **APIs & Services → Credentials → Create Credentials → OAuth client ID**, select **Desktop app**, and download the JSON file.
+3. Under **APIs & Services → OAuth consent screen** (or **Google Auth Platform → Audience**), choose **External** and either leave in **Testing** mode with your Google email added under **Test users**, or publish the app (no verification is required for the non-sensitive `drive.file` scope).
+4. Under **APIs & Services → Credentials → Create Credentials → OAuth client ID** (or **Google Auth Platform → Clients**), select **Desktop app**, and download the JSON file.
 5. Save the file as `credentials/client_secret.json` inside `cairn-log/`, and add `credentials/` to your `.gitignore`.
 6. On the first upload run, a browser window opens once to approve least-privilege `drive.file` access. The refreshable token is saved to `credentials/token.json` and renewed automatically on future runs.
 
@@ -129,7 +149,7 @@ python export_units.py --all
 python export_units.py --day 1 --no-copy
 ```
 
-> **Idempotent per-day re-runs:** Re-exporting a day automatically removes stale `DayXX_YY/` subfolders and `_review/` artifacts for **that day only** before regenerating them, leaving other exported days untouched.
+> **Idempotent per-day re-runs:** Re-exporting a day automatically removes stale `DayXX_YY/` subfolders and `_review/` artifacts for **that day only** before regenerating them, leaving other exported days untouched. If you re-export a day that was already tagged, simply re-run `media_metadata_tagger.py --day <N>` to reapply metadata from `data/descriptions/`.
 
 ### 3. Convert GPX Tracks to Excel & Google Sheets
 
@@ -154,6 +174,28 @@ python gpx_to_excel.py --force-new
 ```
 
 Additional CLI flags: `--gpx-dir`, `--output`, `--drive-folder-id` (for uploading into an existing Drive folder created outside this script), `--sheet-id` (to overwrite a specific Sheet ID in place), `--credentials`, and `--token`.
+
+### 4. Validate & Tag Exported Media From Markdown Descriptions
+
+```bash
+# Dry-run validation only (checks counts, filenames & length limits without ExifTool)
+python media_metadata_tagger.py --day 1 --dry-run
+
+# Tag all story units for a specific day or date and read back sample tags
+python media_metadata_tagger.py --day 1 --verify
+python media_metadata_tagger.py --day 2026-11-22 --verify
+
+# Tag one or more specific story units
+python media_metadata_tagger.py --unit Day01_01 Day01_02
+
+# Tag every description file under data/descriptions/
+python media_metadata_tagger.py --all
+
+# Fail if any caption exceeds 2,000 UTF-8 bytes (IPTC) or ## Story exceeds 2,200 chars (Instagram)
+python media_metadata_tagger.py --day 1 --strict
+```
+
+Additional CLI flags: `--descriptions-dir`, `--output-dir`, and `--exiftool` (explicit path to `exiftool.exe`).
 
 ---
 
@@ -228,6 +270,59 @@ Converts every `.gpx` file in `data/gpx/` into a clean, multi-sheet Excel workbo
 
 ---
 
+### `media_metadata_tagger.py` — Description Parser, Validator & Lossless Media Tagger
+Reads one human-edited Markdown file per story unit from `data/descriptions/` and losslessly injects each item's description, unit title, and tags into the exported copies under `output/` via a single batched ExifTool `-json=` call per unit.
+
+#### 1. Story-Unit Markdown Schema
+Each `.md` file uses YAML frontmatter followed by `## Story` (overall post narrative—**not** written to individual media files) and `## Media` (1-to-1 per-file captions). Files can be named freely (e.g., `Day01_03.md` or `day_1_unit_3_descriptions.md`) and stored flat or in subfolders under `data/descriptions/`; routing uses the frontmatter `unit` and `date` fields:
+
+```markdown
+---
+unit: Day01_03
+date: 2026-11-22
+title: "Dripping Springs Junction, Sunset Alpenglow & Nightfall at Santa Maria Spring"
+location: "Dripping Springs Junction to Santa Maria Spring, Hermit Trail, Grand Canyon National Park"
+trail_mile: "1.79–2.37 mi"
+elevation_ft: "5,108 -> 4,856 ft (net -1,722 ft)"
+time: "5:14 PM – 7:50 PM MST (2h 36m)"
+expected_count: 19
+tags:
+- Grand Canyon
+- Hermit Trail
+- Dripping Springs
+- Santa Maria Spring
+- Day01_03
+---
+
+## Story
+
+Overall Facebook/Instagram story narrative for this unit...
+
+## Media
+
+- **#01** (`20261122_171441.jpg`): Caption for this exact filename.
+- **#02** (`20261122_171449.jpg`): Caption for this exact filename.
+```
+
+> **Note on `time`:** Frontmatter `time` (along with `location`, `trail_mile`, and `elevation_ft`) is parsed onto `StoryUnitDescription` for reporting and future publishing tools; it never overwrites individual files' EXIF capture timestamps (`DateTimeOriginal`).
+
+#### 2. Filename-First Matching & Fail-Fast Pre-Flight Validation
+Before ExifTool modifies a single file in a story unit, `validate_unit()` enforces:
+- **Strict filename matching (order-independent):** Every `## Media` line is matched to disk strictly by its filename (`entry.filename.lower()`), never by Markdown bullet order, directory sort order, or `#NN` index numbers.
+- **Exact count & 1-to-1 alignment:** Confirms the target `output/<date>/<unit>/` folder exists, item counts match across `expected_count`, `## Media`, and actual folder files, and there are no duplicates, missing files, extra untagged media files, or blank descriptions. Any error skips the entire unit with zero files modified.
+- **Length checks:** Warns above 1,000 characters per photo/video (Google Photos UI comfort zone); warns (or errors with `--strict`) above 2,000 UTF-8 bytes per photo/video (IPTC `Caption-Abstract` limit) or above 2,200 characters for `## Story` (Instagram post caption limit).
+
+#### 3. Cross-App Metadata Mapping
+Executes ExifTool in UTF-8 batch mode with `-overwrite_original -P` (keeping folders clean and preserving original file modification timestamps):
+- **JPEG (`.jpg`, `.jpeg`, including `*_GPS Status.jpg` screenshots):** Writes description to `XMP-dc:Description`, `IPTC:Caption-Abstract`, `EXIF:ImageDescription`, `EXIF:XPComment`, and `EXIF:XPSubject`; unit title to `XMP-dc:Title`, `IPTC:ObjectName`, and `EXIF:XPTitle`; tags to `XMP-dc:Subject`, `IPTC:Keywords`, and `EXIF:XPKeywords` (semicolon-delimited for Windows); plus `IPTC:CodedCharacterSet=UTF8`. *(Note: Legacy `IPTC:ObjectName` truncates at 64 bytes with a harmless minor warning for longer titles, while the full untruncated title is preserved in `XMP-dc:Title` and `EXIF:XPTitle`.)*
+- **MP4 / MOV / M4V videos:** Writes description to `XMP-dc:Description`, `QuickTime:Description`, `QuickTime:Comment`, `ItemList:Description`, and `ItemList:Comment`; unit title to `XMP-dc:Title`, `QuickTime:Title`, and `ItemList:Title`; tags to `XMP-dc:Subject` and `QuickTime:Keywords`.
+- **PNG / TIFF / HEIC / HEIF / WebP:** Writes format-appropriate XMP, EXIF, PNG, and IPTC equivalents.
+
+#### 4. Reusable Parser for Future Apps
+`StoryUnitDescription`, `MediaEntry`, and `parse_description_file()` are cleanly decoupled from ExifTool so future scripts (such as an Instagram, Facebook, or blog publisher) can import `media_metadata_tagger` directly to read each unit's frontmatter, `## Story` body, and `media_by_filename` lookup.
+
+---
+
 ## Optional: Named Waypoints (`data/waypoints.csv`)
 
 If you place a `data/waypoints.csv` file in `data/` (or if your GPX files include `<wpt>` tags), `export_units.py` automatically annotates every story unit in `manifest.md` with distances to the nearest named landmark at the unit's start and end.
@@ -250,7 +345,7 @@ Latitude,Longitude,Waypoint_Name
 | :--- | :--- | :--- |
 | `DEFAULT_DAYS` | `["1"]` | Day(s) exported when running `python export_units.py` with no flags (`None` = all days). |
 | `REVIEW_SUBDIR` | `"_review"` | Subfolder inside `output/<date>/` for contact sheets & `manifest.md` (`""` = day root). |
-| `AZ_TZ` | `UTC-7` | Local trip timezone (Arizona MST, no DST). Update in all three scripts for trips in other timezones. |
+| `AZ_TZ` | `UTC-7` | Local trip timezone (Arizona MST, no DST). Update in `check_alignment.py`, `export_units.py`, and `gpx_to_excel.py` for other timezones. |
 | `MAX_ITEMS_PER_UNIT` | `24` | Maximum photos + videos per story-unit subfolder. |
 | `MIN_UNIT_SIZE` | `6` | Standard minimum unit size. |
 | `LARGE_GAP_MIN` / `LARGE_GAP_MI` | `90.0` / `5.0` | Gap thresholds that permit smaller standalone units (`LARGE_GAP_MIN_UNIT_SIZE = 3`). |
@@ -268,13 +363,24 @@ Latitude,Longitude,Waypoint_Name
 | `MOVING_MIN_SPEED_MPH` / `MAX_MOVING_GAP_SEC` | `0.25` / `300.0` | Speed floor and max gap used to separate moving time from stationary rest. |
 | `MIN_GRADE_STEP_FT` / `MAX_ABS_GRADE_PCT` | `15.0` / `100.0` | Minimum step length for grade % reporting and outlier clamp ceiling. |
 
+### `media_metadata_tagger.py`
+
+| Constant | Default | Purpose |
+| :--- | :--- | :--- |
+| `DESCRIPTIONS_DIR` | `data/descriptions` | Root folder scanned recursively for story-unit `.md` files. |
+| `OUTPUT_ROOT` | `output` | Root folder containing exported `YYYY-MM-DD/DayXX_YY/` media subfolders. |
+| `EXIFTOOL_PATH` | `None` | Optional hardcoded path to `exiftool.exe` (`None` = auto-discover). |
+| `GOOGLE_PHOTOS_WARN_CHARS` | `1000` | Soft warning threshold for per-item captions (Google Photos UI comfort zone). |
+| `IPTC_MAX_BYTES` | `2000` | IPTC `Caption-Abstract` UTF-8 byte limit (warning, or error with `--strict`). |
+| `INSTAGRAM_STORY_MAX_CHARS` | `2200` | Instagram caption character limit for `## Story` (warning, or error with `--strict`). |
+
 ---
 
 ## Suggested LLM Review Prompt
 
 Once a day is exported, drag `manifest.md` and the day's `*_contact_sheet.jpg` files from `output/<YYYY-MM-DD>/_review/` into your AI chat (with your converted Google Sheet attached as a notebook source if desired) and use a prompt like:
 
-> Here are the contact sheets and `manifest.md` for Day X. For each story unit, describe where on trail we are, what we're looking at across the frames, our mileage and elevation change from the start of the day, and draft a Facebook post ready to pair with that subfolder.
+> Here are the contact sheets and `manifest.md` for Day X. For each story unit, describe where on trail we are, what we're looking at across the frames, our mileage and elevation change from the start of the day, and draft a Facebook post ready to pair with that subfolder—then generate one Markdown file per story unit matching `media_metadata_tagger.py`'s YAML frontmatter + `## Story` + `## Media` schema.
 
 ---
 
@@ -284,5 +390,5 @@ Once a day is exported, drag `manifest.md` and the day's `*_contact_sheet.jpg` f
 2. Update the local timezone (`AZ_TZ` / `DEFAULT_TZ_OFFSET_HOURS`) in `check_alignment.py`, `export_units.py`, and `gpx_to_excel.py` if the trip takes place outside Arizona MST (UTC-7).
 3. Run `python check_alignment.py` to confirm photo timestamps, camera clocks, and GPX tracks align cleanly (and pick the cleanest track if multiple GPX files exist for a day).
 4. Run `python gpx_to_excel.py --sheet-title "<Trip Name> GPX Tracks"` to generate the Excel workbook and upload/convert it into a Google Sheet for your notebook sources.
-5. Run `python export_units.py --all --dry-run` to inspect the proposed story units and verify any midnight-rollover reassignments.
-6. Run `python export_units.py --all` to generate the subfolders and `_review/` bundles.
+5. Run `python export_units.py --all --dry-run` to inspect the proposed story units and verify any midnight-rollover reassignments, then run `python export_units.py --all` to generate the subfolders and `_review/` bundles.
+6. Draft and edit your per-unit Markdown description files in `data/descriptions/`, validate them with `python media_metadata_tagger.py --all --dry-run`, and embed the metadata into `output/` with `python media_metadata_tagger.py --all --verify`.

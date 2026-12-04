@@ -14,3 +14,8 @@ openpyxl>=3.1.0
 google-api-python-client>=2.100.0
 google-auth-httplib2>=0.2.0
 google-auth-oauthlib>=1.2.0
+
+# --- Media metadata tagging (media_metadata_tagger.py) ---
+# Runs on Python stdlib only; PyYAML is optional for extended YAML frontmatter support.
+# Also requires the standalone ExifTool binary (https://exiftool.org/) on PATH or in C:\Tools\ExifTool\.
+PyYAML>=6.0                # Optional: full YAML parser (built-in fallback used if omitted)
