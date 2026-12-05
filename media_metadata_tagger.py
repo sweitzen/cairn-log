@@ -232,7 +232,7 @@ SECTION_HEADING_RE = re.compile(r"^##\s+(.+?)\s*$")
 MEDIA_ITEM_RE = re.compile(
     r"^\s*[-*]\s+"
     r"(?:(?:\*\*)?#(\d+)(?:\*\*)?\s*)?"
-    r"(?:\(\s*)?`?([^`:\n)]+?\.[A-Za-z0-9]{2,5})`?(?:\s*\))?"
+    r"(?:\(\s*)?`?([^`:\n]+?\.[A-Za-z0-9]{2,5})`?(?:\s*\))?"
     r"\s*[:—-]\s*(.*?)\s*$"
 )
 UNIT_DAY_RE = re.compile(r"^Day(\d+)_", re.IGNORECASE)
