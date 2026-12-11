@@ -97,6 +97,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "large_gap_bonus": 14.0,
     },
     "contact_sheet": {
+        "enabled": False,
         "cols": 4,
         "cell_img_w": 560,
         "cell_img_h": 420,
@@ -205,8 +206,9 @@ class StoryUnitsConfig:
 
 @dataclass(frozen=True)
 class ContactSheetConfig:
-    """Contact sheet grid layout and JPEG encoding parameters."""
+    """Contact sheet toggle, grid layout, and JPEG encoding parameters."""
 
+    enabled: bool
     cols: int
     cell_img_w: int
     cell_img_h: int
@@ -616,6 +618,7 @@ def load_config(config_path: Path | str | None = None) -> CairnConfig:
     if not (1 <= jpeg_q <= 95):
         raise ValueError("contact_sheet.jpeg_quality must be between 1 and 95.")
     sheet_cfg = ContactSheetConfig(
+        enabled=bool(cs_sec["enabled"]),
         cols=cols,
         cell_img_w=int(cs_sec["cell_img_w"]),
         cell_img_h=int(cs_sec["cell_img_h"]),

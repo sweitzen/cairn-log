@@ -134,6 +134,10 @@ story_units:
 # Contact Sheet Rendering (export_units.py)
 # -----------------------------------------------------------------------------
 contact_sheet:
+  # Disabled by default so export_units.py finishes in a fraction of a second
+  # when working directly from DayXX_YY/ folders. Override per run with
+  # --sheets or --no-sheets.
+  enabled: false
   cols: 4                        # Columns per sheet (4 cols x up to 6 rows = 24 tiles)
   cell_img_w: 560                # Inner thumbnail width (px)
   cell_img_h: 420                # Inner thumbnail height (px; 4:3 letterboxed frame)

@@ -106,9 +106,15 @@ Preview splits without writing any files::
 
     python export_units.py --all --dry-run
 
-Regenerate contact sheets and ``manifest.md`` only (skip copying raw media)::
+Override ``contact_sheet.enabled`` from ``config.yml`` for a single run::
+
+    python export_units.py --day 1 --sheets
+    python export_units.py --day 1 --no-sheets
+
+Regenerate ``manifest.md`` (and contact sheets if ``--sheets`` is set) without copying raw media::
 
     python export_units.py --day 1 --no-copy
+    python export_units.py --day 1 --no-copy --sheets
 """
 
 from __future__ import annotations
@@ -1091,6 +1097,7 @@ def write_day_manifest(
     reassigned_for_day: list[dict],
     manifest_path: Path,
     cfg: CairnConfig,
+    include_sheets: bool = False,
 ) -> None:
     """Write ``manifest.md`` summarizing the day and every story unit for LLM review."""
     tz_lbl = cfg.trip.tz_label
@@ -1129,14 +1136,24 @@ def write_day_manifest(
         )
 
     # Compact day-level overview table across all story units
-    lines.extend(
-        [
-            "",
-            "## Story Units Summary",
-            f"| Unit | Contact Sheet | Items | Phase | Time ({tz_lbl}) | Trail Mile | Ele (ft) | Net From Day Start | Split Before Unit |",
-            "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | ---: | :--- |",
-        ]
-    )
+    if include_sheets:
+        lines.extend(
+            [
+                "",
+                "## Story Units Summary",
+                f"| Unit | Contact Sheet | Items | Phase | Time ({tz_lbl}) | Trail Mile | Ele (ft) | Net From Day Start | Split Before Unit |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | ---: | :--- |",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "",
+                "## Story Units Summary",
+                f"| Unit | Items | Phase | Time ({tz_lbl}) | Trail Mile | Ele (ft) | Net From Day Start | Split Before Unit |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- | ---: | :--- |",
+            ]
+        )
 
     for u in unit_summaries:
         cnt = f"{u['n_photos']}p+{u['n_videos']}v" if u["n_videos"] else f"{u['n_photos']}p"
@@ -1153,10 +1170,16 @@ def write_day_manifest(
             else (f"{u['ele_start']:,.0f}" if u["ele_start"] is not None else "-")
         )
         net_s = f"{u['net_ele_end']:+,.0f} ft" if u["net_ele_end"] is not None else "-"
-        lines.append(
-            f"| **{u['unit_id']}** | `{u['contact_sheet_name']}` | {cnt} | {u['phase_str']} | "
-            f"{u['time_start']:%H:%M}–{u['time_end']:%H:%M} | {mile_s} | {ele_s} | {net_s} | {u['split_reason']} |"
-        )
+        if include_sheets:
+            lines.append(
+                f"| **{u['unit_id']}** | `{u['contact_sheet_name']}` | {cnt} | {u['phase_str']} | "
+                f"{u['time_start']:%H:%M}–{u['time_end']:%H:%M} | {mile_s} | {ele_s} | {net_s} | {u['split_reason']} |"
+            )
+        else:
+            lines.append(
+                f"| **{u['unit_id']}** | {cnt} | {u['phase_str']} | "
+                f"{u['time_start']:%H:%M}–{u['time_end']:%H:%M} | {mile_s} | {ele_s} | {net_s} | {u['split_reason']} |"
+            )
 
     lines.append("")
     lines.append(
@@ -1171,7 +1194,7 @@ def write_day_manifest(
                 "",
                 "---",
                 "",
-                f"## {u['unit_id']} (`{u['contact_sheet_name']}`)",
+                f"## {u['unit_id']} (`{u['contact_sheet_name']}`)" if include_sheets else f"## {u['unit_id']}",
                 "",
                 f"- **Items:** {u['n_photos']} photos, {u['n_videos']} videos"
                 + (f" (includes {u['n_gps_status']} `GPS Status` screenshot(s))" if u["n_gps_status"] else ""),
@@ -1360,9 +1383,11 @@ def export_day(
     cfg: CairnConfig | None = None,
     dry_run: bool = False,
     skip_copy: bool = False,
+    render_sheets: bool | None = None,
 ) -> None:
-    """Export one day's story-unit subfolders, day-level contact sheets, and manifest.md."""
+    """Export one day's story-unit subfolders, manifest.md, and optional contact sheets."""
     cfg = cfg or load_config()
+    do_sheets = cfg.contact_sheet.enabled if render_sheets is None else render_sheets
     day_num = day_plan["day_num"]
     date_str = day_plan["date_str"]
     units = day_plan["units"]
@@ -1377,16 +1402,16 @@ def export_day(
         f"\nDAY {day_num} ({date_str}) — {day_plan['gpx']['route_title']}\n"
         f"  Units      : {len(units)} story units ({total_items} items)\n"
         f"  Output dir : {day_out_dir}\n"
-        f"  Review dir : {review_dir}"
+        f"  Review dir : {review_dir} (contact sheets: {'ON' if do_sheets else 'OFF'})"
     )
 
     if dry_run:
         for u in units:
+            sheet_note = f" | sheet: {review_dir / u['contact_sheet_name']}" if do_sheets else ""
             print(
                 f"  [DRY-RUN] {u['unit_id']} -> {u['count']:2d} items | "
                 f"{u['time_start']:%H:%M}–{u['time_end']:%H:%M} | "
-                f"mi {u['mile_start']:.2f}–{u['mile_end']:.2f} | "
-                f"sheet: {review_dir / u['contact_sheet_name']}"
+                f"mi {u['mile_start']:.2f}–{u['mile_end']:.2f}{sheet_note}"
             )
         print(f"  [DRY-RUN] manifest -> {manifest_path}")
         return
@@ -1403,7 +1428,7 @@ def export_day(
 
     review_dir.mkdir(parents=True, exist_ok=True)
 
-    # Process every story unit: copy raw files (unless --no-copy) & build contact sheet
+    # Process every story unit: copy raw files (unless --no-copy) & optionally build contact sheet
     for u in units:
         unit_dir = day_out_dir / u["unit_id"]
         if not skip_copy:
@@ -1411,12 +1436,17 @@ def export_day(
             for it in u["items"]:
                 shutil.copy2(it["path"], unit_dir / it["filename"])
 
-        sheet_path = review_dir / u["contact_sheet_name"]
-        render_contact_sheet(u, sheet_path, cfg)
+        if do_sheets:
+            sheet_path = review_dir / u["contact_sheet_name"]
+            render_contact_sheet(u, sheet_path, cfg)
+            action = "sheet only" if skip_copy else f"copied {u['count']:2d} files + sheet"
+            target_disp = f" -> {sheet_path.name}"
+        else:
+            action = "manifest only" if skip_copy else f"copied {u['count']:2d} files"
+            target_disp = ""
 
-        action = "sheet only" if skip_copy else f"copied {u['count']:2d} files + sheet"
         print(
-            f"  [OK] {u['unit_id']} ({action}) -> {sheet_path.name}  "
+            f"  [OK] {u['unit_id']} ({action}){target_disp}  "
             f"[{u['time_start']:%H:%M}–{u['time_end']:%H:%M}, mi {u['mile_start']:.2f}–{u['mile_end']:.2f}]"
         )
 
@@ -1429,6 +1459,7 @@ def export_day(
         reassigned_for_day=day_plan["reassigned"],
         manifest_path=manifest_path,
         cfg=cfg,
+        include_sheets=do_sheets,
     )
     print(f"  [OK] manifest written -> {manifest_path}")
 
@@ -1462,7 +1493,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--no-copy",
         action="store_true",
-        help="Skip copying raw photos/videos; only regenerate contact sheets and manifest.md.",
+        help="Skip copying raw photos/videos; only regenerate manifest.md (and sheets if enabled).",
+    )
+    sheets_group = parser.add_mutually_exclusive_group()
+    sheets_group.add_argument(
+        "--sheets",
+        dest="sheets",
+        action="store_true",
+        default=None,
+        help="Generate contact sheets (overrides contact_sheet.enabled in config.yml).",
+    )
+    sheets_group.add_argument(
+        "--no-sheets",
+        dest="sheets",
+        action="store_false",
+        help="Skip generating contact sheets (overrides contact_sheet.enabled in config.yml).",
     )
     return parser.parse_args()
 
@@ -1471,12 +1516,13 @@ def main() -> None:
     """Entry point: load config, build the trip plan, filter target days, and export."""
     args = parse_args()
     cfg = load_config(args.config)
+    do_sheets = cfg.contact_sheet.enabled if args.sheets is None else args.sheets
 
     print("=" * 92)
     print(
         f"CAIRN-LOG :: STORY-UNIT EXPORTER  "
         f"(TZ={cfg.trip.tz_label}, HEIC={'ON' if HEIF_ENABLED else 'OFF'}, "
-        f"dry_run={args.dry_run}, no_copy={args.no_copy})"
+        f"sheets={'ON' if do_sheets else 'OFF'}, dry_run={args.dry_run}, no_copy={args.no_copy})"
     )
     print("=" * 92)
 
@@ -1493,7 +1539,13 @@ def main() -> None:
         return
 
     for dp in targets:
-        export_day(dp, cfg=cfg, dry_run=args.dry_run, skip_copy=args.no_copy)
+        export_day(
+            dp,
+            cfg=cfg,
+            dry_run=args.dry_run,
+            skip_copy=args.no_copy,
+            render_sheets=do_sheets,
+        )
 
     print("\nDone.")
 

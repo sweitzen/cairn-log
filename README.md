@@ -61,7 +61,7 @@ output/
 └── 2026-11-22/
     ├── _review/                                     # Day-level bundle (sheets, manifest & synced .md)
     │   ├── manifest.md                              # Day telemetry, unit stats & #01..#NN tables
-    │   ├── Day01_01_contact_sheet.jpg               # Numbered thumbnail grid matching manifest
+    │   ├── Day01_01_contact_sheet.jpg               # Optional thumbnail grid (--sheets / config.yml)
     │   ├── Day01_01_descriptions.md                 # Auto-synced copy from data/descriptions/
     │   ├── Day01_02_contact_sheet.jpg
     │   ├── Day01_02_descriptions.md
@@ -143,7 +143,7 @@ If `config.yml` is omitted or only defines the keys you want to override, `confi
 | **`media`** | `image_exts`, `video_exts` | `.jpg`/`.jpeg`/`.heic`/`.tif`/`.webp`/`.png`, `.mp4`/`.mov`/`.m4v` | `check_alignment.py`, `export_units.py`, `media_metadata_tagger.py` |
 | **`telemetry`** | `ele_smooth_window`, `ele_deadband_ft`, `off_site_threshold_mi`, `moving_min_speed_mph`, `max_moving_gap_sec`, `min_grade_step_ft`, `max_abs_grade_pct` | `5`, `12.0`, `1.0`, `0.25`, `300.0`, `15.0`, `100.0` | `export_units.py`, `gpx_to_excel.py` |
 | **`story_units`** | `max_items_per_unit`, `min_unit_size`, `large_gap_min_unit_size`, `large_gap_min`, `large_gap_mi`, `unit_base_cost`, `phase_change_bonus`, `large_gap_bonus` | `24`, `6`, `3`, `90.0`, `5.0`, `10.5`, `6.0`, `14.0` | `export_units.py` |
-| **`contact_sheet`** | `cols`, `cell_img_w`, `cell_img_h`, `jpeg_quality` | `4`, `560`, `420`, `88` | `export_units.py` |
+| **`contact_sheet`** | `enabled`, `cols`, `cell_img_w`, `cell_img_h`, `jpeg_quality` | `false`, `4`, `560`, `420`, `88` | `export_units.py` |
 | **`google_drive`** | `default_sheet_title`, `default_drive_folder` | `null`, `null` | `gpx_to_excel.py` |
 | **`tagging`** | `sync_to_review`, `google_photos_warn_chars`, `iptc_max_bytes`, `instagram_story_max_chars` | `true`, `1000`, `2000`, `2200` | `media_metadata_tagger.py` |
 | **`alignment`** | `outlier_threshold_ft`, `gpx_gap_warn_min`, `max_outliers_per_track` | `100.0`, `15.0`, `10` | `check_alignment.py` |
@@ -184,8 +184,15 @@ python export_units.py --day 2 3 4
 # Export all discovered trip days
 python export_units.py --all
 
-# Regenerate contact sheets and manifest.md only (skip copying raw photos/videos)
+# Generate contact sheets for a single run (contact_sheet.enabled defaults to false)
+python export_units.py --day 1 --sheets
+
+# Force-skip contact sheets even if contact_sheet.enabled is true in config.yml
+python export_units.py --day 1 --no-sheets
+
+# Regenerate manifest.md (and contact sheets if --sheets is set) without copying raw media
 python export_units.py --day 1 --no-copy
+python export_units.py --day 1 --no-copy --sheets
 ```
 
 > **Idempotent per-day re-runs:** Re-exporting a day automatically removes stale `DayXX_YY/` subfolders and `_review/` artifacts for **that day only** before regenerating them, leaving other exported days untouched. Because your master Markdown files live safely in `data/descriptions/`, simply re-run `media_metadata_tagger.py --day <N>` afterward to re-tag media and re-sync `DayXX_YY_descriptions.md` into `_review/`.
@@ -289,9 +296,9 @@ Instead of slicing blindly every 24 photos or using greedy top-down splits, `par
 - **Boundary Rewards:** Rewards splitting at large elapsed time gaps, significant trail distance (or off-track EXIF GPS movement), and `PRE → TRAIL` / `TRAIL → POST` transitions.
 - **Large-Gap Override:** Normal units have a floor of `story_units.min_unit_size`, but if a small set of `large_gap_min_unit_size`–5 items is isolated on both sides by a large gap (≥ `large_gap_min` or ≥ `large_gap_mi`)—such as a brief pre-dawn or late-night starlight shoot—it is preserved as its own standalone story unit.
 
-#### 5. Contact Sheets & Day Manifest
+#### 5. Day Manifest & Optional Contact Sheets
 All review artifacts for a day are collected in `output/<YYYY-MM-DD>/_review/`:
-- **Contact Sheets (`DayXX_YY_contact_sheet.jpg`):**
+- **Contact Sheets (`DayXX_YY_contact_sheet.jpg`, optional — disabled by default via `contact_sheet.enabled: false`; enable in `config.yml` or pass `--sheets`):**
   - 4-column grid of EXIF-oriented (`ImageOps.exif_transpose`) thumbnails on a dark slate background.
   - Preserves full aspect ratio (letterboxed rather than cropped) so vertical cliffs, panoramas, and `GPS Status` readouts stay intact.
   - Top banner summarizes unit ID, date, time span, item counts, phase, mileage, and elevation change.
