@@ -1,0 +1,174 @@
+# =============================================================================
+# cairn-log :: Central Project Configuration (config.yml)
+# =============================================================================
+# Single source of truth for trip settings, file paths, telemetry smoothing,
+# story-unit partitioning, contact sheet rendering, Google Drive sync, and
+# metadata tagging thresholds across all four cairn-log scripts:
+#   - check_alignment.py
+#   - export_units.py
+#   - gpx_to_excel.py
+#   - media_metadata_tagger.py
+#
+# Configuration Precedence (highest to lowest):
+#   1. Command-line flags (e.g., --day, --output, --sheet-title, --exiftool)
+#   2. Values in this file (or an alternate file passed via --config)
+#   3. Built-in defaults in config.py (used if a key or this file is omitted)
+#
+# Security Note:
+#   NEVER place API keys, passwords, or OAuth tokens in this file. Store only
+#   relative file paths to credentials/client_secret.json and token.json.
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+# Trip & Timezone Settings
+# -----------------------------------------------------------------------------
+trip:
+  # Local timezone for the trip. Accepts either:
+  #   - An IANA timezone name (recommended for DST-observing regions), e.g.:
+  #       "America/Phoenix"      (Arizona MST, UTC-7 year-round, no DST)
+  #       "America/Denver"       (Mountain Time, auto-handles MST/MDT)
+  #       "America/Los_Angeles"  (Pacific Time, auto-handles PST/PDT)
+  #     Note: On Windows, IANA names other than America/Phoenix require
+  #     `pip install tzdata` so Python's zoneinfo database is available.
+  #   - Or a fixed UTC offset string or number: "-07:00", "+02:00", or -7.
+  timezone: "America/Phoenix"
+
+  # Fallback fixed UTC offset (hours) used ONLY if an IANA lookup fails on
+  # Windows because the optional `tzdata` package is not installed.
+  timezone_fallback_offset_hours: -7
+
+  # Short timezone label shown in console reports, manifest.md, and Excel
+  # column headers (e.g., "MST", "MDT", "PST", or "Local").
+  # Set to null to derive automatically from the timezone.
+  timezone_label: "MST"
+
+  # Default day(s) exported when running `python export_units.py` with no
+  # --day or --all flags (convenient when pressing Run in PyCharm).
+  # Examples: ["1"], ["1", "2"], ["2026-11-22"], or null (export all days).
+  default_days:
+    - "1"
+
+
+# -----------------------------------------------------------------------------
+# Project File & Folder Paths (Relative to cairn-log/ Project Root)
+# -----------------------------------------------------------------------------
+paths:
+  # Read-only input directories (originals are never moved, renamed, or edited)
+  gpx_dir: "data/gpx"
+  photos_dir: "data/photos"
+  descriptions_dir: "data/descriptions"
+  waypoints_csv: "data/waypoints.csv"            # Optional named landmarks CSV
+
+  # Generated output destinations (100% disposable and regenerable)
+  output_dir: "output"
+  review_subdir: "_review"                       # Inside output/<date>/; "" = day root
+  output_xlsx: "output/gpx_tracks.xlsx"
+
+  # Google Drive OAuth 2.0 credential/token paths (keep credentials/ in .gitignore)
+  credentials_path: "credentials/client_secret.json"
+  token_path: "credentials/token.json"
+
+  # Optional explicit path to exiftool.exe. Leave null for automatic discovery
+  # (checks --exiftool, EXIFTOOL_PATH env var, PATH, tools/exiftool.exe, and
+  # C:\Tools\ExifTool\exiftool.exe).
+  exiftool_path: null
+
+
+# -----------------------------------------------------------------------------
+# Supported Media Extensions
+# -----------------------------------------------------------------------------
+media:
+  # Photo and screenshot extensions scanned across data/photos/ and output/
+  image_exts:
+    - ".jpg"
+    - ".jpeg"
+    - ".heic"
+    - ".heif"
+    - ".tif"
+    - ".tiff"
+    - ".webp"
+    - ".png"
+
+  # Video extensions scanned by export_units.py and tagged by media_metadata_tagger.py
+  video_exts:
+    - ".mp4"
+    - ".mov"
+    - ".m4v"
+
+
+# -----------------------------------------------------------------------------
+# Trail Telemetry, Elevation Smoothing & Pace Metrics
+# -----------------------------------------------------------------------------
+telemetry:
+  # Shared elevation smoothing (guarantees metric parity between export_units.py
+  # and gpx_to_excel.py)
+  ele_smooth_window: 5           # Centered rolling-average window (trackpoints)
+  ele_deadband_ft: 12.0          # Hysteresis deadband (ft) to suppress GPS chatter
+
+  # Off-site PRE/POST detection (export_units.py)
+  off_site_threshold_mi: 1.0     # Flag PRE/POST units >= this distance from GPX endpoint
+
+  # Moving vs. stationary rest classification & grade filtering (gpx_to_excel.py)
+  moving_min_speed_mph: 0.25     # Steps slower than this count as stationary rest
+  max_moving_gap_sec: 300.0      # Inter-point gaps > 5 min count as stopped/paused
+  min_grade_step_ft: 15.0        # Skip grade % on very short steps dominated by GPS noise
+  max_abs_grade_pct: 100.0       # Clamp extreme outlier grade % for readability
+
+
+# -----------------------------------------------------------------------------
+# Story-Unit Dynamic Programming (DP) Partitioning (export_units.py)
+# -----------------------------------------------------------------------------
+story_units:
+  max_items_per_unit: 24         # Hard cap per subfolder (photos + videos combined)
+  min_unit_size: 6               # Standard minimum unit size
+  large_gap_min_unit_size: 3     # Smaller floor allowed when isolated by a large gap
+  large_gap_min: 90.0            # Time gap (minutes) triggering the large-gap override
+  large_gap_mi: 5.0              # Off-track GPS jump (miles) triggering the override
+  unit_base_cost: 10.5           # Higher packs closer to 24; lower splits more readily
+  phase_change_bonus: 6.0        # Split reward on PRE->TRAIL or TRAIL->POST boundary
+  large_gap_bonus: 14.0          # Split reward across a >= large_gap_min / large_gap_mi gap
+
+
+# -----------------------------------------------------------------------------
+# Contact Sheet Rendering (export_units.py)
+# -----------------------------------------------------------------------------
+contact_sheet:
+  cols: 4                        # Columns per sheet (4 cols x up to 6 rows = 24 tiles)
+  cell_img_w: 560                # Inner thumbnail width (px)
+  cell_img_h: 420                # Inner thumbnail height (px; 4:3 letterboxed frame)
+  jpeg_quality: 88               # JPEG quality (1-95; balances crispness & upload size)
+
+
+# -----------------------------------------------------------------------------
+# Google Drive & Google Sheets Sync Defaults (gpx_to_excel.py)
+# -----------------------------------------------------------------------------
+google_drive:
+  # Default title for the uploaded Google Sheet (null = filename stem of output_xlsx)
+  default_sheet_title: null
+
+  # Default Google Drive folder name under My Drive (null = My Drive root)
+  default_drive_folder: null
+
+
+# -----------------------------------------------------------------------------
+# Media Metadata Tagging & Review Sync (media_metadata_tagger.py)
+# -----------------------------------------------------------------------------
+tagging:
+  # Automatically copy validated DayXX_YY_descriptions.md files into
+  # output/<YYYY-MM-DD>/_review/ alongside contact sheets and manifest.md
+  sync_to_review: true
+
+  # Character & UTF-8 byte validation thresholds
+  google_photos_warn_chars: 1000   # Soft warning above Google Photos caption comfort zone
+  iptc_max_bytes: 2000             # IPTC Caption-Abstract byte limit (error under --strict)
+  instagram_story_max_chars: 2200  # Instagram caption limit for ## Story (error under --strict)
+
+
+# -----------------------------------------------------------------------------
+# Pre-Flight Alignment Diagnostics (check_alignment.py)
+# -----------------------------------------------------------------------------
+alignment:
+  outlier_threshold_ft: 100.0    # Flag geotagged photos > this distance from GPX track
+  gpx_gap_warn_min: 15.0         # Flag GPX pauses/dropouts >= this duration (minutes)
+  max_outliers_per_track: 10     # Max outlier detail lines printed per track

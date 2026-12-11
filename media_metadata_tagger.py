@@ -5,11 +5,11 @@ cairn-log :: Story-Unit Description Parser, Validator & Lossless Media Tagger
 Purpose
 -------
 Reads human-edited, per-story-unit Markdown description files stored in
-``data/descriptions/`` and losslessly embeds each file's individual caption,
-unit title, and frontmatter tags into the exported copies inside ``output/``
-using **ExifTool**—then copies each validated Markdown file into the day's
-``output/<YYYY-MM-DD>/_review/`` bundle alongside ``manifest.md`` and the
-numbered contact sheets.
+``paths.descriptions_dir`` and losslessly embeds each file's individual caption,
+unit title, and frontmatter tags into the exported copies inside
+``paths.output_dir`` using **ExifTool**—then copies each validated Markdown file
+into the day's ``output/<YYYY-MM-DD>/_review/`` bundle alongside ``manifest.md``
+and the numbered contact sheets.
 
 This module is strictly non-destructive toward raw source data: original files
 in ``data/photos/``, ``data/gpx/``, and ``data/descriptions/`` are never moved,
@@ -17,6 +17,12 @@ renamed, or modified. Only the exported story-unit copies under
 ``output/<YYYY-MM-DD>/DayXX_YY/`` and synced review copies under
 ``output/<YYYY-MM-DD>/_review/`` are written (with original media modification
 timestamps preserved via ExifTool ``-P``).
+
+Configuration
+-------------
+Reads paths, ``review_subdir``, optional ``exiftool_path``, supported media
+extensions, length thresholds, and ``sync_to_review`` behavior from
+``config.yml`` via ``config.py`` (overridable via ``--config`` and CLI flags).
 
 Filename-First Matching Guarantee
 ---------------------------------
@@ -38,6 +44,8 @@ Directory Layout
 Expected master inputs (per-day subfolders recommended; flat layout also works)::
 
     cairn-log/
+    ├── config.yml
+    ├── config.py
     ├── media_metadata_tagger.py
     ├── data/
     │   └── descriptions/
@@ -65,7 +73,7 @@ captions keyed by filename)::
     ---
     unit: Day01_03
     date: 2026-11-22
-    title: "Dripping Springs Junction, Sunset Alpenglow & Nightfall at Santa Maria Spring"
+    title: "Dripping Springs Junction, Sunset Alpenglow & Nightfall"
     location: "Dripping Springs Junction to Santa Maria Spring, Hermit Trail, Grand Canyon National Park"
     trail_mile: "1.79–2.37 mi"
     elevation_ft: "5,108 -> 4,856 ft (net -1,722 ft)"
@@ -125,39 +133,6 @@ Photos**, **Adobe Lightroom**, and Apple Photos all display the same values:
   - *Title:* ``XMP-dc:Title``, ``EXIF:XPTitle`` (+ ``IPTC:ObjectName`` for TIFF)
   - *Tags:* ``XMP-dc:Subject`` (list), ``EXIF:XPKeywords`` (+ ``IPTC:Keywords`` for TIFF)
 
-Pre-Flight Validation Gate (Fail-Fast Per Unit)
------------------------------------------------
-Before ExifTool modifies a single file in a story unit, the script verifies:
-
-1. No duplicate description files claim the same story unit ID.
-2. Target folder ``output/<date>/<unit>/`` exists (resolved via frontmatter
-   ``date`` + ``unit``, or by scanning ``output/*/<unit>/``).
-3. Exact item count matches between parsed ``## Media`` entries, actual media
-   files in the output subfolder, and frontmatter ``expected_count`` (if set).
-4. Strict 1-to-1 **filename** alignment (completely independent of list or
-   directory order): no duplicate filenames, no missing files, no extra
-   untagged media files in the folder, and no empty descriptions.
-5. Length compliance checks:
-   - Warns above 1,000 characters per photo/video (Google Photos UI comfort zone).
-   - Warns (or fails under ``--strict``) above 2,000 UTF-8 bytes per photo/video
-     (IPTC ``Caption-Abstract`` storage limit).
-   - Warns (or fails under ``--strict``) if ``## Story`` exceeds 2,200 characters
-     (Instagram post caption limit).
-
-If any validation error occurs for a unit, **zero files in that unit are
-written or copied**, and a detailed diagnostic report is printed.
-
-Dependencies & ExifTool Setup (Windows)
----------------------------------------
-- **Python:** Standard library only (Python 3.10+). Optionally uses ``PyYAML``
-  if installed, with a built-in pure-Python frontmatter parser fallback.
-- **ExifTool:** Download the Windows executable from https://exiftool.org/,
-  rename ``exiftool(-k).exe`` to ``exiftool.exe`` (keeping the bundled
-  ``exiftool_files/`` directory next to it), and place it either:
-  - on your system ``PATH`` (e.g., ``C:\\Tools\\ExifTool\\``), or
-  - inside ``cairn-log/tools/exiftool.exe`` (auto-detected automatically), or
-  - pass its exact path with ``--exiftool "C:\\path\\to\\exiftool.exe"``.
-
 Usage Examples
 --------------
 Validate and preview without modifying any files (safe first run)::
@@ -202,6 +177,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from config import CairnConfig, DEFAULT_CONFIG_PATH, load_config
+
 try:
     import yaml  # Optional; built-in fallback parser handles standard frontmatter
 
@@ -211,46 +188,22 @@ except ImportError:
 
 
 # =============================================================================
-# Configuration Constants
+# Internal Format-Routing & Parsing Constants
 # =============================================================================
 
-# Default project paths (relative to the cairn-log project root)
-DESCRIPTIONS_DIR = Path("data/descriptions")
-OUTPUT_ROOT = Path("output")
-
-# Day-level review subfolder inside output/<YYYY-MM-DD>/ where contact sheets,
-# manifest.md, and synced DayXX_YY_descriptions.md copies live together.
-# Matches REVIEW_SUBDIR in export_units.py. Set to "" for day root.
-REVIEW_SUBDIR = "_review"
-
-# Optional explicit path to exiftool.exe (leave None for automatic discovery)
-EXIFTOOL_PATH: Path | None = None
-
-# Supported media extensions (matches export_units.py)
+# Format-family groups used to select ExifTool tag sets
 JPEG_EXTS = {".jpg", ".jpeg"}
 TIFF_EXTS = {".tif", ".tiff"}
 PNG_EXTS = {".png"}
-OTHER_IMAGE_EXTS = {".heic", ".heif", ".webp"}
 VIDEO_EXTS = {".mp4", ".mov", ".m4v"}
-ALL_MEDIA_EXTS = JPEG_EXTS | TIFF_EXTS | PNG_EXTS | OTHER_IMAGE_EXTS | VIDEO_EXTS
 
 # OS junk files ignored when scanning story-unit folders in output/
 IGNORED_FILENAMES = {"thumbs.db", "desktop.ini", ".ds_store"}
-
-# Character & byte length validation thresholds
-GOOGLE_PHOTOS_WARN_CHARS = 1000   # Comfort zone for Google Photos caption UI
-IPTC_MAX_BYTES = 2000             # IPTC Caption-Abstract strict byte limit
-INSTAGRAM_STORY_MAX_CHARS = 2200  # Instagram post caption limit for ## Story
 
 # Regex patterns for parsing Markdown structure
 SECTION_HEADING_RE = re.compile(r"^##\s+(.+?)\s*$")
 # Filename is required and serves as the primary key; #NN index is optional/informational.
 # Supports Samsung burst filenames containing parentheses like 20261123_114954(0).jpg.
-# Matches:
-#   - **#01** (`20261122_135031.jpg`): Caption text
-#   - #01 (`20261122_135031.jpg`): Caption text
-#   - `20261122_135031.jpg`: Caption text
-#   - 20261122_135031.jpg: Caption text
 MEDIA_ITEM_RE = re.compile(
     r"^\s*[-*]\s+"
     r"(?:(?:\*\*)?#(\d+)(?:\*\*)?\s*)?"
@@ -351,7 +304,6 @@ def _unquote_yaml_scalar(raw: str) -> Any:
     if (len(val) >= 2) and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
         inner = val[1:-1]
         if val[0] == '"':
-            # Unescape common double-quoted sequences
             inner = inner.replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\")
         else:
             inner = inner.replace("''", "'")
@@ -369,8 +321,7 @@ def parse_frontmatter_fallback(yaml_text: str) -> dict[str, Any]:
     """Pure-Python parser for simple YAML frontmatter (scalars, block & inline lists).
 
     Supports both indented (``  - Tag``) and unindented (``- Tag``) YAML block
-    lists. Used automatically if ``PyYAML`` is not installed, avoiding extra
-    ``pip`` dependencies.
+    lists. Used automatically if ``PyYAML`` is not installed.
     """
     data: dict[str, Any] = {}
     current_list_key: str | None = None
@@ -380,14 +331,12 @@ def parse_frontmatter_fallback(yaml_text: str) -> dict[str, Any]:
         if not stripped or stripped.startswith("#"):
             continue
 
-        # Block list item (both indented "  - Tag" and unindented "- Tag")
         if stripped.startswith("- ") and current_list_key is not None:
             item_val = _unquote_yaml_scalar(stripped[2:])
             if item_val is not None:
                 data[current_list_key].append(str(item_val))
             continue
 
-        # Standard "key: value" pair
         if ":" in raw_line:
             key_part, _, val_part = raw_line.partition(":")
             key = key_part.strip()
@@ -396,11 +345,9 @@ def parse_frontmatter_fallback(yaml_text: str) -> dict[str, Any]:
                 continue
 
             if not val_str:
-                # Start of a block list on subsequent "- " lines
                 data[key] = []
                 current_list_key = key
             elif val_str.startswith("[") and val_str.endswith("]"):
-                # Inline list (e.g., tags: [Grand Canyon, Hermit Trail])
                 inner = val_str[1:-1].strip()
                 items = []
                 if inner:
@@ -456,7 +403,6 @@ def parse_description_file(md_path: Path) -> StoryUnitDescription:
     frontmatter: dict[str, Any] = {}
     body_start_line = 0
 
-    # 1. Extract leading YAML frontmatter block (--- ... ---)
     if lines and lines[0].strip() == "---":
         end_idx = None
         for idx in range(1, len(lines)):
@@ -468,7 +414,6 @@ def parse_description_file(md_path: Path) -> StoryUnitDescription:
         frontmatter = parse_frontmatter("\n".join(lines[1:end_idx]))
         body_start_line = end_idx + 1
 
-    # 2. Split Markdown body by level-2 headings (## Story, ## Media, etc.)
     current_section: str | None = None
     story_lines: list[str] = []
     media_entries: list[MediaEntry] = []
@@ -489,7 +434,6 @@ def parse_description_file(md_path: Path) -> StoryUnitDescription:
             item_m = MEDIA_ITEM_RE.match(line)
             if item_m:
                 idx_str, filename, desc_text = item_m.groups()
-                # Normalize to basename only so accidental subpath prefixes never break lookup
                 clean_name = Path(filename.strip()).name
                 media_entries.append(
                     MediaEntry(
@@ -500,7 +444,6 @@ def parse_description_file(md_path: Path) -> StoryUnitDescription:
                     )
                 )
             elif media_entries and (line.startswith("  ") or line.startswith("\t")):
-                # Support multi-line wrapped captions indented beneath a bullet item
                 prev = media_entries[-1]
                 prev.description = f"{prev.description} {stripped}".strip()
             elif stripped.startswith("-") or stripped.startswith("*"):
@@ -509,7 +452,6 @@ def parse_description_file(md_path: Path) -> StoryUnitDescription:
                     "Expected a filename on every entry, e.g.: - **#01** (`filename.jpg`): Description text"
                 )
 
-    # 3. Normalize frontmatter fields into strongly typed attributes
     unit = _clean_optional_str(frontmatter.get("unit")) or md_path.stem
 
     raw_tags = frontmatter.get("tags") or []
@@ -593,7 +535,8 @@ def resolve_unit_directory(desc: StoryUnitDescription, output_root: Path) -> tup
 def get_review_destination(
     desc: StoryUnitDescription,
     unit_dir: Path,
-    review_subdir: str = REVIEW_SUBDIR,
+    review_subdir: str | None = None,
+    cfg: CairnConfig | None = None,
 ) -> Path:
     """Return the canonical synced copy path inside ``output/<date>/_review/``.
 
@@ -601,6 +544,8 @@ def get_review_destination(
     ``DayXX_YY_contact_sheet.jpg`` even if the master file in
     ``data/descriptions/`` uses an older naming scheme.
     """
+    if review_subdir is None:
+        review_subdir = (cfg or load_config()).paths.review_subdir
     day_dir = unit_dir.parent
     review_dir = day_dir / review_subdir if review_subdir else day_dir
     return review_dir / desc.canonical_filename
@@ -609,7 +554,8 @@ def get_review_destination(
 def sync_description_to_review(
     desc: StoryUnitDescription,
     unit_dir: Path,
-    review_subdir: str = REVIEW_SUBDIR,
+    review_subdir: str | None = None,
+    cfg: CairnConfig | None = None,
 ) -> Path:
     """Copy a validated master description file into ``output/<date>/_review/``.
 
@@ -617,7 +563,7 @@ def sync_description_to_review(
     copying a file onto itself. Never modifies the master file in
     ``data/descriptions/``.
     """
-    dest_path = get_review_destination(desc, unit_dir, review_subdir=review_subdir)
+    dest_path = get_review_destination(desc, unit_dir, review_subdir=review_subdir, cfg=cfg)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     if desc.source_path.resolve() != dest_path.resolve():
         shutil.copy2(desc.source_path, dest_path)
@@ -628,6 +574,7 @@ def validate_unit(
     desc: StoryUnitDescription,
     output_root: Path,
     strict: bool = False,
+    cfg: CairnConfig | None = None,
 ) -> ValidationResult:
     """Validate counts, 1-to-1 filename alignment, non-empty captions, and length limits.
 
@@ -637,13 +584,17 @@ def validate_unit(
     ``ValidationResult`` whose ``ok`` property must be ``True`` before ExifTool
     is permitted to tag the unit.
     """
+    cfg = cfg or load_config()
+    tag_cfg = cfg.tagging
+    all_media_exts = cfg.media.all_media_exts
+
     res = ValidationResult(desc=desc)
 
-    # 1. Story length check (Instagram 2,200-char compatibility)
-    if desc.story and len(desc.story) > INSTAGRAM_STORY_MAX_CHARS:
+    # 1. Story length check (Instagram caption compatibility)
+    if desc.story and len(desc.story) > tag_cfg.instagram_story_max_chars:
         msg = (
             f"## Story is {len(desc.story):,} chars "
-            f"(exceeds Instagram's {INSTAGRAM_STORY_MAX_CHARS:,}-char limit)."
+            f"(exceeds Instagram's {tag_cfg.instagram_story_max_chars:,}-char limit)."
         )
         if strict:
             res.errors.append(msg)
@@ -664,7 +615,7 @@ def validate_unit(
         low_name = child.name.lower()
         if low_name in IGNORED_FILENAMES or child.name.endswith("_original"):
             continue
-        if child.suffix.lower() in ALL_MEDIA_EXTS:
+        if child.suffix.lower() in all_media_exts:
             actual_by_lower[low_name] = child
         else:
             unexpected_files.append(child.name)
@@ -718,19 +669,19 @@ def validate_unit(
         # Check character and UTF-8 byte lengths (Google Photos & IPTC)
         char_len = len(entry.description)
         byte_len = len(entry.description.encode("utf-8"))
-        if byte_len > IPTC_MAX_BYTES:
+        if byte_len > tag_cfg.iptc_max_bytes:
             msg = (
                 f"Line {entry.line_no} ({entry.filename}): Description is {byte_len:,} UTF-8 bytes "
-                f"(exceeds IPTC {IPTC_MAX_BYTES:,}-byte limit)."
+                f"(exceeds IPTC {tag_cfg.iptc_max_bytes:,}-byte limit)."
             )
             if strict:
                 res.errors.append(msg)
             else:
                 res.warnings.append(msg)
-        elif char_len > GOOGLE_PHOTOS_WARN_CHARS:
+        elif char_len > tag_cfg.google_photos_warn_chars:
             res.warnings.append(
                 f"Line {entry.line_no} ({entry.filename}): Description is {char_len:,} chars "
-                f"(above {GOOGLE_PHOTOS_WARN_CHARS:,}-char Google Photos comfort zone)."
+                f"(above {tag_cfg.google_photos_warn_chars:,}-char Google Photos comfort zone)."
             )
 
         # Primary lookup: exact filename match inside the output unit directory
@@ -765,12 +716,15 @@ def validate_unit(
 # ExifTool Discovery, Metadata Payload Builder & Batch Execution
 # =============================================================================
 
-def find_exiftool(explicit_path: Path | None = None) -> Path:
+def find_exiftool(
+    explicit_path: Path | None = None,
+    config_path_val: Path | None = None,
+) -> Path:
     """Locate the ``exiftool`` / ``exiftool.exe`` executable on the local machine.
 
     Search order:
       1. ``explicit_path`` CLI flag (``--exiftool``)
-      2. ``EXIFTOOL_PATH`` module constant or ``EXIFTOOL_PATH`` environment variable
+      2. ``paths.exiftool_path`` from ``config.yml`` or ``EXIFTOOL_PATH`` env var
       3. System ``PATH`` (``shutil.which``)
       4. Common local project and Windows installation directories
 
@@ -780,8 +734,8 @@ def find_exiftool(explicit_path: Path | None = None) -> Path:
     candidates: list[Path] = []
     if explicit_path:
         candidates.append(explicit_path)
-    if EXIFTOOL_PATH:
-        candidates.append(EXIFTOOL_PATH)
+    if config_path_val:
+        candidates.append(config_path_val)
 
     env_val = os.environ.get("EXIFTOOL_PATH")
     if env_val:
@@ -814,8 +768,8 @@ def find_exiftool(explicit_path: Path | None = None) -> Path:
         "  1. Download the Windows 64-bit zip from https://exiftool.org/\n"
         "  2. Extract the zip and rename 'exiftool(-k).exe' to 'exiftool.exe'\n"
         "     (keep the companion 'exiftool_files' folder beside exiftool.exe).\n"
-        "  3. Either place both in 'cairn-log/tools/' or add their folder to your Windows PATH,\n"
-        "     or pass --exiftool \"C:\\path\\to\\exiftool.exe\".\n"
+        "  3. Place both in C:\\Tools\\ExifTool\\ (or cairn-log/tools/), set paths.exiftool_path\n"
+        "     in config.yml, add the folder to Windows PATH, or pass --exiftool.\n"
         "  (Tip: Run with --dry-run to validate your Markdown files without ExifTool.)"
     )
 
@@ -825,6 +779,7 @@ def build_exiftool_record(
     description: str,
     title: str | None,
     tags: list[str],
+    video_exts: frozenset[str] | set[str] = VIDEO_EXTS,
 ) -> dict[str, Any]:
     """Build one ExifTool ``-json=`` import dictionary bound to ``file_path``'s exact filename.
 
@@ -833,13 +788,11 @@ def build_exiftool_record(
     emitting cross-format tag warnings.
     """
     ext = file_path.suffix.lower()
-    # ExifTool matches SourceFile strictly by exact path/filename (order-independent)
     record: dict[str, Any] = {
         "SourceFile": str(file_path.resolve()).replace("\\", "/"),
     }
 
     if ext in JPEG_EXTS:
-        # Full EXIF + IPTC + XMP triad (also covers *_GPS Status.jpg screenshots)
         record["IPTC:CodedCharacterSet"] = "UTF8"
         record["XMP-dc:Description"] = description
         record["IPTC:Caption-Abstract"] = description
@@ -857,8 +810,7 @@ def build_exiftool_record(
             record["IPTC:Keywords"] = list(tags)
             record["EXIF:XPKeywords"] = "; ".join(tags)
 
-    elif ext in VIDEO_EXTS:
-        # MP4 / MOV / M4V: QuickTime + ItemList (Windows Explorer) + XMP (Lightroom/Google Photos)
+    elif ext in video_exts:
         record["XMP-dc:Description"] = description
         record["QuickTime:Description"] = description
         record["QuickTime:Comment"] = description
@@ -918,6 +870,7 @@ def build_exiftool_record(
 def apply_unit_metadata(
     validation: ValidationResult,
     exiftool_bin: Path,
+    cfg: CairnConfig | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Write validated metadata to every file in one story unit in a single ExifTool batch.
 
@@ -925,6 +878,7 @@ def apply_unit_metadata(
     argfile (``-@ <filelist>``). ExifTool resolves every JSON record strictly by
     its ``SourceFile`` path (filename), independent of file order.
     """
+    video_exts = cfg.media.video_exts if cfg else VIDEO_EXTS
     desc = validation.desc
     records = [
         build_exiftool_record(
@@ -932,6 +886,7 @@ def apply_unit_metadata(
             description=entry.description,
             title=desc.title,
             tags=desc.tags,
+            video_exts=video_exts,
         )
         for entry, file_path in validation.matched_files
     ]
@@ -973,16 +928,17 @@ def apply_unit_metadata(
 def verify_sample_readback(
     validation: ValidationResult,
     exiftool_bin: Path,
+    cfg: CairnConfig | None = None,
 ) -> list[str]:
     """Read back written tags on sample photo/video files in the unit for confirmation."""
+    video_exts = cfg.media.video_exts if cfg else VIDEO_EXTS
     samples: list[Path] = []
-    # Pick first photo and first video (if present) for a fast sanity check
     for _, p in validation.matched_files:
-        if p.suffix.lower() not in VIDEO_EXTS:
+        if p.suffix.lower() not in video_exts:
             samples.append(p)
             break
     for _, p in validation.matched_files:
-        if p.suffix.lower() in VIDEO_EXTS:
+        if p.suffix.lower() in video_exts:
             samples.append(p)
             break
 
@@ -1037,7 +993,7 @@ def verify_sample_readback(
 # =============================================================================
 
 def discover_description_files(descriptions_dir: Path) -> list[Path]:
-    """Find all story-unit ``.md`` files under ``data/descriptions/`` (flat or per-day folders)."""
+    """Find all story-unit ``.md`` files under ``descriptions_dir`` (flat or per-day folders)."""
     if not descriptions_dir.exists():
         raise FileNotFoundError(
             f"Descriptions directory not found: {descriptions_dir.resolve()}\n"
@@ -1093,13 +1049,19 @@ def filter_descriptions(
 
 
 def parse_args() -> argparse.Namespace:
-    """Parse CLI options for target selection, validation strictness, and ExifTool."""
+    """Parse CLI options for config selection, target filtering, strictness, and ExifTool."""
     parser = argparse.ArgumentParser(
         description=(
             "Validate data/descriptions/**/*.md files, embed titles/tags/descriptions "
             "into exported media under output/ using ExifTool, and copy validated "
             "DayXX_YY_descriptions.md files into output/<date>/_review/."
         )
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help=f"Path to YAML configuration file (default: {DEFAULT_CONFIG_PATH}).",
     )
     parser.add_argument(
         "--unit",
@@ -1114,7 +1076,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--all",
         action="store_true",
-        help="Process all description files found under data/descriptions/ (default if no filter).",
+        help="Process all description files found under descriptions_dir (default if no filter).",
     )
     parser.add_argument(
         "--dry-run",
@@ -1124,7 +1086,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--strict",
         action="store_true",
-        help="Treat IPTC (>2,000 bytes) and Instagram (>2,200 chars) length warnings as errors.",
+        help="Treat IPTC and Instagram length warnings as hard errors.",
     )
     parser.add_argument(
         "--verify",
@@ -1139,28 +1101,33 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--descriptions-dir",
         type=Path,
-        default=DESCRIPTIONS_DIR,
-        help=f"Directory containing DayXX_YY_descriptions.md files (default: {DESCRIPTIONS_DIR}).",
+        default=None,
+        help="Override paths.descriptions_dir from config.yml.",
     )
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=OUTPUT_ROOT,
-        help=f"Root output directory created by export_units.py (default: {OUTPUT_ROOT}).",
+        default=None,
+        help="Override paths.output_dir from config.yml.",
     )
     parser.add_argument(
         "--exiftool",
         type=Path,
         default=None,
-        help="Optional explicit path to exiftool.exe.",
+        help="Override paths.exiftool_path from config.yml.",
     )
     return parser.parse_args()
 
 
 def main() -> int:
-    """Entry point: load, validate, tag story-unit media, and sync copies to _review/."""
+    """Entry point: load config, validate, tag story-unit media, and sync copies to _review/."""
     args = parse_args()
-    copy_to_review = not args.no_copy_review
+    cfg = load_config(args.config)
+
+    descriptions_dir = args.descriptions_dir or cfg.paths.descriptions_dir
+    output_dir = args.output_dir or cfg.paths.output_dir
+    copy_to_review = False if args.no_copy_review else cfg.tagging.sync_to_review
+    review_subdir = cfg.paths.review_subdir
 
     print("=" * 96)
     print(
@@ -1170,12 +1137,11 @@ def main() -> int:
     )
     print("=" * 96)
 
-    md_files = discover_description_files(args.descriptions_dir)
+    md_files = discover_description_files(descriptions_dir)
     if not md_files:
-        print(f"No .md description files found in {args.descriptions_dir.resolve()}.")
+        print(f"No .md description files found in {descriptions_dir.resolve()}.")
         return 0
 
-    # Parse all discovered Markdown files
     parsed: list[StoryUnitDescription] = []
     parse_errors = 0
     for md_path in md_files:
@@ -1190,16 +1156,12 @@ def main() -> int:
         print("No matching description files for the requested --unit / --day filter.")
         return 1 if parse_errors else 0
 
-    # Sort deterministically by (date, unit) so output is always chronological
     targets.sort(key=lambda d: (d.date or "", d.unit.lower(), str(d.source_path)))
-
-    # Fail fast on duplicate unit IDs (e.g., leftover old filename alongside renamed file)
     dup_units = find_duplicate_units(targets)
 
-    # Locate ExifTool up front (skip requirement during --dry-run)
     exiftool_bin: Path | None = None
     if not args.dry_run:
-        exiftool_bin = find_exiftool(args.exiftool)
+        exiftool_bin = find_exiftool(args.exiftool, config_path_val=cfg.paths.exiftool_path)
         print(f"ExifTool: {exiftool_bin}")
 
     units_ok = 0
@@ -1220,13 +1182,13 @@ def main() -> int:
                 print("  [SKIP]  Remove or archive the duplicate file — zero files modified in this unit.")
             continue
 
-        val = validate_unit(desc, args.output_dir, strict=args.strict)
-        n_vid = sum(1 for _, p in val.matched_files if p.suffix.lower() in VIDEO_EXTS)
+        val = validate_unit(desc, output_dir, strict=args.strict, cfg=cfg)
+        n_vid = sum(1 for _, p in val.matched_files if p.suffix.lower() in cfg.media.video_exts)
         n_img = len(val.matched_files) - n_vid
 
         rel_src = desc.source_path
         try:
-            rel_src = desc.source_path.relative_to(args.descriptions_dir)
+            rel_src = desc.source_path.relative_to(descriptions_dir)
         except ValueError:
             pass
 
@@ -1253,7 +1215,7 @@ def main() -> int:
             continue
 
         assert val.unit_dir is not None
-        review_dest = get_review_destination(desc, val.unit_dir)
+        review_dest = get_review_destination(desc, val.unit_dir, review_subdir=review_subdir, cfg=cfg)
 
         if args.dry_run:
             units_ok += 1
@@ -1265,7 +1227,7 @@ def main() -> int:
             continue
 
         assert exiftool_bin is not None
-        proc = apply_unit_metadata(val, exiftool_bin)
+        proc = apply_unit_metadata(val, exiftool_bin, cfg=cfg)
         if proc.returncode != 0:
             units_failed += 1
             print(f"  [EXIFTOOL ERROR] exit={proc.returncode}")
@@ -1287,19 +1249,21 @@ def main() -> int:
                     print(f"  [EXIFTOOL NOTE] {err_ln.strip()}")
 
         if copy_to_review:
-            synced_path = sync_description_to_review(desc, val.unit_dir)
+            synced_path = sync_description_to_review(desc, val.unit_dir, review_subdir=review_subdir, cfg=cfg)
             total_review_synced += 1
             print(f"  [OK] Synced review copy -> {synced_path}")
 
         if args.verify:
-            for vline in verify_sample_readback(val, exiftool_bin):
+            for vline in verify_sample_readback(val, exiftool_bin, cfg=cfg):
                 print(vline)
 
     print("\n" + "=" * 96)
     if args.dry_run:
         mode_lbl = "VALIDATED (dry-run)"
     else:
-        sync_lbl = f", {total_review_synced} synced to {REVIEW_SUBDIR}/" if copy_to_review else ""
+        sync_lbl = f", {total_review_synced} synced to {review_subdir}/" if (copy_to_review and review_subdir) else (
+            f", {total_review_synced} synced" if copy_to_review else ""
+        )
         mode_lbl = f"TAGGED ({total_files_tagged} files{sync_lbl})"
     print(f"SUMMARY: {units_ok} unit(s) {mode_lbl}, {units_failed} failed.")
     return 1 if units_failed > 0 else 0

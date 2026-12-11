@@ -12,11 +12,19 @@ GPX trackpoints to verify synchronization and surface data quirks early.
 This module is strictly read-only: it never creates, modifies, moves, or copies
 any files on disk.
 
+Configuration
+-------------
+Reads paths, trip timezone, supported image extensions, and diagnostic
+thresholds from ``config.yml`` via ``config.py`` (overridable via ``--config``
+and CLI path flags).
+
 Directory Layout
 ----------------
 Expected inputs::
 
     cairn-log/
+    ├── config.yml
+    ├── config.py
     ├── check_alignment.py
     └── data/
         ├── gpx/
@@ -28,16 +36,17 @@ Expected inputs::
 Diagnostic Stages
 -----------------
 1. **GPX Discovery & Track Parsing:**
-   Loads every ``.gpx`` file in ``data/gpx/``, sorts timestamped trackpoints
+   Loads every ``.gpx`` file in ``paths.gpx_dir``, sorts timestamped trackpoints
    chronologically, calculates cumulative Haversine trail distance, measures the
-   longest inter-point recording gap, and indexes tracks by local date
-   (Arizona MST, UTC-7). Flags parse errors or GPX files that do not match any
+   longest inter-point recording gap, and indexes tracks by local trip date
+   (``trip.timezone``). Flags parse errors or GPX files that do not match any
    photo folder.
 2. **Photo Folder & EXIF Inventory:**
-   Scans each daily folder under ``data/photos/`` and extracts camera make/model,
-   EXIF capture timestamps, timezone offsets (falling back to ``AZ_TZ`` if
-   absent), GPS coordinates, and altitude. Reports non-image files (such as
-   ``.mp4`` clips), ignored subdirectories, and image read errors.
+   Scans each daily folder under ``paths.photos_dir`` and extracts camera
+   make/model, EXIF capture timestamps, timezone offsets (falling back to
+   ``trip.timezone`` if absent), GPS coordinates, and altitude. Reports
+   non-image files (such as ``.mp4`` clips), ignored subdirectories, and image
+   read errors.
 3. **Window & Spatial Accuracy Evaluation:**
    For every photo folder and each matching GPX file (allowing side-by-side
    comparison when multiple tracks exist for one day, e.g., OnX vs. GPS Logger):
@@ -48,8 +57,8 @@ Diagnostic Stages
 4. **Clock / Timezone Shift & Outlier Diagnostics:**
    Tests ``±1h`` and ``±2h`` timestamp shifts across geotagged photos to catch
    cameras left on home time or Daylight Saving Time, lists spatial outliers
-   exceeding ``OUTLIER_THRESHOLD_FT``, and flags long GPX recording pauses
-   exceeding ``GPX_GAP_WARN_MIN``.
+   exceeding ``alignment.outlier_threshold_ft``, and flags long GPX recording
+   pauses exceeding ``alignment.gpx_gap_warn_min``.
 5. **Console Report:**
    Prints a compact cross-day summary table followed by detailed per-day
    breakdowns.
@@ -58,30 +67,31 @@ Dependencies
 ------------
 Install in your PyCharm virtual environment::
 
-    pip install gpxpy pillow pillow-heif
-
-(``pillow-heif`` is optional and only required if your folders contain ``.heic``
-images.)
+    pip install -r requirements.txt
 
 Usage
 -----
 Run from the ``cairn-log/`` project root::
 
     python check_alignment.py
+    python check_alignment.py --config other_trip.yml
 """
 
 from __future__ import annotations
 
+import argparse
 import math
 import re
 import statistics
 from bisect import bisect_left
 from collections import Counter, defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 
 import gpxpy
 from PIL import ExifTags, Image
+
+from config import CairnConfig, DEFAULT_CONFIG_PATH, format_utc_offset, load_config
 
 try:
     import pillow_heif
@@ -90,28 +100,6 @@ try:
     HEIF_ENABLED = True
 except ImportError:
     HEIF_ENABLED = False
-
-
-# =============================================================================
-# Configuration Constants
-# =============================================================================
-
-# Input directory paths (relative to the cairn-log project root)
-GPX_DIR = Path("data/gpx")
-PHOTOS_ROOT = Path("data/photos")
-
-# Arizona does not observe Daylight Saving Time (year-round MST = UTC-7).
-# Used ONLY when a photo lacks an EXIF OffsetTimeOriginal tag.
-DEFAULT_TZ_OFFSET_HOURS = -7
-AZ_TZ = timezone(timedelta(hours=DEFAULT_TZ_OFFSET_HOURS))
-
-# Supported image extensions for EXIF inspection
-IMAGE_EXTS = {".jpg", ".jpeg", ".heic", ".heif", ".tif", ".tiff", ".webp", ".png"}
-
-# --- Diagnostic & Reporting Thresholds ---
-OUTLIER_THRESHOLD_FT = 100.0  # Flag photos > 100 ft from time-matched GPX point
-GPX_GAP_WARN_MIN = 15.0       # Flag long pauses/dropouts inside a GPX track (min)
-MAX_OUTLIERS_PER_TRACK = 10   # Cap printed outlier lines per track in console output
 
 
 # =============================================================================
@@ -181,15 +169,16 @@ def extract_date_str(name: str) -> str | None:
 # GPX Loading & Time Interpolation
 # =============================================================================
 
-def load_gpx_file(gpx_path: Path) -> dict:
+def load_gpx_file(gpx_path: Path, local_tz: tzinfo) -> dict:
     """Parse a GPX file into sorted trackpoints with cumulative distance and gap stats.
 
     Trackpoints lacking timestamps are counted and skipped. Local dates
-    (``dates_mst``) are derived from trackpoint timestamps in ``AZ_TZ``, falling
-    back to the filename date only if no timestamped trackpoints exist.
+    (``dates_local``) are derived from trackpoint timestamps in ``local_tz``,
+    falling back to the filename date only if no timestamped trackpoints exist.
 
     Args:
         gpx_path: Path to the ``.gpx`` file.
+        local_tz: Local trip ``tzinfo`` resolved from ``config.yml``.
 
     Returns:
         Dictionary containing parsed trackpoints, parallel UNIX timestamp array,
@@ -203,7 +192,7 @@ def load_gpx_file(gpx_path: Path) -> dict:
         "ts": [],
         "segments": 0,
         "skipped_no_time": 0,
-        "dates_mst": [],
+        "dates_local": [],
         "max_gap_min": 0.0,
         "error": None,
     }
@@ -240,12 +229,12 @@ def load_gpx_file(gpx_path: Path) -> dict:
 
     raw_pts.sort(key=lambda p: p["ts"])
 
-    # Accumulate 2D Haversine mileage, local MST dates, and longest recording gap
+    # Accumulate 2D Haversine mileage, local dates, and longest recording gap
     cum_m = 0.0
     max_gap_sec = 0.0
     dates_seen = set()
     for i, pt in enumerate(raw_pts):
-        dates_seen.add(pt["time_utc"].astimezone(AZ_TZ).strftime("%Y-%m-%d"))
+        dates_seen.add(pt["time_utc"].astimezone(local_tz).strftime("%Y-%m-%d"))
         if i > 0:
             prev = raw_pts[i - 1]
             cum_m += haversine_m(prev["lat"], prev["lon"], pt["lat"], pt["lon"])
@@ -256,14 +245,14 @@ def load_gpx_file(gpx_path: Path) -> dict:
 
     info["points"] = raw_pts
     info["ts"] = [p["ts"] for p in raw_pts]
-    info["dates_mst"] = sorted(dates_seen)
+    info["dates_local"] = sorted(dates_seen)
     info["max_gap_min"] = max_gap_sec / 60.0
 
     # Fallback to filename date if the GPX file contained no timestamped points
-    if not info["dates_mst"]:
+    if not info["dates_local"]:
         fn_date = extract_date_str(gpx_path.name)
         if fn_date:
-            info["dates_mst"] = [fn_date]
+            info["dates_local"] = [fn_date]
 
     return info
 
@@ -353,15 +342,16 @@ def parse_tz_offset(offset_str: str | None) -> timezone | None:
     return None
 
 
-def extract_photo_metadata(photo_path: Path) -> dict:
+def extract_photo_metadata(photo_path: Path, default_tz: tzinfo) -> dict:
     """Extract camera, timestamp, timezone offset, and GPS metadata from an image.
 
     When an image has a capture timestamp but no EXIF ``OffsetTime*`` tag,
-    ``AZ_TZ`` is assumed and the offset label is suffixed with ``*`` so assumed
-    timezones stand out in the console report.
+    ``default_tz`` is assumed and the offset label is suffixed with ``*`` so
+    assumed timezones stand out in the console report.
 
     Args:
         photo_path: Path to an image file.
+        default_tz: Fallback local trip ``tzinfo`` used when EXIF offset is absent.
 
     Returns:
         Metadata dictionary containing filename, camera model, UTC timestamp,
@@ -409,11 +399,12 @@ def extract_photo_metadata(photo_path: Path) -> dict:
                 naive_dt = datetime.strptime(str(dt_str).strip(), "%Y:%m:%d %H:%M:%S")
                 tz = parse_tz_offset(offset_str)
                 if tz is not None:
+                    local_dt = naive_dt.replace(tzinfo=tz)
                     meta["tz_offset_str"] = str(offset_str).strip()
                 else:
-                    tz = AZ_TZ
-                    meta["tz_offset_str"] = f"{DEFAULT_TZ_OFFSET_HOURS:+03d}:00*"
-                meta["time_utc"] = naive_dt.replace(tzinfo=tz).astimezone(timezone.utc)
+                    local_dt = naive_dt.replace(tzinfo=default_tz)
+                    meta["tz_offset_str"] = f"{format_utc_offset(local_dt)}*"
+                meta["time_utc"] = local_dt.astimezone(timezone.utc)
 
             # GPS sub-IFD: lat (1/2), lon (3/4), and altitude (5/6)
             gps_ifd = exif.get_ifd(ExifTags.IFD.GPSInfo)
@@ -438,7 +429,7 @@ def extract_photo_metadata(photo_path: Path) -> dict:
     return meta
 
 
-def load_day_photos(day_dir: Path) -> dict:
+def load_day_photos(day_dir: Path, cfg: CairnConfig) -> dict:
     """Scan a single daily photo folder and return sorted image metadata + inventory.
 
     Non-image files (e.g., ``.mp4`` clips) and subdirectories are tallied for
@@ -447,10 +438,10 @@ def load_day_photos(day_dir: Path) -> dict:
     all_entries = sorted(day_dir.iterdir())
     subdirs = [p.name for p in all_entries if p.is_dir()]
     files = [p for p in all_entries if p.is_file()]
-    photo_files = [p for p in files if p.suffix.lower() in IMAGE_EXTS]
-    other_files = [p for p in files if p.suffix.lower() not in IMAGE_EXTS]
+    photo_files = [p for p in files if p.suffix.lower() in cfg.media.image_exts]
+    other_files = [p for p in files if p.suffix.lower() not in cfg.media.image_exts]
 
-    photos = [extract_photo_metadata(p) for p in photo_files]
+    photos = [extract_photo_metadata(p, cfg.trip.tz) for p in photo_files]
     # Sort chronologically; push photos with missing timestamps to the end
     photos.sort(
         key=lambda m: (
@@ -470,17 +461,18 @@ def load_day_photos(day_dir: Path) -> dict:
 # Alignment Evaluation & Clock-Shift Diagnostics
 # =============================================================================
 
-def evaluate_alignment(photos: list[dict], gpx: dict) -> dict:
+def evaluate_alignment(photos: list[dict], gpx: dict, cfg: CairnConfig) -> dict:
     """Evaluate temporal and spatial alignment between a day's photos and one GPX track.
 
     Categorizes photos relative to the GPX recording window, computes spatial
     and elevation discrepancies for geotagged in-track photos, collects
-    outliers above ``OUTLIER_THRESHOLD_FT``, and tests ``±1h`` / ``±2h`` clock
-    shifts to detect timezone or DST misconfigurations.
+    outliers above ``cfg.alignment.outlier_threshold_ft``, and tests ``±1h`` /
+    ``±2h`` clock shifts to detect timezone or DST misconfigurations.
 
     Args:
         photos: Chronologically sorted photo metadata dicts for one folder.
         gpx: Parsed GPX track dictionary from ``load_gpx_file``.
+        cfg: Loaded ``CairnConfig`` instance.
 
     Returns:
         Dictionary of window buckets, error distributions, outliers, and
@@ -488,6 +480,8 @@ def evaluate_alignment(photos: list[dict], gpx: dict) -> dict:
     """
     gpx_pts = gpx["points"]
     gpx_ts = gpx["ts"]
+    outlier_thresh = cfg.alignment.outlier_threshold_ft
+    local_tz = cfg.trip.tz
 
     before, inside, after, no_time = [], [], [], []
     paired_errs = []
@@ -515,11 +509,11 @@ def evaluate_alignment(photos: list[dict], gpx: dict) -> dict:
                 track_dists.append(off_ft)
                 if p["ele_ft"] is not None and match["ele_ft"] is not None:
                     ele_diffs.append(p["ele_ft"] - match["ele_ft"])
-                if err_ft > OUTLIER_THRESHOLD_FT:
+                if err_ft > outlier_thresh:
                     outliers.append(
                         {
                             "filename": p["filename"],
-                            "time_mst": p["time_utc"].astimezone(AZ_TZ),
+                            "time_local": p["time_utc"].astimezone(local_tz),
                             "camera": p["camera"],
                             "err_ft": err_ft,
                             "off_ft": off_ft,
@@ -564,36 +558,70 @@ def evaluate_alignment(photos: list[dict], gpx: dict) -> dict:
 
 
 # =============================================================================
-# Report Orchestration & Entry Point
+# CLI & Report Orchestration
 # =============================================================================
+
+def parse_args() -> argparse.Namespace:
+    """Parse optional CLI overrides for config path and input directories."""
+    parser = argparse.ArgumentParser(
+        description="Read-only pre-flight check verifying photo EXIF vs. GPX track alignment."
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help=f"Path to YAML configuration file (default: {DEFAULT_CONFIG_PATH}).",
+    )
+    parser.add_argument(
+        "--gpx-dir",
+        type=Path,
+        default=None,
+        help="Override paths.gpx_dir from config.yml.",
+    )
+    parser.add_argument(
+        "--photos-dir",
+        type=Path,
+        default=None,
+        help="Override paths.photos_dir from config.yml.",
+    )
+    return parser.parse_args()
+
 
 def main() -> None:
     """Discover all GPX tracks and photo folders, run diagnostics, and print report."""
-    if not GPX_DIR.exists():
-        raise FileNotFoundError(f"GPX directory not found: {GPX_DIR.resolve()}")
-    if not PHOTOS_ROOT.exists():
-        raise FileNotFoundError(f"Photos directory not found: {PHOTOS_ROOT.resolve()}")
+    args = parse_args()
+    cfg = load_config(args.config)
+
+    gpx_dir = args.gpx_dir or cfg.paths.gpx_dir
+    photos_root = args.photos_dir or cfg.paths.photos_dir
+    local_tz = cfg.trip.tz
+    tz_lbl = cfg.trip.tz_label
+
+    if not gpx_dir.exists():
+        raise FileNotFoundError(f"GPX directory not found: {gpx_dir.resolve()}")
+    if not photos_root.exists():
+        raise FileNotFoundError(f"Photos directory not found: {photos_root.resolve()}")
 
     print("=" * 96)
     print(
         f"CAIRN-LOG :: MULTI-DAY METADATA & GPX ALIGNMENT CHECK  "
-        f"(HEIC support: {'ON' if HEIF_ENABLED else 'OFF'})"
+        f"(TZ={cfg.trip.timezone_name} [{tz_lbl}], HEIC={'ON' if HEIF_ENABLED else 'OFF'})"
     )
     print("=" * 96)
 
-    # 1. Load all GPX tracks and index them by local MST date(s) covered
-    gpx_files = sorted(GPX_DIR.glob("*.gpx"))
+    # 1. Load all GPX tracks and index them by local date(s) covered
+    gpx_files = sorted(gpx_dir.glob("*.gpx"))
     gpx_by_date: dict[str, list[dict]] = defaultdict(list)
 
     loaded_gpx = []
     for gf in gpx_files:
-        g = load_gpx_file(gf)
+        g = load_gpx_file(gf, local_tz)
         loaded_gpx.append(g)
-        for d in g["dates_mst"]:
+        for d in g["dates_local"]:
             gpx_by_date[d].append(g)
 
-    # 2. Discover daily photo folders under data/photos/
-    day_dirs = sorted(p for p in PHOTOS_ROOT.iterdir() if p.is_dir())
+    # 2. Discover daily photo folders under photos_root
+    day_dirs = sorted(p for p in photos_root.iterdir() if p.is_dir())
     photo_dates = set()
     day_records = []
     for dd in day_dirs:
@@ -607,12 +635,12 @@ def main() -> None:
     # Surface any GPX files that failed to parse or have no matching photo folder
     orphan_gpx = [
         g for g in loaded_gpx
-        if g["error"] or not any(d in photo_dates for d in g["dates_mst"])
+        if g["error"] or not any(d in photo_dates for d in g["dates_local"])
     ]
     if orphan_gpx:
         print("\n[!] GPX FILES WITHOUT A MATCHING PHOTO FOLDER (OR WITH PARSE ERRORS):")
         for g in orphan_gpx:
-            reason = f"ERROR: {g['error']}" if g["error"] else f"dates={g['dates_mst'] or 'none'}"
+            reason = f"ERROR: {g['error']}" if g["error"] else f"dates={g['dates_local'] or 'none'}"
             print(f"    - {g['name']} ({reason})")
 
     # 3. Evaluate every daily folder against each matching GPX track
@@ -620,7 +648,7 @@ def main() -> None:
     detailed_sections = []
 
     for day_key, day_dir in day_records:
-        day_data = load_day_photos(day_dir)
+        day_data = load_day_photos(day_dir, cfg)
         photos = day_data["photos"]
         matched_gpx = gpx_by_date.get(day_key, [])
 
@@ -662,13 +690,13 @@ def main() -> None:
                 )
                 continue
 
-            t0 = pts[0]["time_utc"].astimezone(AZ_TZ)
-            t1 = pts[-1]["time_utc"].astimezone(AZ_TZ)
+            t0 = pts[0]["time_utc"].astimezone(local_tz)
+            t1 = pts[-1]["time_utc"].astimezone(local_tz)
             dist_mi = pts[-1]["cum_mi"]
             eles = [p["ele_ft"] for p in pts if p["ele_ft"] is not None]
             ele_str = f"{eles[0]:,.0f}->{eles[-1]:,.0f}ft" if eles else "no ele"
 
-            res = evaluate_alignment(photos, g)
+            res = evaluate_alignment(photos, g, cfg)
             bia_str = f"{len(res['before'])}/{len(res['inside'])}/{len(res['after'])}"
 
             if res["paired_errs"]:
@@ -693,9 +721,9 @@ def main() -> None:
                 flags.append(f"SHIFT {res['best_shift']:+d}h?")
             if res["outliers"]:
                 flags.append(f"{len(res['outliers'])} out")
-            if g["max_gap_min"] >= GPX_GAP_WARN_MIN:
+            if g["max_gap_min"] >= cfg.alignment.gpx_gap_warn_min:
                 flags.append(f"gap {g['max_gap_min']:.0f}m")
-            if len(g["dates_mst"]) > 1:
+            if len(g["dates_local"]) > 1:
                 flags.append("multi-day GPX")
             flag_str = ", ".join(flags) if flags else "OK"
 
@@ -716,7 +744,7 @@ def main() -> None:
 
             detail_lines.append(
                 f"\n  GPX: {g['name']}  ({len(pts):,} pts, {g['segments']} seg, "
-                f"{t0:%H:%M}–{t1:%H:%M} MST, {dist_mi:.2f} mi, {ele_str}, "
+                f"{t0:%H:%M}–{t1:%H:%M} {tz_lbl}, {dist_mi:.2f} mi, {ele_str}, "
                 f"max_gap={g['max_gap_min']:.1f}m)"
             )
             detail_lines.append(
@@ -726,13 +754,13 @@ def main() -> None:
             if res["before"]:
                 b0 = res["before"][0]
                 detail_lines.append(
-                    f"    Earliest: {b0['filename']} ({b0['time_utc'].astimezone(AZ_TZ):%H:%M:%S} MST, "
+                    f"    Earliest: {b0['filename']} ({b0['time_utc'].astimezone(local_tz):%H:%M:%S} {tz_lbl}, "
                     f"{(g['ts'][0] - b0['time_utc'].timestamp()) / 60:.1f}m before GPX)"
                 )
             if res["after"]:
                 a1 = res["after"][-1]
                 detail_lines.append(
-                    f"    Latest  : {a1['filename']} ({a1['time_utc'].astimezone(AZ_TZ):%H:%M:%S} MST, "
+                    f"    Latest  : {a1['filename']} ({a1['time_utc'].astimezone(local_tz):%H:%M:%S} {tz_lbl}, "
                     f"+{(a1['time_utc'].timestamp() - g['ts'][-1]) / 60:.1f}m after GPX)"
                 )
 
@@ -754,18 +782,19 @@ def main() -> None:
                     )
 
             if res["outliers"]:
+                max_print = cfg.alignment.max_outliers_per_track
                 detail_lines.append(
-                    f"    Outliers (> {OUTLIER_THRESHOLD_FT:.0f} ft): {len(res['outliers'])}"
+                    f"    Outliers (> {cfg.alignment.outlier_threshold_ft:.0f} ft): {len(res['outliers'])}"
                 )
-                for o in res["outliers"][:MAX_OUTLIERS_PER_TRACK]:
+                for o in res["outliers"][:max_print]:
                     detail_lines.append(
-                        f"      - {o['filename']:<28} {o['time_mst']:%H:%M:%S} MST | "
+                        f"      - {o['filename']:<28} {o['time_local']:%H:%M:%S} {tz_lbl} | "
                         f"err={o['err_ft']:6.0f}ft | off_trk={o['off_ft']:5.0f}ft | "
                         f"gpx_gap={o['gpx_gap_sec']:4.0f}s | {o['camera']}"
                     )
-                if len(res["outliers"]) > MAX_OUTLIERS_PER_TRACK:
+                if len(res["outliers"]) > max_print:
                     detail_lines.append(
-                        f"      ... and {len(res['outliers']) - MAX_OUTLIERS_PER_TRACK} more."
+                        f"      ... and {len(res['outliers']) - max_print} more."
                     )
 
         detailed_sections.append("\n".join(detail_lines))

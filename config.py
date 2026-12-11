@@ -1,0 +1,657 @@
+"""
+cairn-log :: Central YAML Configuration Loader & Typed Settings Schema
+======================================================================
+
+Purpose
+-------
+Provides a single, validated configuration loader shared across all four
+``cairn-log`` pipeline scripts:
+
+- ``check_alignment.py``
+- ``export_units.py``
+- ``gpx_to_excel.py``
+- ``media_metadata_tagger.py``
+
+Loads ``config.yml`` from the project root (or a custom path supplied via
+``--config``), deep-merges user overrides onto built-in defaults, warns about
+unknown keys (catching typos early), resolves the trip timezone (supporting
+both IANA zone names via ``zoneinfo`` and fixed UTC offsets), and returns a
+strongly typed ``CairnConfig`` dataclass.
+
+Precedence Order (Highest to Lowest)
+------------------------------------
+1. Command-line flags passed to each script (e.g., ``--day``, ``--output``)
+2. Values in ``config.yml`` (or ``--config path/to/trip.yml``)
+3. Built-in defaults defined in ``DEFAULT_CONFIG`` below
+
+If ``config.yml`` is absent when no explicit ``--config`` path was requested,
+``load_config()`` silently falls back to the built-in defaults so every script
+remains runnable out of the box.
+"""
+
+from __future__ import annotations
+
+import copy
+import re
+import sys
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone, tzinfo
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+try:
+    import yaml
+
+    YAML_AVAILABLE = True
+except ImportError:
+    YAML_AVAILABLE = False
+
+
+# =============================================================================
+# Default Configuration Values (Fallback When config.yml or a Key Is Omitted)
+# =============================================================================
+
+DEFAULT_CONFIG_PATH = Path("config.yml")
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "trip": {
+        "timezone": "America/Phoenix",
+        "timezone_fallback_offset_hours": -7,
+        "timezone_label": "MST",
+        "default_days": ["1"],
+    },
+    "paths": {
+        "gpx_dir": "data/gpx",
+        "photos_dir": "data/photos",
+        "descriptions_dir": "data/descriptions",
+        "waypoints_csv": "data/waypoints.csv",
+        "output_dir": "output",
+        "review_subdir": "_review",
+        "output_xlsx": "output/gpx_tracks.xlsx",
+        "credentials_path": "credentials/client_secret.json",
+        "token_path": "credentials/token.json",
+        "exiftool_path": None,
+    },
+    "media": {
+        "image_exts": [".jpg", ".jpeg", ".heic", ".heif", ".tif", ".tiff", ".webp", ".png"],
+        "video_exts": [".mp4", ".mov", ".m4v"],
+    },
+    "telemetry": {
+        "ele_smooth_window": 5,
+        "ele_deadband_ft": 12.0,
+        "off_site_threshold_mi": 1.0,
+        "moving_min_speed_mph": 0.25,
+        "max_moving_gap_sec": 300.0,
+        "min_grade_step_ft": 15.0,
+        "max_abs_grade_pct": 100.0,
+    },
+    "story_units": {
+        "max_items_per_unit": 24,
+        "min_unit_size": 6,
+        "large_gap_min_unit_size": 3,
+        "large_gap_min": 90.0,
+        "large_gap_mi": 5.0,
+        "unit_base_cost": 10.5,
+        "phase_change_bonus": 6.0,
+        "large_gap_bonus": 14.0,
+    },
+    "contact_sheet": {
+        "cols": 4,
+        "cell_img_w": 560,
+        "cell_img_h": 420,
+        "jpeg_quality": 88,
+    },
+    "google_drive": {
+        "default_sheet_title": None,
+        "default_drive_folder": None,
+    },
+    "tagging": {
+        "sync_to_review": True,
+        "google_photos_warn_chars": 1000,
+        "iptc_max_bytes": 2000,
+        "instagram_story_max_chars": 2200,
+    },
+    "alignment": {
+        "outlier_threshold_ft": 100.0,
+        "gpx_gap_warn_min": 15.0,
+        "max_outliers_per_track": 10,
+    },
+}
+
+# Fixed-offset regex: matches "-7", "+5", "-07:00", "UTC-7", "UTC+05:30"
+FIXED_OFFSET_RE = re.compile(r"^(?:UTC)?\s*([+-]?)(\d{1,2})(?::(\d{2}))?$", re.IGNORECASE)
+
+# Year-round fixed-offset IANA zones safe to fall back without tzdata on Windows
+KNOWN_NO_DST_OFFSETS: dict[str, float] = {
+    "america/phoenix": -7.0,
+    "us/arizona": -7.0,
+    "utc": 0.0,
+    "etc/utc": 0.0,
+    "etc/gmt": 0.0,
+    "pacific/honolulu": -10.0,
+}
+
+
+# =============================================================================
+# Typed Configuration Dataclasses
+# =============================================================================
+
+@dataclass(frozen=True)
+class TripConfig:
+    """Trip-level timezone and default day-selection settings."""
+
+    timezone_name: str
+    tz: tzinfo
+    tz_label: str
+    default_days: list[str] | None
+
+
+@dataclass(frozen=True)
+class PathsConfig:
+    """Shared input, output, credential, and ExifTool paths."""
+
+    gpx_dir: Path
+    photos_dir: Path
+    descriptions_dir: Path
+    waypoints_csv: Path
+    output_dir: Path
+    review_subdir: str
+    output_xlsx: Path
+    credentials_path: Path
+    token_path: Path
+    exiftool_path: Path | None
+
+
+@dataclass(frozen=True)
+class MediaConfig:
+    """Supported photo and video extensions shared across scripts."""
+
+    image_exts: frozenset[str]
+    video_exts: frozenset[str]
+
+    @property
+    def all_media_exts(self) -> frozenset[str]:
+        """Return the union of supported image and video extensions."""
+        return self.image_exts | self.video_exts
+
+
+@dataclass(frozen=True)
+class TelemetryConfig:
+    """Shared elevation smoothing, off-site detection, and pace/grade knobs."""
+
+    ele_smooth_window: int
+    ele_deadband_ft: float
+    off_site_threshold_mi: float
+    moving_min_speed_mph: float
+    max_moving_gap_sec: float
+    min_grade_step_ft: float
+    max_abs_grade_pct: float
+
+
+@dataclass(frozen=True)
+class StoryUnitsConfig:
+    """Dynamic programming (DP) story-unit partitioning knobs."""
+
+    max_items_per_unit: int
+    min_unit_size: int
+    large_gap_min_unit_size: int
+    large_gap_min: float
+    large_gap_mi: float
+    unit_base_cost: float
+    phase_change_bonus: float
+    large_gap_bonus: float
+
+
+@dataclass(frozen=True)
+class ContactSheetConfig:
+    """Contact sheet grid layout and JPEG encoding parameters."""
+
+    cols: int
+    cell_img_w: int
+    cell_img_h: int
+    jpeg_quality: int
+
+
+@dataclass(frozen=True)
+class GoogleDriveConfig:
+    """Default Google Sheet title and Drive folder settings."""
+
+    default_sheet_title: str | None
+    default_drive_folder: str | None
+
+
+@dataclass(frozen=True)
+class TaggingConfig:
+    """Metadata length thresholds and ``_review/`` sync controls."""
+
+    sync_to_review: bool
+    google_photos_warn_chars: int
+    iptc_max_bytes: int
+    instagram_story_max_chars: int
+
+
+@dataclass(frozen=True)
+class AlignmentConfig:
+    """Pre-flight alignment diagnostic thresholds."""
+
+    outlier_threshold_ft: float
+    gpx_gap_warn_min: float
+    max_outliers_per_track: int
+
+
+@dataclass(frozen=True)
+class CairnConfig:
+    """Complete, validated ``cairn-log`` configuration object."""
+
+    source_path: Path | None
+    trip: TripConfig
+    paths: PathsConfig
+    media: MediaConfig
+    telemetry: TelemetryConfig
+    story_units: StoryUnitsConfig
+    contact_sheet: ContactSheetConfig
+    google_drive: GoogleDriveConfig
+    tagging: TaggingConfig
+    alignment: AlignmentConfig
+
+
+# =============================================================================
+# Timezone & Helper Functions
+# =============================================================================
+
+def format_utc_offset(dt_or_delta: datetime | timedelta | None) -> str:
+    """Format a UTC offset (from a ``datetime`` or ``timedelta``) as ``±HH:MM``."""
+    delta = dt_or_delta.utcoffset() if isinstance(dt_or_delta, datetime) else dt_or_delta
+    if delta is None:
+        return "+00:00"
+    total_minutes = int(round(delta.total_seconds() / 60.0))
+    sign = "-" if total_minutes < 0 else "+"
+    hours, mins = divmod(abs(total_minutes), 60)
+    return f"{sign}{hours:02d}:{mins:02d}"
+
+
+def resolve_timezone(
+    tz_spec: str | int | float,
+    fallback_offset_hours: float = -7.0,
+    explicit_label: str | None = None,
+) -> tuple[str, tzinfo, str]:
+    """Resolve an IANA timezone name or fixed UTC offset into ``(name, tzinfo, label)``.
+
+    Handles three input styles cleanly:
+      1. Numeric hours (e.g., ``-7``, ``-6.5``)
+      2. Fixed-offset strings (e.g., ``"-07:00"``, ``"UTC-7"``, ``"+05:30"``)
+      3. IANA timezone names (e.g., ``"America/Phoenix"``, ``"America/Denver"``)
+
+    On Windows machines without ``tzdata`` installed, falls back cleanly for
+    fixed-offset zones like ``America/Phoenix`` (UTC-7) and warns before using
+    ``fallback_offset_hours`` for DST-observing zones.
+    """
+    # 1. Numeric UTC offset (e.g., -7)
+    if isinstance(tz_spec, (int, float)) and not isinstance(tz_spec, bool):
+        delta = timedelta(hours=float(tz_spec))
+        tz_obj: tzinfo = timezone(delta)
+        off_str = format_utc_offset(delta)
+        label = explicit_label or f"UTC{off_str}"
+        return f"UTC{off_str}", tz_obj, label
+
+    raw = str(tz_spec).strip()
+    if not raw:
+        raise ValueError("trip.timezone cannot be empty.")
+
+    # 2. Fixed-offset string (e.g., "-07:00", "UTC-7", "+02:00")
+    m = FIXED_OFFSET_RE.match(raw)
+    if m:
+        sign_ch, hrs_s, mins_s = m.groups()
+        sign = -1 if sign_ch == "-" else 1
+        hrs = int(hrs_s)
+        mins = int(mins_s) if mins_s else 0
+        if hrs > 23 or mins > 59:
+            raise ValueError(f"Invalid UTC offset in trip.timezone: '{raw}'")
+        delta = timedelta(minutes=sign * (hrs * 60 + mins))
+        tz_obj = timezone(delta)
+        off_str = format_utc_offset(delta)
+        label = explicit_label or f"UTC{off_str}"
+        return raw, tz_obj, label
+
+    # 3. IANA timezone name via stdlib zoneinfo
+    try:
+        tz_obj = ZoneInfo(raw)
+        derived = datetime.now(tz_obj).tzname() or "Local"
+        label = explicit_label or (derived if re.fullmatch(r"[A-Za-z0-9_+-]{2,8}", derived) else "Local")
+        return raw, tz_obj, label
+    except ZoneInfoNotFoundError:
+        low = raw.lower()
+        if low in KNOWN_NO_DST_OFFSETS:
+            delta = timedelta(hours=KNOWN_NO_DST_OFFSETS[low])
+            tz_obj = timezone(delta)
+            default_lbl = "MST" if low in {"america/phoenix", "us/arizona"} else (
+                "UTC" if KNOWN_NO_DST_OFFSETS[low] == 0.0 else f"UTC{format_utc_offset(delta)}"
+            )
+            return raw, tz_obj, (explicit_label or default_lbl)
+
+        delta = timedelta(hours=float(fallback_offset_hours))
+        off_str = format_utc_offset(delta)
+        print(
+            f"[CONFIG WARN] Timezone '{raw}' could not be loaded (Windows requires `pip install tzdata` "
+            f"for IANA zones). Falling back to fixed UTC{off_str}.",
+            file=sys.stderr,
+        )
+        return raw, timezone(delta), (explicit_label or f"UTC{off_str}")
+
+
+def _deep_merge_config(
+    defaults: dict[str, Any],
+    overrides: dict[str, Any],
+    prefix: str = "",
+) -> dict[str, Any]:
+    """Recursively merge ``overrides`` onto a copy of ``defaults``, warning on unknown keys."""
+    merged = copy.deepcopy(defaults)
+    for key, val in overrides.items():
+        full_key = f"{prefix}.{key}" if prefix else key
+        if key not in merged:
+            print(f"[CONFIG WARN] Unknown configuration key ignored: '{full_key}'", file=sys.stderr)
+            continue
+        if isinstance(merged[key], dict) and isinstance(val, dict):
+            merged[key] = _deep_merge_config(merged[key], val, prefix=full_key)
+        else:
+            merged[key] = val
+    return merged
+
+
+def _normalize_exts(values: Any, field_name: str) -> frozenset[str]:
+    """Normalize an iterable of file extensions into lowercased dotted strings."""
+    if not isinstance(values, (list, tuple, set, frozenset)) or not values:
+        raise ValueError(f"{field_name} must be a non-empty list of file extensions.")
+    out = set()
+    for item in values:
+        s = str(item).strip().lower()
+        if not s:
+            continue
+        out.add(s if s.startswith(".") else f".{s}")
+    if not out:
+        raise ValueError(f"{field_name} must contain at least one valid extension.")
+    return frozenset(out)
+
+
+def _optional_str(val: Any) -> str | None:
+    """Convert an optional config scalar to a stripped string or ``None``."""
+    if val is None:
+        return None
+    s = str(val).strip()
+    return s if s else None
+
+
+def _optional_path(val: Any) -> Path | None:
+    """Convert an optional config path string to a ``Path`` or ``None``."""
+    s = _optional_str(val)
+    return Path(s) if s is not None else None
+
+
+
+def _strip_inline_yaml_comment(raw: str) -> str:
+    """Strip an unquoted trailing ``# comment`` from a YAML value string."""
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(raw):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or raw[idx - 1].isspace():
+                return raw[:idx].rstrip()
+    return raw.strip()
+
+
+def _parse_yaml_scalar(raw: str) -> Any:
+    """Parse a YAML scalar value (str, int, float, bool, None, or inline list)."""
+    val = _strip_inline_yaml_comment(raw).strip()
+    if not val or val.lower() in {"null", "~"}:
+        return None
+    if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+        inner = val[1:-1]
+        if val[0] == '"':
+            return inner.replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\")
+        return inner.replace("''", "'")
+    if val.startswith("[") and val.endswith("]"):
+        inner = val[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_yaml_scalar(part) for part in inner.split(",") if part.strip()]
+    low = val.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if re.fullmatch(r"[+-]?\d+", val):
+        return int(val)
+    if re.fullmatch(r"[+-]?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?", val):
+        return float(val)
+    return val
+
+
+def _parse_yaml_fallback(yaml_text: str) -> dict[str, Any]:
+    """Pure-Python fallback parser for cairn-log's section-based ``config.yml``.
+
+    Supports top-level mappings, nested section mappings, block lists, inline
+    lists, comments, quoted strings, booleans, ints, floats, and ``null`` so
+    ``config.py`` still works cleanly even before ``pip install PyYAML``.
+    """
+    root: dict[str, Any] = {}
+    current_section: dict[str, Any] | None = None
+    current_list_target: list[Any] | None = None
+
+    for raw_line in yaml_text.splitlines():
+        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        stripped = raw_line.strip()
+
+        # List item under an active list key
+        if stripped.startswith("- ") or stripped == "-":
+            if current_list_target is None:
+                raise ValueError(f"Unexpected YAML list item without parent key: {raw_line}")
+            item_raw = stripped[2:] if stripped.startswith("- ") else ""
+            current_list_target.append(_parse_yaml_scalar(item_raw))
+            continue
+
+        if ":" not in stripped:
+            raise ValueError(f"Invalid YAML line in config file: {raw_line}")
+
+        key_part, _, val_part = stripped.partition(":")
+        key = key_part.strip()
+        val_clean = _strip_inline_yaml_comment(val_part).strip()
+
+        if indent == 0:
+            current_list_target = None
+            if not val_clean:
+                sec: dict[str, Any] = {}
+                root[key] = sec
+                current_section = sec
+            else:
+                root[key] = _parse_yaml_scalar(val_clean)
+                current_section = None
+        else:
+            if current_section is None:
+                raise ValueError(f"Indented YAML key '{key}' has no parent section.")
+            if not val_clean:
+                new_list: list[Any] = []
+                current_section[key] = new_list
+                current_list_target = new_list
+            else:
+                current_section[key] = _parse_yaml_scalar(val_clean)
+                current_list_target = None
+
+    return root
+
+
+# =============================================================================
+# Public Loader Entry Point
+# =============================================================================
+
+def load_config(config_path: Path | str | None = None) -> CairnConfig:
+    """Load, merge, and validate ``cairn-log`` settings from ``config.yml``.
+
+    Args:
+        config_path: Optional path to a YAML configuration file. When ``None``,
+            looks for ``config.yml`` in the current working directory (and next
+            to ``config.py``), falling back cleanly to built-in defaults if no
+            file exists. If an explicit path is supplied and missing, raises
+            ``FileNotFoundError``.
+
+    Returns:
+        Validated ``CairnConfig`` dataclass.
+    """
+    resolved_path: Path | None = None
+    if config_path is not None:
+        candidate = Path(config_path)
+        if not candidate.is_file():
+            raise FileNotFoundError(f"Configuration file not found: {candidate.resolve()}")
+        resolved_path = candidate
+    else:
+        for cand in (DEFAULT_CONFIG_PATH, Path(__file__).resolve().parent / DEFAULT_CONFIG_PATH.name):
+            if cand.is_file():
+                resolved_path = cand
+                break
+
+    raw_overrides: dict[str, Any] = {}
+    if resolved_path is not None:
+        raw_text = resolved_path.read_text(encoding="utf-8-sig")
+        loaded = yaml.safe_load(raw_text) if YAML_AVAILABLE else _parse_yaml_fallback(raw_text)
+        if loaded is not None:
+            if not isinstance(loaded, dict):
+                raise ValueError(f"{resolved_path}: Root YAML structure must be a mapping (key: value).")
+            raw_overrides = loaded
+
+    merged = _deep_merge_config(DEFAULT_CONFIG, raw_overrides)
+
+    # --- Validate & construct typed sections ---
+    t_sec = merged["trip"]
+    tz_name, tz_obj, tz_label = resolve_timezone(
+        t_sec["timezone"],
+        fallback_offset_hours=float(t_sec["timezone_fallback_offset_hours"]),
+        explicit_label=_optional_str(t_sec.get("timezone_label")),
+    )
+    raw_days = t_sec.get("default_days")
+    if raw_days is None:
+        default_days: list[str] | None = None
+    elif isinstance(raw_days, (list, tuple)):
+        default_days = [str(x).strip() for x in raw_days if str(x).strip()]
+    else:
+        default_days = [str(raw_days).strip()] if str(raw_days).strip() else None
+
+    trip_cfg = TripConfig(
+        timezone_name=tz_name,
+        tz=tz_obj,
+        tz_label=tz_label,
+        default_days=default_days,
+    )
+
+    p_sec = merged["paths"]
+    paths_cfg = PathsConfig(
+        gpx_dir=Path(str(p_sec["gpx_dir"])),
+        photos_dir=Path(str(p_sec["photos_dir"])),
+        descriptions_dir=Path(str(p_sec["descriptions_dir"])),
+        waypoints_csv=Path(str(p_sec["waypoints_csv"])),
+        output_dir=Path(str(p_sec["output_dir"])),
+        review_subdir=str(p_sec["review_subdir"] or "").strip(),
+        output_xlsx=Path(str(p_sec["output_xlsx"])),
+        credentials_path=Path(str(p_sec["credentials_path"])),
+        token_path=Path(str(p_sec["token_path"])),
+        exiftool_path=_optional_path(p_sec.get("exiftool_path")),
+    )
+
+    m_sec = merged["media"]
+    media_cfg = MediaConfig(
+        image_exts=_normalize_exts(m_sec["image_exts"], "media.image_exts"),
+        video_exts=_normalize_exts(m_sec["video_exts"], "media.video_exts"),
+    )
+
+    tel_sec = merged["telemetry"]
+    ele_win = int(tel_sec["ele_smooth_window"])
+    if ele_win < 1:
+        raise ValueError("telemetry.ele_smooth_window must be >= 1.")
+    telemetry_cfg = TelemetryConfig(
+        ele_smooth_window=ele_win,
+        ele_deadband_ft=float(tel_sec["ele_deadband_ft"]),
+        off_site_threshold_mi=float(tel_sec["off_site_threshold_mi"]),
+        moving_min_speed_mph=float(tel_sec["moving_min_speed_mph"]),
+        max_moving_gap_sec=float(tel_sec["max_moving_gap_sec"]),
+        min_grade_step_ft=float(tel_sec["min_grade_step_ft"]),
+        max_abs_grade_pct=float(tel_sec["max_abs_grade_pct"]),
+    )
+
+    u_sec = merged["story_units"]
+    max_items = int(u_sec["max_items_per_unit"])
+    min_unit = int(u_sec["min_unit_size"])
+    lg_min_unit = int(u_sec["large_gap_min_unit_size"])
+    if not (1 <= lg_min_unit <= min_unit <= max_items):
+        raise ValueError(
+            "story_units requires: 1 <= large_gap_min_unit_size <= min_unit_size <= max_items_per_unit."
+        )
+    units_cfg = StoryUnitsConfig(
+        max_items_per_unit=max_items,
+        min_unit_size=min_unit,
+        large_gap_min_unit_size=lg_min_unit,
+        large_gap_min=float(u_sec["large_gap_min"]),
+        large_gap_mi=float(u_sec["large_gap_mi"]),
+        unit_base_cost=float(u_sec["unit_base_cost"]),
+        phase_change_bonus=float(u_sec["phase_change_bonus"]),
+        large_gap_bonus=float(u_sec["large_gap_bonus"]),
+    )
+
+    cs_sec = merged["contact_sheet"]
+    cols = int(cs_sec["cols"])
+    jpeg_q = int(cs_sec["jpeg_quality"])
+    if cols < 1:
+        raise ValueError("contact_sheet.cols must be >= 1.")
+    if not (1 <= jpeg_q <= 95):
+        raise ValueError("contact_sheet.jpeg_quality must be between 1 and 95.")
+    sheet_cfg = ContactSheetConfig(
+        cols=cols,
+        cell_img_w=int(cs_sec["cell_img_w"]),
+        cell_img_h=int(cs_sec["cell_img_h"]),
+        jpeg_quality=jpeg_q,
+    )
+
+    gd_sec = merged["google_drive"]
+    drive_cfg = GoogleDriveConfig(
+        default_sheet_title=_optional_str(gd_sec.get("default_sheet_title")),
+        default_drive_folder=_optional_str(gd_sec.get("default_drive_folder")),
+    )
+
+    tag_sec = merged["tagging"]
+    tagging_cfg = TaggingConfig(
+        sync_to_review=bool(tag_sec["sync_to_review"]),
+        google_photos_warn_chars=int(tag_sec["google_photos_warn_chars"]),
+        iptc_max_bytes=int(tag_sec["iptc_max_bytes"]),
+        instagram_story_max_chars=int(tag_sec["instagram_story_max_chars"]),
+    )
+
+    aln_sec = merged["alignment"]
+    alignment_cfg = AlignmentConfig(
+        outlier_threshold_ft=float(aln_sec["outlier_threshold_ft"]),
+        gpx_gap_warn_min=float(aln_sec["gpx_gap_warn_min"]),
+        max_outliers_per_track=int(aln_sec["max_outliers_per_track"]),
+    )
+
+    return CairnConfig(
+        source_path=resolved_path,
+        trip=trip_cfg,
+        paths=paths_cfg,
+        media=media_cfg,
+        telemetry=telemetry_cfg,
+        story_units=units_cfg,
+        contact_sheet=sheet_cfg,
+        google_drive=drive_cfg,
+        tagging=tagging_cfg,
+        alignment=alignment_cfg,
+    )

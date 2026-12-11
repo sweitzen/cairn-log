@@ -8,22 +8,25 @@ A local Python pipeline that turns raw multi-day hiking photos, videos, and GPX 
 
 ## How the Hybrid Workflow Works
 
-1. **Pre-flight alignment check (`check_alignment.py`):** Verifies that your photo EXIF timestamps, timezone offsets, and GPS coordinates match your GPX tracks across all trip days—catching clock drift, DST mismatches, camera quirks, or GPX recording gaps before exporting.
-2. **GPX-to-spreadsheet conversion (`gpx_to_excel.py`):** Converts verbose raw GPX XML files into a flat, multi-tab Excel workbook (`output/gpx_tracks.xlsx`) and optionally uploads/converts it directly into a native **Google Sheet** in your Google Drive so Gemini and notebook sources can read every trackpoint, mileage marker, and smoothed elevation metric cleanly.
-3. **Deterministic story-unit export (`export_units.py`):** Handles the exact geospatial math—reading raw EXIF metadata, interpolating positions along your GPX tracks, smoothing elevation noise, partitioning each day into natural ≤ 24-item story units via dynamic programming, copying raw media into subfolders, and rendering numbered contact sheets plus a day-level `manifest.md`.
-4. **Visual synthesis & storytelling (LLM):** You upload one day's `manifest.md` and story-unit photos/videos (or contact sheets)—optionally alongside the converted Google Sheet as a notebook source—into an AI chat (such as Gemini) to identify landmarks, draft story-unit narratives and per-photo captions, and save your verified/edited master Markdown files into `data/descriptions/<YYYY-MM-DD>/DayXX_YY_descriptions.md`.
-5. **Lossless metadata tagging & review sync (`media_metadata_tagger.py`):** Parses each Markdown file in `data/descriptions/`, validates exact file counts and 1-to-1 filenames, losslessly embeds the unit title, frontmatter tags, and per-item descriptions into the exported photos, screenshots, and `.mp4` clips under `output/` using **ExifTool**, and copies each validated `DayXX_YY_descriptions.md` into `output/<YYYY-MM-DD>/_review/` right beside `manifest.md` and the contact sheets.
+1. **Central configuration (`config.yml` + `config.py`):** Defines trip timezone, input/output paths, elevation smoothing, DP partitioning knobs, contact sheet dimensions, Google Drive defaults, and metadata length thresholds in one place—shared automatically across all four scripts.
+2. **Pre-flight alignment check (`check_alignment.py`):** Verifies that your photo EXIF timestamps, timezone offsets, and GPS coordinates match your GPX tracks across all trip days—catching clock drift, DST mismatches, camera quirks, or GPX recording gaps before exporting.
+3. **GPX-to-spreadsheet conversion (`gpx_to_excel.py`):** Converts verbose raw GPX XML files into a flat, multi-tab Excel workbook (`output/gpx_tracks.xlsx`) and optionally uploads/converts it directly into a native **Google Sheet** in your Google Drive so Gemini and notebook sources can read every trackpoint, mileage marker, and smoothed elevation metric cleanly.
+4. **Deterministic story-unit export (`export_units.py`):** Handles the exact geospatial math—reading raw EXIF metadata, interpolating positions along your GPX tracks, smoothing elevation noise, partitioning each day into natural ≤ 24-item story units via dynamic programming, copying raw media into subfolders, and rendering numbered contact sheets plus a day-level `manifest.md`.
+5. **Visual synthesis & storytelling (LLM):** You upload one day's `manifest.md` and story-unit photos/videos (or contact sheets)—optionally alongside the converted Google Sheet as a notebook source—into an AI chat (such as Gemini) to identify landmarks, draft story-unit narratives and per-photo captions, and save your verified/edited master Markdown files into `data/descriptions/<YYYY-MM-DD>/DayXX_YY_descriptions.md`.
+6. **Lossless metadata tagging & review sync (`media_metadata_tagger.py`):** Parses each Markdown file in `data/descriptions/`, validates exact file counts and 1-to-1 filenames, losslessly embeds the unit title, frontmatter tags, and per-item descriptions into the exported photos, screenshots, and `.mp4` clips under `output/` using **ExifTool**, and copies each validated `DayXX_YY_descriptions.md` into `output/<YYYY-MM-DD>/_review/` right beside `manifest.md` and the contact sheets.
 
 ---
 
 ## Project Directory Structure
 
-### Scripts & Expected Inputs
+### Scripts, Config & Expected Inputs
 
 ```text
 cairn-log/
 ├── README.md
 ├── requirements.txt                                 # Python package dependencies
+├── config.yml                                       # Central trip & pipeline configuration
+├── config.py                                        # Typed YAML loader & validator (shared)
 ├── check_alignment.py                               # Read-only EXIF vs. GPX diagnostic
 ├── export_units.py                                  # Story-unit exporter, sheets & manifest
 ├── gpx_to_excel.py                                  # GPX -> Excel & Google Sheets converter
@@ -84,17 +87,18 @@ pip install -r requirements.txt
 If you only plan to run the local tools (skipping Google Drive upload / Google Sheets conversion), you can install just the core packages instead:
 
 ```bash
-pip install gpxpy Pillow pillow-heif openpyxl
+pip install PyYAML gpxpy Pillow pillow-heif openpyxl
 ```
 
 Dependencies listed in `requirements.txt`:
 
+- `PyYAML` — Parses `config.yml` (via `config.py`) and YAML frontmatter in `media_metadata_tagger.py`.
 - `gpxpy` — Parses GPX tracks, timestamps, elevations, and embedded waypoints.
 - `Pillow` — Reads photo EXIF metadata and renders contact sheets.
 - `pillow-heif` — Optional; enables reading `.heic` / `.heif` images if present.
 - `openpyxl` — Generates formatted multi-sheet `.xlsx` workbooks (`gpx_to_excel.py`).
 - `google-api-python-client`, `google-auth-httplib2`, `google-auth-oauthlib` — Optional; required only when uploading/converting to Google Sheets (`--local-only` works without them).
-- `media_metadata_tagger.py` requires **Python standard library only** (it automatically uses `PyYAML` if installed, or falls back to its built-in YAML frontmatter parser) plus the standalone **ExifTool** executable below.
+- `tzdata` *(optional on Windows)* — Install with `pip install tzdata` if you configure a DST-observing IANA timezone (such as `America/Denver` or `America/Los_Angeles`) in `config.yml`. `America/Phoenix` (Arizona MST, no DST) works on Windows even without `tzdata`.
 
 ### One-Time ExifTool Setup (For Media Metadata Tagging)
 
@@ -107,7 +111,7 @@ Dependencies listed in `requirements.txt`:
    ```bash
    exiftool -ver
    ```
-   *(Even without editing `PATH`, `media_metadata_tagger.py` auto-checks `C:\Tools\ExifTool\exiftool.exe`, `tools/exiftool.exe`, `EXIFTOOL_PATH`, or an explicit `--exiftool` flag.)*
+   *(Even without editing `PATH`, `media_metadata_tagger.py` auto-checks `paths.exiftool_path` in `config.yml`, `EXIFTOOL_PATH`, `C:\Tools\ExifTool\exiftool.exe`, `tools/exiftool.exe`, or an explicit `--exiftool` flag.)*
 
 ### One-Time Google Cloud Setup (For Google Sheets Upload)
 
@@ -122,17 +126,46 @@ To let `gpx_to_excel.py` upload and convert `output/gpx_tracks.xlsx` directly in
 
 ---
 
+## Configuration (`config.yml`)
+
+All shared and trip-level settings live in **`config.yml`** in the project root (loaded and validated by **`config.py`**). Every script follows the same precedence order:
+
+> **CLI flags** `>` **`config.yml`** (or `--config path/to/trip.yml`) `>` **built-in defaults in `config.py`**
+
+If `config.yml` is omitted or only defines the keys you want to override, `config.py` fills in safe defaults automatically and warns on any misspelled keys. **Never store API keys or tokens in `config.yml`**—keep only relative paths to `credentials/client_secret.json` and `credentials/token.json`.
+
+### Key Sections in `config.yml`
+
+| Section | Key Settings | Defaults | Used By |
+| :--- | :--- | :--- | :--- |
+| **`trip`** | `timezone`, `timezone_fallback_offset_hours`, `timezone_label`, `default_days` | `"America/Phoenix"`, `-7`, `"MST"`, `["1"]` | All scripts (`default_days`: `export_units.py`) |
+| **`paths`** | `gpx_dir`, `photos_dir`, `descriptions_dir`, `waypoints_csv`, `output_dir`, `review_subdir`, `output_xlsx`, `credentials_path`, `token_path`, `exiftool_path` | `data/*`, `output`, `_review`, `output/gpx_tracks.xlsx`, `credentials/*`, `null` | All scripts |
+| **`media`** | `image_exts`, `video_exts` | `.jpg`/`.jpeg`/`.heic`/`.tif`/`.webp`/`.png`, `.mp4`/`.mov`/`.m4v` | `check_alignment.py`, `export_units.py`, `media_metadata_tagger.py` |
+| **`telemetry`** | `ele_smooth_window`, `ele_deadband_ft`, `off_site_threshold_mi`, `moving_min_speed_mph`, `max_moving_gap_sec`, `min_grade_step_ft`, `max_abs_grade_pct` | `5`, `12.0`, `1.0`, `0.25`, `300.0`, `15.0`, `100.0` | `export_units.py`, `gpx_to_excel.py` |
+| **`story_units`** | `max_items_per_unit`, `min_unit_size`, `large_gap_min_unit_size`, `large_gap_min`, `large_gap_mi`, `unit_base_cost`, `phase_change_bonus`, `large_gap_bonus` | `24`, `6`, `3`, `90.0`, `5.0`, `10.5`, `6.0`, `14.0` | `export_units.py` |
+| **`contact_sheet`** | `cols`, `cell_img_w`, `cell_img_h`, `jpeg_quality` | `4`, `560`, `420`, `88` | `export_units.py` |
+| **`google_drive`** | `default_sheet_title`, `default_drive_folder` | `null`, `null` | `gpx_to_excel.py` |
+| **`tagging`** | `sync_to_review`, `google_photos_warn_chars`, `iptc_max_bytes`, `instagram_story_max_chars` | `true`, `1000`, `2000`, `2200` | `media_metadata_tagger.py` |
+| **`alignment`** | `outlier_threshold_ft`, `gpx_gap_warn_min`, `max_outliers_per_track` | `100.0`, `15.0`, `10` | `check_alignment.py` |
+
+See the inline comments inside `config.yml` for detailed notes on every setting. You can also maintain separate YAML files per trip and pass `--config path/to/other_trip.yml` to any script.
+
+---
+
 ## Usage
 
-Run from the `cairn-log/` project root:
+Run from the `cairn-log/` project root (every script accepts `--config <path>` to load an alternate YAML file):
 
 ### 1. Verify Alignment Across All Days (Optional Pre-Flight Check)
 
 ```bash
 python check_alignment.py
+
+# Optional overrides
+python check_alignment.py --config config.yml --gpx-dir data/gpx --photos-dir data/photos
 ```
 
-Strictly read-only. Scans every daily folder in `data/photos/` and every `.gpx` file in `data/gpx/`, printing a cross-day summary table plus per-day diagnostics.
+Strictly read-only. Scans every daily folder in `paths.photos_dir` and every `.gpx` file in `paths.gpx_dir`, printing a cross-day summary table plus per-day diagnostics.
 
 ### 2. Preview or Export Story Units
 
@@ -140,7 +173,7 @@ Strictly read-only. Scans every daily folder in `data/photos/` and every `.gpx` 
 # Preview planned story units and breakpoints without writing any files
 python export_units.py --all --dry-run
 
-# Run with default target (DEFAULT_DAYS in export_units.py; defaults to Day 1)
+# Run with default target (trip.default_days in config.yml; defaults to Day 1)
 python export_units.py
 
 # Export specific day(s) by 1-based trip day number or ISO date
@@ -179,7 +212,7 @@ python gpx_to_excel.py --no-summary
 python gpx_to_excel.py --force-new
 ```
 
-Additional CLI flags: `--gpx-dir`, `--output`, `--drive-folder-id` (for uploading into an existing Drive folder created outside this script), `--sheet-id` (to overwrite a specific Sheet ID in place), `--credentials`, and `--token`.
+Additional CLI flags: `--config`, `--gpx-dir`, `--output`, `--drive-folder-id` (for uploading into an existing Drive folder created outside this script), `--sheet-id` (to overwrite a specific Sheet ID in place), `--credentials`, and `--token`.
 
 ### 4. Validate, Tag Exported Media & Sync Descriptions to `_review/`
 
@@ -200,54 +233,61 @@ python media_metadata_tagger.py --all
 # Tag without copying validated .md files into output/<date>/_review/
 python media_metadata_tagger.py --day 1 --no-copy-review
 
-# Fail if any caption exceeds 2,000 UTF-8 bytes (IPTC) or ## Story exceeds 2,200 chars (Instagram)
+# Fail if any caption exceeds iptc_max_bytes or ## Story exceeds instagram_story_max_chars
 python media_metadata_tagger.py --day 1 --strict
 ```
 
-Additional CLI flags: `--descriptions-dir`, `--output-dir`, and `--exiftool` (explicit path to `exiftool.exe`).
+Additional CLI flags: `--config`, `--descriptions-dir`, `--output-dir`, and `--exiftool` (explicit path to `exiftool.exe`).
 
 ---
 
 ## Scripts & Pipeline Architecture
 
+### `config.py` & `config.yml` — Shared Configuration Loader
+- Deep-merges `config.yml` onto built-in defaults, warns on unrecognized keys, and validates numeric constraints up front.
+- Resolves `trip.timezone` from either an IANA timezone name (via Python's stdlib `zoneinfo`, automatically handling Daylight Saving Time on future trips) or a fixed UTC offset (e.g., `"-07:00"`), with a built-in fallback for fixed-offset zones like `America/Phoenix` on Windows.
+- Keeps shared settings (`telemetry.ele_smooth_window`, `telemetry.ele_deadband_ft`, `paths.*`, `media.*`, and `trip.timezone`) strictly synchronized across all four scripts.
+
+---
+
 ### `check_alignment.py` — Multi-Day Alignment Diagnostic
 Use this whenever you add a new trip, mix photos from multiple cameras/phones, or compare parallel GPX tracks (e.g., OnX Backcountry vs. GPS Logger) on the same day.
-- **Automatic Date Matching:** Pairs each daily photo folder with all `.gpx` files whose trackpoints fall on that local date (`AZ_TZ`, UTC-7).
+- **Automatic Date Matching:** Pairs each daily photo folder with all `.gpx` files whose trackpoints fall on that local date (`trip.timezone`).
 - **Metadata Inventory:** Reports camera models, EXIF timezone offsets (`*` flags assumed offsets), missing GPS tags, read errors, and non-image files (such as `.mp4` clips).
 - **Window & Spatial Accuracy:** Counts photos taken `BEFORE` / `INSIDE` / `AFTER` the GPX recording window, and compares embedded EXIF GPS against time-interpolated GPX coordinates (median/max spatial error in feet, nearest-point-on-track distance, and median EXIF vs. GPX elevation difference).
 - **Clock / Timezone Shift Diagnostic:** Automatically tests `±1h` and `±2h` timestamp shifts whenever misalignment is detected, immediately catching a camera left on home time or DST.
-- **Outlier & Gap Detection:** Lists spatial outliers (`> 100 ft`) and flags long GPX recording pauses (`≥ 15 min`).
+- **Outlier & Gap Detection:** Lists spatial outliers (`> alignment.outlier_threshold_ft`) and flags long GPX recording pauses (`≥ alignment.gpx_gap_warn_min`).
 
 ---
 
 ### `export_units.py` — Story-Unit Exporter
 
 #### 1. GPX Loading & Elevation Smoothing
-Every `.gpx` file in `data/gpx/` is parsed into chronologically sorted trackpoints (converting UTC timestamps to local time).
+Every `.gpx` file in `paths.gpx_dir` is parsed into chronologically sorted trackpoints (converting UTC timestamps to local time).
 - **Cumulative Distance:** Calculated along the trail using 2D Haversine great-circle distances.
-- **Smoothed Climb / Descent:** Raw GPS elevation contains small vertical bounce that inflates cumulative climb/descent totals. `export_units.py` applies a centered **5-point rolling average** followed by a **12 ft hysteresis deadband** before integrating uphill gain and downhill loss.
+- **Smoothed Climb / Descent:** Raw GPS elevation contains small vertical bounce that inflates cumulative climb/descent totals. `export_units.py` applies a centered rolling average (`telemetry.ele_smooth_window`) followed by a hysteresis deadband (`telemetry.ele_deadband_ft`) before integrating uphill gain and downhill loss.
 
 #### 2. Global Media Ingestion & Local-Date Re-Bucketing
-All daily folders under `data/photos/` are scanned together—even when exporting a single day—before filtering to your requested target day(s).
-- **Supported Formats:** Photos (`.jpg`, `.jpeg`, `.heic`, `.heif`, `.tif`, `.tiff`, `.webp`, `.png`, including `*_GPS Status.jpg` screenshots) and videos (`.mp4`, `.mov`, `.m4v`).
+All daily folders under `paths.photos_dir` are scanned together—even when exporting a single day—before filtering to your requested target day(s).
+- **Supported Formats:** Configured under `media.image_exts` and `media.video_exts` (including `*_GPS Status.jpg` screenshots and `.mp4` clips).
 - **Timestamp Extraction:**
   - *Photos:* EXIF `DateTimeOriginal` + `OffsetTimeOriginal` (falling back to `YYYYMMDD_HHMMSS` filenames).
   - *Videos:* Local `YYYYMMDD_HHMMSS` filenames first, then pure-Python MP4 `moov/mvhd` atom parsing, then filesystem `mtime`.
-- **Midnight Rollover Fix:** Every file is bucketed by its true local date (`AZ_TZ`, UTC-7). Late-night camp photos (e.g., 23:12–23:38 MST) that rolled into the next day's folder due to UTC timestamps are automatically folded back into the evening they were actually shot.
+- **Midnight Rollover Fix:** Every file is bucketed by its true local date (`trip.timezone`). Late-night camp photos (e.g., 23:12–23:38 local time) that rolled into the next day's folder due to UTC timestamps are automatically folded back into the evening they were actually shot.
 
 #### 3. GPX Synchronization & Phase Tagging
 Each media item is matched by timestamp to its day's GPX track:
 - `PRE` — Taken before GPX tracking started (anchored to mile `0.00` and starting elevation).
 - `TRAIL` — Linearly interpolated between bracketing GPX trackpoints for exact coordinates, mileage, elevation, and cumulative climb/descent.
 - `POST` — Taken after GPX tracking stopped (anchored to the day's final trail mileage and ending elevation).
-- **Off-Site Detection:** For `PRE` / `POST` items, actual EXIF GPS coordinates are checked against the trailhead/camp anchor. Any unit ≥ 1.0 mile from the GPX endpoint (such as a post-hike drive or dinner) preserves its real EXIF coordinates and is flagged with `*` in `manifest.md` and on its contact sheet.
+- **Off-Site Detection:** For `PRE` / `POST` items, actual EXIF GPS coordinates are checked against the trailhead/camp anchor. Any unit ≥ `telemetry.off_site_threshold_mi` from the GPX endpoint (such as a post-hike drive or dinner) preserves its real EXIF coordinates and is flagged with `*` in `manifest.md` and on its contact sheet.
 
 #### 4. Dynamic Programming (DP) Story-Unit Partitioning
 Instead of slicing blindly every 24 photos or using greedy top-down splits, `partition_story_units_dp()` evaluates all valid partitions of a day simultaneously in O(N × 24) time to find the globally optimal grouping:
-- **Hard Cap:** Every unit contains ≤ 24 items (photos + videos combined).
-- **Target Size:** Prefers cohesive units of 12–24 items while discouraging unnecessary fragmentation (`UNIT_BASE_COST`).
+- **Hard Cap:** Every unit contains ≤ `story_units.max_items_per_unit` items (photos + videos combined).
+- **Target Size:** Prefers cohesive units of 12–24 items while discouraging unnecessary fragmentation (`story_units.unit_base_cost`).
 - **Boundary Rewards:** Rewards splitting at large elapsed time gaps, significant trail distance (or off-track EXIF GPS movement), and `PRE → TRAIL` / `TRAIL → POST` transitions.
-- **Large-Gap Override:** Normal units have a floor of 6 items, but if a small set of **3–5 items** is isolated on both sides by a large gap (≥ 90 minutes or ≥ 5 miles)—such as a brief pre-dawn or late-night starlight shoot—it is preserved as its own standalone story unit.
+- **Large-Gap Override:** Normal units have a floor of `story_units.min_unit_size`, but if a small set of `large_gap_min_unit_size`–5 items is isolated on both sides by a large gap (≥ `large_gap_min` or ≥ `large_gap_mi`)—such as a brief pre-dawn or late-night starlight shoot—it is preserved as its own standalone story unit.
 
 #### 5. Contact Sheets & Day Manifest
 All review artifacts for a day are collected in `output/<YYYY-MM-DD>/_review/`:
@@ -265,25 +305,25 @@ All review artifacts for a day are collected in `output/<YYYY-MM-DD>/_review/`:
 ---
 
 ### `gpx_to_excel.py` — GPX-to-Excel & Google Sheets Converter
-Converts every `.gpx` file in `data/gpx/` into a clean, multi-sheet Excel workbook (`output/gpx_tracks.xlsx`) and pushes it directly into Google Drive as a native Google Sheet.
+Converts every `.gpx` file in `paths.gpx_dir` into a clean, multi-sheet Excel workbook (`paths.output_xlsx`) and pushes it directly into Google Drive as a native Google Sheet.
 
 - **Built for AI & Google Sheets Ingestion:**
   - Every tab places headers strictly in **Row 1** with data starting in Row 2 (no merged title banners above Row 1), frozen at `A2` with AutoFilter enabled.
   - All metrics are written as **pre-computed numeric values** rather than uncached `openpyxl` formulas, ensuring Gemini sources and Google Sheets never encounter blank formula cells.
 - **Workbook Tabs:**
   - **`Summary`** *(optional; omit with `--no-summary`)*: 26-column cross-day table with day number, date, sheet name, route title, point/segment counts, local time window, total/moving/stopped durations, rest percentage, 2D and 3D distances, elevation start/end/min/max/net, smoothed gain/loss, overall/moving speeds, and waypoint count.
-  - **Per-GPX Track Sheets** (`D01_2026-11-22_<RouteSlug>`): Ordered chronologically with word-aligned, case-insensitively unique names capped at Excel's 31-character limit. Each sheet contains **21 per-trackpoint columns**: `Point_Index`, `Segment`, `Time_MST`, `Time_UTC`, `Elapsed_Min`, `Step_Sec`, `Latitude`, `Longitude`, `Elevation_m`, `Elevation_ft`, `Smooth_Ele_ft`, `Step_Dist_2D_ft`, `Step_Dist_3D_ft`, `Cum_Dist_2D_mi`, `Cum_Dist_3D_mi`, `Net_Ele_Change_ft`, `Cum_Gain_ft`, `Cum_Loss_ft`, `Step_Speed_mph`, `Step_Grade_pct`, and `Moving`.
+  - **Per-GPX Track Sheets** (`D01_2026-11-22_<RouteSlug>`): Ordered chronologically with word-aligned, case-insensitively unique names capped at Excel's 31-character limit. Each sheet contains **21 per-trackpoint columns**: `Point_Index`, `Segment`, `Time_<TZ>`, `Time_UTC`, `Elapsed_Min`, `Step_Sec`, `Latitude`, `Longitude`, `Elevation_m`, `Elevation_ft`, `Smooth_Ele_ft`, `Step_Dist_2D_ft`, `Step_Dist_3D_ft`, `Cum_Dist_2D_mi`, `Cum_Dist_3D_mi`, `Net_Ele_Change_ft`, `Cum_Gain_ft`, `Cum_Loss_ft`, `Step_Speed_mph`, `Step_Grade_pct`, and `Moving`.
   - **`Waypoints`** *(auto-created only when any GPX includes `<wpt>` elements)*: Consolidated table of embedded GPX waypoints (`Source_GPX`, `Waypoint_Name`, `Latitude`, `Longitude`, `Elevation_m`, `Elevation_ft`, `Description`).
-- **Metric Parity & Extra Telemetry:** Matches `export_units.py`'s 2D Haversine mileage, 5-point rolling elevation smoother, and 12 ft hysteresis deadband, while adding 3D slope-adjusted distance, noise-filtered step grade % (skipping steps `< 15 ft`, clamped to `±100%`), and moving vs. rest classification (`≥ 0.25 mph` and gap `≤ 5 min`).
+- **Metric Parity & Extra Telemetry:** Shares `telemetry.ele_smooth_window` and `telemetry.ele_deadband_ft` from `config.yml` with `export_units.py`, while adding 3D slope-adjusted distance, noise-filtered step grade % (skipping steps `< min_grade_step_ft`, clamped to `±max_abs_grade_pct`), and moving vs. rest classification (`≥ moving_min_speed_mph` and gap `≤ max_moving_gap_sec`).
 - **In-Place Google Sheets Sync:** Uses Google Drive API v3 server-side conversion (`application/vnd.google-apps.spreadsheet`) under the least-privilege `drive.file` scope. Re-running updates an existing Google Sheet with the same title in place so its URL and any linked Gemini notebook source stay intact.
 
 ---
 
 ### `media_metadata_tagger.py` — Description Parser, Validator & Lossless Media Tagger
-Reads one human-edited master Markdown file per story unit from `data/descriptions/` (recommended layout: `data/descriptions/<YYYY-MM-DD>/DayXX_YY_descriptions.md`), losslessly injects each item's description, unit title, and tags into the exported copies under `output/` via a single batched ExifTool `-json=` call per unit, and copies each validated Markdown file into `output/<YYYY-MM-DD>/_review/DayXX_YY_descriptions.md`.
+Reads one human-edited master Markdown file per story unit from `paths.descriptions_dir` (recommended layout: `data/descriptions/<YYYY-MM-DD>/DayXX_YY_descriptions.md`), losslessly injects each item's description, unit title, and tags into the exported copies under `paths.output_dir` via a single batched ExifTool `-json=` call per unit, and copies each validated Markdown file into `output/<YYYY-MM-DD>/_review/DayXX_YY_descriptions.md`.
 
 #### 1. Story-Unit Markdown Schema
-Each `.md` file uses YAML frontmatter followed by `## Story` (overall post narrative—**not** written to individual media files) and `## Media` (1-to-1 per-file captions). Master files are discovered recursively under `data/descriptions/` and routed using frontmatter `unit` and `date` fields; synced `_review/` copies are always named canonically as `DayXX_YY_descriptions.md` to match `DayXX_YY_contact_sheet.jpg`:
+Each `.md` file uses YAML frontmatter followed by `## Story` (overall post narrative—**not** written to individual media files) and `## Media` (1-to-1 per-file captions). Master files are discovered recursively under `paths.descriptions_dir` and routed using frontmatter `unit` and `date` fields; synced `_review/` copies are always named canonically as `DayXX_YY_descriptions.md` to match `DayXX_YY_contact_sheet.jpg`:
 
 ```markdown
 ---
@@ -317,17 +357,17 @@ Overall Facebook/Instagram story narrative for this unit...
 
 #### 2. Filename-First Matching & Fail-Fast Pre-Flight Validation
 Before ExifTool modifies a single file in a story unit, `validate_unit()` enforces:
-- **Duplicate-unit protection:** Aborts cleanly if two `.md` files under `data/descriptions/` declare the same `unit` ID.
+- **Duplicate-unit protection:** Aborts cleanly if two `.md` files under `paths.descriptions_dir` declare the same `unit` ID.
 - **Strict filename matching (order-independent):** Every `## Media` line is matched to disk strictly by its filename (`entry.filename.lower()`), never by Markdown bullet order, directory sort order, or `#NN` index numbers. Supports `*_GPS Status.jpg`, `.mp4` videos, and Samsung `(0)` burst filenames.
 - **Exact count & 1-to-1 alignment:** Confirms the target `output/<date>/<unit>/` folder exists, item counts match across `expected_count`, `## Media`, and actual folder files, and there are no duplicates, missing files, extra untagged media files, or blank descriptions. Any error skips the entire unit with zero files modified or copied.
-- **Length checks:** Warns above 1,000 characters per photo/video (Google Photos UI comfort zone); warns (or errors with `--strict`) above 2,000 UTF-8 bytes per photo/video (IPTC `Caption-Abstract` limit) or above 2,200 characters for `## Story` (Instagram post caption limit).
+- **Length checks:** Warns above `tagging.google_photos_warn_chars`; warns (or errors with `--strict`) above `tagging.iptc_max_bytes` UTF-8 bytes per photo/video or above `tagging.instagram_story_max_chars` characters for `## Story`.
 
 #### 3. Cross-App Metadata Mapping & `_review/` Sync
 Executes ExifTool in UTF-8 batch mode with `-overwrite_original -P` (keeping folders clean and preserving original file modification timestamps):
 - **JPEG (`.jpg`, `.jpeg`, including `*_GPS Status.jpg` screenshots):** Writes description to `XMP-dc:Description`, `IPTC:Caption-Abstract`, `EXIF:ImageDescription`, `EXIF:XPComment`, and `EXIF:XPSubject`; unit title to `XMP-dc:Title`, `IPTC:ObjectName`, and `EXIF:XPTitle`; tags to `XMP-dc:Subject`, `IPTC:Keywords`, and `EXIF:XPKeywords` (semicolon-delimited for Windows); plus `IPTC:CodedCharacterSet=UTF8`. *(Keep titles ≤ 64 characters to avoid legacy `IPTC:ObjectName` truncation warnings; full titles are always stored in `XMP-dc:Title` and `EXIF:XPTitle`.)*
 - **MP4 / MOV / M4V videos:** Writes description to `XMP-dc:Description`, `QuickTime:Description`, `QuickTime:Comment`, `ItemList:Description`, and `ItemList:Comment`; unit title to `XMP-dc:Title`, `QuickTime:Title`, and `ItemList:Title`; tags to `XMP-dc:Subject` and `QuickTime:Keywords`.
 - **PNG / TIFF / HEIC / HEIF / WebP:** Writes format-appropriate XMP, EXIF, PNG, and IPTC equivalents.
-- **Automatic `_review/` sync:** After tagging succeeds, copies the validated Markdown file to `output/<YYYY-MM-DD>/_review/DayXX_YY_descriptions.md` (preserving timestamps via `shutil.copy2`; disable with `--no-copy-review`).
+- **Automatic `_review/` sync:** When `tagging.sync_to_review` is `true` (default), copies each validated Markdown file to `output/<YYYY-MM-DD>/_review/DayXX_YY_descriptions.md` after tagging succeeds (disable per-run with `--no-copy-review`).
 
 #### 4. Reusable Parser for Future Apps
 `StoryUnitDescription`, `MediaEntry`, and `parse_description_file()` are cleanly decoupled from ExifTool so future scripts (such as an Instagram, Facebook, or blog publisher) can import `media_metadata_tagger` directly to read each unit's frontmatter, `## Story` body, and `media_by_filename` lookup.
@@ -336,7 +376,7 @@ Executes ExifTool in UTF-8 batch mode with `-overwrite_original -P` (keeping fol
 
 ## Optional: Named Waypoints (`data/waypoints.csv`)
 
-If you place a `data/waypoints.csv` file in `data/` (or if your GPX files include `<wpt>` tags), `export_units.py` automatically annotates every story unit in `manifest.md` with distances to the nearest named landmark at the unit's start and end.
+If you place a `data/waypoints.csv` file in `data/` (or point `paths.waypoints_csv` to one in `config.yml`, or include `<wpt>` tags in your GPX files), `export_units.py` automatically annotates every story unit in `manifest.md` with distances to the nearest named landmark at the unit's start and end.
 
 Expected CSV columns:
 
@@ -345,46 +385,6 @@ Latitude,Longitude,Waypoint_Name
 36.060694,-112.212096,Hermit Trailhead
 36.059978,-112.222060,Santa Maria Spring
 ```
-
----
-
-## Key Configuration Knobs
-
-### `export_units.py`
-
-| Constant | Default | Purpose |
-| :--- | :--- | :--- |
-| `DEFAULT_DAYS` | `["1"]` | Day(s) exported when running `python export_units.py` with no flags (`None` = all days). |
-| `REVIEW_SUBDIR` | `"_review"` | Subfolder inside `output/<date>/` for contact sheets & `manifest.md` (`""` = day root). |
-| `AZ_TZ` | `UTC-7` | Local trip timezone (Arizona MST, no DST). Update in `check_alignment.py`, `export_units.py`, and `gpx_to_excel.py` for other timezones. |
-| `MAX_ITEMS_PER_UNIT` | `24` | Maximum photos + videos per story-unit subfolder. |
-| `MIN_UNIT_SIZE` | `6` | Standard minimum unit size. |
-| `LARGE_GAP_MIN` / `LARGE_GAP_MI` | `90.0` / `5.0` | Gap thresholds that permit smaller standalone units (`LARGE_GAP_MIN_UNIT_SIZE = 3`). |
-| `UNIT_BASE_COST` | `10.5` | Higher values pack units closer to 24 items; lower values split more readily at breaks. |
-| `ELE_SMOOTH_WINDOW` / `ELE_DEADBAND_FT` | `5` / `12.0` | Rolling-average window and deadband threshold for climb/descent smoothing. |
-| `SHEET_COLS` / `CELL_IMG_W` / `CELL_IMG_H` | `4` / `560` / `420` | Contact sheet grid layout and thumbnail pixel dimensions. |
-
-### `gpx_to_excel.py`
-
-| Constant | Default | Purpose |
-| :--- | :--- | :--- |
-| `OUTPUT_XLSX` | `output/gpx_tracks.xlsx` | Default local Excel workbook destination. |
-| `CREDENTIALS_PATH` / `TOKEN_PATH` | `credentials/client_secret.json` / `token.json` | OAuth 2.0 Desktop client secret and cached refreshable user token. |
-| `DEFAULT_DRIVE_FOLDER` | `None` | Optional default Google Drive folder under My Drive (`None` = My Drive root). |
-| `MOVING_MIN_SPEED_MPH` / `MAX_MOVING_GAP_SEC` | `0.25` / `300.0` | Speed floor and max gap used to separate moving time from stationary rest. |
-| `MIN_GRADE_STEP_FT` / `MAX_ABS_GRADE_PCT` | `15.0` / `100.0` | Minimum step length for grade % reporting and outlier clamp ceiling. |
-
-### `media_metadata_tagger.py`
-
-| Constant | Default | Purpose |
-| :--- | :--- | :--- |
-| `DESCRIPTIONS_DIR` | `data/descriptions` | Root folder scanned recursively for master story-unit `.md` files. |
-| `OUTPUT_ROOT` | `output` | Root folder containing exported `YYYY-MM-DD/DayXX_YY/` media subfolders. |
-| `REVIEW_SUBDIR` | `"_review"` | Subfolder inside `output/<date>/` receiving synced `DayXX_YY_descriptions.md` copies. |
-| `EXIFTOOL_PATH` | `None` | Optional hardcoded path to `exiftool.exe` (`None` = auto-discover). |
-| `GOOGLE_PHOTOS_WARN_CHARS` | `1000` | Soft warning threshold for per-item captions (Google Photos UI comfort zone). |
-| `IPTC_MAX_BYTES` | `2000` | IPTC `Caption-Abstract` UTF-8 byte limit (warning, or error with `--strict`). |
-| `INSTAGRAM_STORY_MAX_CHARS` | `2200` | Instagram caption character limit for `## Story` (warning, or error with `--strict`). |
 
 ---
 
@@ -399,8 +399,8 @@ Once a day is exported, upload `manifest.md` and each story unit's photos/videos
 ## Reusing for Future Trips
 
 1. Place the new trip's `.gpx` tracks in `data/gpx/` and daily photo/video folders in `data/photos/`.
-2. Update the local timezone (`AZ_TZ` / `DEFAULT_TZ_OFFSET_HOURS`) in `check_alignment.py`, `export_units.py`, and `gpx_to_excel.py` if the trip takes place outside Arizona MST (UTC-7).
+2. Update **`config.yml`** in one place (`trip.timezone`, `trip.timezone_label`, `google_drive.default_sheet_title`, and any paths or thresholds—or save a separate `trip_name.yml` and pass `--config trip_name.yml`).
 3. Run `python check_alignment.py` to confirm photo timestamps, camera clocks, and GPX tracks align cleanly (and pick the cleanest track if multiple GPX files exist for a day).
-4. Run `python gpx_to_excel.py --sheet-title "<Trip Name> GPX Tracks"` to generate the Excel workbook and upload/convert it into a Google Sheet for your notebook sources.
+4. Run `python gpx_to_excel.py` to generate the Excel workbook and upload/convert it into a Google Sheet for your notebook sources.
 5. Run `python export_units.py --all --dry-run` to inspect the proposed story units and verify any midnight-rollover reassignments, then run `python export_units.py --all` to generate the subfolders and `_review/` bundles.
 6. Draft and edit your master per-unit Markdown description files in `data/descriptions/<YYYY-MM-DD>/DayXX_YY_descriptions.md`, validate them with `python media_metadata_tagger.py --all --dry-run`, and embed metadata + sync review copies into `output/` with `python media_metadata_tagger.py --all --verify`.

@@ -4,17 +4,23 @@ cairn-log :: GPX-to-Excel & Google Sheets Converter
 
 Purpose
 -------
-Converts all GPX track files in ``data/gpx/`` into a single, clean Microsoft
-Excel workbook (``output/gpx_tracks.xlsx``) with one worksheet per GPX file,
-plus an optional cross-day ``Summary`` tab and a consolidated ``Waypoints`` tab
-(when embedded GPX waypoints are present)—and uploads/converts that workbook
-directly into a native **Google Sheet** in your Google Drive account.
+Converts all GPX track files in ``paths.gpx_dir`` into a single, clean Microsoft
+Excel workbook (``paths.output_xlsx``) with one worksheet per GPX file, plus an
+optional cross-day ``Summary`` tab and a consolidated ``Waypoints`` tab (when
+embedded GPX waypoints are present)—and uploads/converts that workbook directly
+into a native **Google Sheet** in your Google Drive account.
 
 Raw GPX XML files are verbose and difficult for LLMs and notebook tools (such as
 Gemini sources) to parse accurately at scale. Converting each track into a flat,
 Row-1-header worksheet and pushing it to Google Sheets makes every coordinate,
 timestamp, mileage marker, and smoothed elevation metric immediately readable by
 Gemini, Google Sheets, Excel, and pandas.
+
+Configuration
+-------------
+Reads paths, trip timezone, elevation smoothing, moving/rest thresholds, grade
+filters, and Google Drive defaults from ``config.yml`` via ``config.py``
+(overridable via ``--config`` and CLI flags).
 
 Design Notes for AI & Google Sheets Compatibility
 -------------------------------------------------
@@ -31,15 +37,17 @@ Design Notes for AI & Google Sheets Compatibility
   bookmarks and Gemini notebook sources never break.
 - **Least-privilege OAuth scope:** Requests only ``drive.file``, restricting
   API access strictly to files and folders created by this script.
-- **Metric parity:** 2D Haversine mileage, 5-point rolling elevation smoothing,
-  and 12 ft hysteresis deadband climb/descent match ``export_units.py`` and
-  ``check_alignment.py`` so stats agree across all ``cairn-log`` artifacts.
+- **Metric parity:** 2D Haversine mileage, rolling elevation smoothing, and
+  hysteresis deadband climb/descent share the exact ``telemetry`` settings in
+  ``config.yml`` with ``export_units.py`` so stats agree across all artifacts.
 
 Directory Layout
 ----------------
 Expected inputs::
 
     cairn-log/
+    ├── config.yml
+    ├── config.py
     ├── gpx_to_excel.py
     ├── credentials/
     │   ├── client_secret.json              # One-time OAuth Desktop JSON from Google Cloud
@@ -67,56 +75,21 @@ Workbook Structure
    Named ``D01_2026-11-22_<RouteSlug>`` (sanitized and word-boundary truncated
    within Excel's 31-character sheet-name limit, with automatic deduplication if
    multiple GPX files share a date). Contains 21 per-trackpoint columns covering
-   timestamps (MST & UTC), coordinates, raw/smoothed elevation, 2D/3D step and
+   timestamps (local & UTC), coordinates, raw/smoothed elevation, 2D/3D step and
    cumulative distances, net elevation change, smoothed gain/loss, step speed,
    grade %, and moving status.
 3. ``Waypoints`` *(auto-created only if at least one GPX contains ``<wpt>``)*:
    Consolidated table of embedded GPX waypoints with source file, name,
    coordinates, elevation, and description.
 
-Pipeline Stages
----------------
-1. **GPX Discovery & Parsing:**
-   Loads every ``.gpx`` file in ``data/gpx/``, extracts all trackpoints (with
-   segment numbers) and embedded waypoints, and sorts tracks chronologically.
-2. **Geospatial Telemetry & Elevation Smoothing:**
-   Computes 2D Haversine and 3D slope-adjusted step/cumulative distances,
-   centered rolling-average elevation, hysteresis-deadband climb/descent,
-   instantaneous step speed, noise-filtered grade %, and moving vs. rest flags.
-3. **Excel Workbook Assembly:**
-   Writes all tabs with ``openpyxl``, applies header styling, numeric formats,
-   frozen header panes (``A2``), AutoFilters, and auto-fitted column widths, and
-   saves to ``output/gpx_tracks.xlsx``.
-4. **Google Drive Upload & Sheet Conversion:**
-   Authenticates via OAuth 2.0 (``drive.file`` scope), optionally resolves or
-   creates a destination Drive folder, and uploads the ``.xlsx`` with target
-   MIME type ``application/vnd.google-apps.spreadsheet``—either updating an
-   existing matching Google Sheet in place or creating a new one—then prints
-   the clickable Google Sheets URL.
-
 Dependencies
 ------------
 Install in your PyCharm virtual environment::
 
-    pip install gpxpy openpyxl google-api-python-client google-auth-httplib2 google-auth-oauthlib
+    pip install -r requirements.txt
 
 (The ``google-*`` packages are only required when uploading; ``--local-only``
-works with just ``gpxpy`` and ``openpyxl``.)
-
-One-Time Google Cloud Setup (For Google Sheets Upload)
-------------------------------------------------------
-1. Open Google Cloud Console (https://console.cloud.google.com/) and create
-   (or select) a personal project (e.g., ``cairn-log``).
-2. Enable the **Google Drive API** under *APIs & Services -> Library*.
-3. Configure the *OAuth consent screen* as **External** (Testing mode) and add
-   your own Google email under *Test users*.
-4. Go to *APIs & Services -> Credentials -> Create Credentials -> OAuth client
-   ID*, choose **Desktop app**, and download the JSON file.
-5. Save that JSON file as ``credentials/client_secret.json`` inside your
-   ``cairn-log/`` project folder (and add ``credentials/`` to ``.gitignore``).
-6. On the first upload run, a browser window opens once for you to approve
-   access; the resulting token is cached in ``credentials/token.json`` and
-   refreshed automatically on future runs.
+works with just ``gpxpy``, ``openpyxl``, and ``PyYAML``.)
 
 Usage Examples
 --------------
@@ -146,7 +119,7 @@ from __future__ import annotations
 import argparse
 import math
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -156,44 +129,22 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
+from config import CairnConfig, DEFAULT_CONFIG_PATH, load_config
+
 
 # =============================================================================
-# Configuration Constants
+# Protocol & Excel Format Constants (Standards — Not Trip Knobs)
 # =============================================================================
-
-# Default local input/output paths (relative to the cairn-log project root)
-GPX_DIR = Path("data/gpx")
-OUTPUT_XLSX = Path("output/gpx_tracks.xlsx")
-
-# Google Drive OAuth 2.0 credential/token paths (keep credentials/ out of git!)
-CREDENTIALS_PATH = Path("credentials/client_secret.json")
-TOKEN_PATH = Path("credentials/token.json")
 
 # Least-privilege Drive scope: can create files/folders and update files this app created
 DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
-
-# Optional default Drive destination folder name (None = My Drive root)
-DEFAULT_DRIVE_FOLDER: str | None = None
 
 # MIME types used for Drive API v3 .xlsx -> Google Sheet conversion
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 GSHEET_MIME = "application/vnd.google-apps.spreadsheet"
 FOLDER_MIME = "application/vnd.google-apps.folder"
 
-# Arizona does not observe Daylight Saving Time (year-round MST = UTC-7).
-AZ_TZ = timezone(timedelta(hours=-7))
-
-# --- Elevation Smoothing & Grade Filtering (matches export_units.py) ---
-ELE_SMOOTH_WINDOW = 5          # Centered rolling-average window (trackpoints)
-ELE_DEADBAND_FT = 12.0         # Hysteresis deadband (ft) to reject GPS chatter
-MIN_GRADE_STEP_FT = 15.0       # Skip grade % on steps shorter than this (ft)
-MAX_ABS_GRADE_PCT = 100.0      # Clamp extreme outlier grades for readability
-
-# --- Moving vs. Stopped Classification ---
-MOVING_MIN_SPEED_MPH = 0.25    # Steps slower than this count as stationary rest
-MAX_MOVING_GAP_SEC = 300.0     # Gaps > 5 min are treated as stopped/paused
-
-# --- Excel Formatting Constants ---
+# Excel worksheet naming & styling constants
 EXCEL_MAX_SHEET_NAME = 31
 INVALID_SHEET_CHARS_RE = re.compile(r"[\[\]:*?/\\]")
 
@@ -280,6 +231,12 @@ def escape_drive_query_value(value: str) -> str:
     return value.replace("\\", "\\\\").replace("'", "\\'")
 
 
+def _header_tz_suffix(tz_label: str) -> str:
+    """Sanitize a timezone label for clean Excel column headers (e.g., ``MST``, ``Local``)."""
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "_", tz_label.strip()).strip("_")
+    return cleaned or "Local"
+
+
 def make_sheet_name(
     day_index: int,
     date_str: str | None,
@@ -340,20 +297,26 @@ def make_sheet_name(
 # GPX Parsing & Per-Point Telemetry Computation
 # =============================================================================
 
-def parse_gpx_track(gpx_path: Path) -> dict:
+def parse_gpx_track(gpx_path: Path, cfg: CairnConfig | None = None) -> dict:
     """Parse one GPX file and enrich every trackpoint with trail telemetry.
 
     Computes 2D and 3D step/cumulative distances, centered rolling-average
     elevation, hysteresis-deadband climb and descent, instantaneous step speed,
-    noise-filtered grade percentage, and moving/rest classification.
+    noise-filtered grade percentage, and moving/rest classification using the
+    shared ``telemetry`` settings from ``config.yml``.
 
     Args:
         gpx_path: Path to the ``.gpx`` file.
+        cfg: Optional ``CairnConfig`` (defaults to ``load_config()``).
 
     Returns:
         Dictionary containing enriched ``points``, embedded ``waypoints``,
         route metadata, and rolled-up summary statistics for the track.
     """
+    cfg = cfg or load_config()
+    local_tz = cfg.trip.tz
+    tel = cfg.telemetry
+
     with gpx_path.open("r", encoding="utf-8", errors="replace") as f:
         gpx = gpxpy.parse(f)
 
@@ -390,7 +353,7 @@ def parse_gpx_track(gpx_path: Path) -> dict:
                     {
                         "segment": seg_counter,
                         "time_utc": dt_utc,
-                        "time_mst": dt_utc.astimezone(AZ_TZ) if dt_utc else None,
+                        "time_local": dt_utc.astimezone(local_tz) if dt_utc else None,
                         "ts": dt_utc.timestamp() if dt_utc else None,
                         "lat": pt.latitude,
                         "lon": pt.longitude,
@@ -405,7 +368,7 @@ def parse_gpx_track(gpx_path: Path) -> dict:
 
     # 3. Centered rolling average over raw elevation (ft) to damp canyon GPS bounce
     raw_eles = [p["ele_ft"] for p in pts]
-    half = ELE_SMOOTH_WINDOW // 2
+    half = tel.ele_smooth_window // 2
     for i, pt in enumerate(pts):
         lo = max(0, i - half)
         hi = min(len(pts), i + half + 1)
@@ -441,10 +404,10 @@ def parse_gpx_track(gpx_path: Path) -> dict:
         s_ele = pt["smooth_ele_ft"]
         if s_ele is not None and anchor_ele is not None:
             diff_anchor = s_ele - anchor_ele
-            if diff_anchor >= ELE_DEADBAND_FT:
+            if diff_anchor >= tel.ele_deadband_ft:
                 cum_gain_ft += diff_anchor
                 anchor_ele = s_ele
-            elif diff_anchor <= -ELE_DEADBAND_FT:
+            elif diff_anchor <= -tel.ele_deadband_ft:
                 cum_loss_ft += -diff_anchor
                 anchor_ele = s_ele
 
@@ -482,7 +445,7 @@ def parse_gpx_track(gpx_path: Path) -> dict:
             # Instantaneous horizontal speed (mph) and moving/rest classification
             if step_sec is not None and step_sec > 0.0:
                 speed_mph = m_to_mi(step_2d_m) / (step_sec / 3600.0)
-                is_moving = (speed_mph >= MOVING_MIN_SPEED_MPH) and (step_sec <= MAX_MOVING_GAP_SEC)
+                is_moving = (speed_mph >= tel.moving_min_speed_mph) and (step_sec <= tel.max_moving_gap_sec)
                 if is_moving:
                     moving_sec += step_sec
                 else:
@@ -492,9 +455,9 @@ def parse_gpx_track(gpx_path: Path) -> dict:
                 is_moving = False
 
             # Suppress grade % on very short steps where GPS noise dominates
-            if step_2d_ft >= MIN_GRADE_STEP_FT:
+            if step_2d_ft >= tel.min_grade_step_ft:
                 raw_grade = (dele_ft / step_2d_ft) * 100.0
-                grade_pct = max(-MAX_ABS_GRADE_PCT, min(MAX_ABS_GRADE_PCT, raw_grade))
+                grade_pct = max(-tel.max_abs_grade_pct, min(tel.max_abs_grade_pct, raw_grade))
             else:
                 grade_pct = None
 
@@ -511,9 +474,9 @@ def parse_gpx_track(gpx_path: Path) -> dict:
         pt["cum_loss_ft"] = cum_loss_ft
 
     # 5. Roll up track-level summary metrics
-    first_dt = next((p["time_mst"] for p in pts if p["time_mst"] is not None), None)
-    last_dt = next((p["time_mst"] for p in reversed(pts) if p["time_mst"] is not None), None)
-    date_mst = first_dt.strftime("%Y-%m-%d") if first_dt else extract_date_str(gpx_path.name)
+    first_dt = next((p["time_local"] for p in pts if p["time_local"] is not None), None)
+    last_dt = next((p["time_local"] for p in reversed(pts) if p["time_local"] is not None), None)
+    date_local = first_dt.strftime("%Y-%m-%d") if first_dt else extract_date_str(gpx_path.name)
 
     total_sec = (
         (last_dt - first_dt).total_seconds()
@@ -535,13 +498,13 @@ def parse_gpx_track(gpx_path: Path) -> dict:
         "path": gpx_path,
         "filename": gpx_path.name,
         "route_title": pretty_route_title(gpx_path.name),
-        "date_mst": date_mst,
+        "date_local": date_local,
         "sort_ts": start_ts if start_ts is not None else float("inf"),
         "segments": seg_counter,
         "points": pts,
         "waypoints": waypoints,
-        "start_mst": first_dt,
-        "end_mst": last_dt,
+        "start_local": first_dt,
+        "end_local": last_dt,
         "duration_sec": total_sec,
         "moving_sec": moving_sec if total_sec is not None else None,
         "stopped_sec": stopped_sec if total_sec is not None else None,
@@ -617,12 +580,13 @@ def style_and_finalize_sheet(
         ws.auto_filter.ref = f"A1:{get_column_letter(max_col)}{max_row}"
 
 
-def populate_track_sheet(ws: Worksheet, track: dict) -> None:
+def populate_track_sheet(ws: Worksheet, track: dict, tz_label: str = "MST") -> None:
     """Write all enriched trackpoints for one GPX file into a flat tabular sheet."""
+    tz_suf = _header_tz_suffix(tz_label)
     headers = [
         "Point_Index",
         "Segment",
-        "Time_MST",
+        f"Time_{tz_suf}",
         "Time_UTC",
         "Elapsed_Min",
         "Step_Sec",
@@ -645,7 +609,7 @@ def populate_track_sheet(ws: Worksheet, track: dict) -> None:
     col_formats = [
         "0",                      # Point_Index
         "0",                      # Segment
-        None,                     # Time_MST
+        None,                     # Time_<tz>
         None,                     # Time_UTC
         "0.00",                   # Elapsed_Min
         "0.0",                    # Step_Sec
@@ -673,7 +637,7 @@ def populate_track_sheet(ws: Worksheet, track: dict) -> None:
             [
                 pt["point_index"],
                 pt["segment"],
-                pt["time_mst"].strftime("%Y-%m-%d %H:%M:%S") if pt["time_mst"] else None,
+                pt["time_local"].strftime("%Y-%m-%d %H:%M:%S") if pt["time_local"] else None,
                 pt["time_utc"].strftime("%Y-%m-%dT%H:%M:%SZ") if pt["time_utc"] else None,
                 round(pt["elapsed_min"], 3) if pt["elapsed_min"] is not None else None,
                 round(pt["step_sec"], 2) if pt["step_sec"] is not None else None,
@@ -698,18 +662,23 @@ def populate_track_sheet(ws: Worksheet, track: dict) -> None:
     style_and_finalize_sheet(ws, col_formats)
 
 
-def populate_summary_sheet(ws: Worksheet, tracks_with_names: list[tuple[str, dict]]) -> None:
+def populate_summary_sheet(
+    ws: Worksheet,
+    tracks_with_names: list[tuple[str, dict]],
+    tz_label: str = "MST",
+) -> None:
     """Write a cross-day summary table with one row per GPX worksheet."""
+    tz_suf = _header_tz_suffix(tz_label)
     headers = [
         "Day",
-        "Date_MST",
+        f"Date_{tz_suf}",
         "Sheet_Name",
         "Route_Title",
         "GPX_Filename",
         "Trackpoints",
         "Segments",
-        "Start_MST",
-        "End_MST",
+        f"Start_{tz_suf}",
+        f"End_{tz_suf}",
         "Duration_HHMMSS",
         "Duration_Hrs",
         "Moving_Hrs",
@@ -730,14 +699,14 @@ def populate_summary_sheet(ws: Worksheet, tracks_with_names: list[tuple[str, dic
     ]
     col_formats = [
         "0",                  # Day
-        None,                 # Date_MST
+        None,                 # Date_<tz>
         None,                 # Sheet_Name
         None,                 # Route_Title
         None,                 # GPX_Filename
         "#,##0",              # Trackpoints
         "0",                  # Segments
-        None,                 # Start_MST
-        None,                 # End_MST
+        None,                 # Start_<tz>
+        None,                 # End_<tz>
         None,                 # Duration_HHMMSS
         "0.00",               # Duration_Hrs
         "0.00",               # Moving_Hrs
@@ -764,14 +733,14 @@ def populate_summary_sheet(ws: Worksheet, tracks_with_names: list[tuple[str, dic
         ws.append(
             [
                 idx,
-                trk["date_mst"],
+                trk["date_local"],
                 sheet_name,
                 trk["route_title"],
                 trk["filename"],
                 len(trk["points"]),
                 trk["segments"],
-                trk["start_mst"].strftime("%H:%M:%S") if trk["start_mst"] else None,
-                trk["end_mst"].strftime("%H:%M:%S") if trk["end_mst"] else None,
+                trk["start_local"].strftime("%H:%M:%S") if trk["start_local"] else None,
+                trk["end_local"].strftime("%H:%M:%S") if trk["end_local"] else None,
                 format_hhmmss(dur_sec) if dur_sec is not None else None,
                 round(dur_sec / 3600.0, 2) if dur_sec is not None else None,
                 round(trk["moving_sec"] / 3600.0, 2) if trk["moving_sec"] is not None else None,
@@ -837,6 +806,7 @@ def convert_gpx_dir_to_excel(
     gpx_dir: Path,
     output_xlsx: Path,
     include_summary: bool = True,
+    cfg: CairnConfig | None = None,
 ) -> Path:
     """Convert all ``.gpx`` files in ``gpx_dir`` into one multi-sheet Excel workbook.
 
@@ -844,10 +814,12 @@ def convert_gpx_dir_to_excel(
         gpx_dir: Directory containing ``.gpx`` track files.
         output_xlsx: Destination ``.xlsx`` workbook path.
         include_summary: If ``True``, places a ``Summary`` worksheet first.
+        cfg: Optional ``CairnConfig`` (defaults to ``load_config()``).
 
     Returns:
         Path to the written Excel workbook.
     """
+    cfg = cfg or load_config()
     if not gpx_dir.exists():
         raise FileNotFoundError(f"GPX directory not found: {gpx_dir.resolve()}")
 
@@ -856,7 +828,7 @@ def convert_gpx_dir_to_excel(
         raise FileNotFoundError(f"No .gpx files found in: {gpx_dir.resolve()}")
 
     # Parse every GPX file and sort tracks chronologically by first timestamp
-    tracks = [parse_gpx_track(gf) for gf in gpx_files]
+    tracks = [parse_gpx_track(gf, cfg) for gf in gpx_files]
     tracks.sort(key=lambda t: (t["sort_ts"], t["filename"]))
 
     wb = Workbook()
@@ -874,18 +846,20 @@ def convert_gpx_dir_to_excel(
     # Assign Excel-safe, unique worksheet names up front
     tracks_with_names: list[tuple[str, dict]] = []
     for idx, trk in enumerate(tracks, start=1):
-        sname = make_sheet_name(idx, trk["date_mst"], trk["route_title"], used_sheet_names)
+        sname = make_sheet_name(idx, trk["date_local"], trk["route_title"], used_sheet_names)
         tracks_with_names.append((sname, trk))
+
+    tz_lbl = cfg.trip.tz_label
 
     # 1. Leading Summary tab
     if include_summary:
         ws_sum = wb.create_sheet(title="Summary")
-        populate_summary_sheet(ws_sum, tracks_with_names)
+        populate_summary_sheet(ws_sum, tracks_with_names, tz_label=tz_lbl)
 
     # 2. One worksheet per GPX track
     for sname, trk in tracks_with_names:
         ws = wb.create_sheet(title=sname)
-        populate_track_sheet(ws, trk)
+        populate_track_sheet(ws, trk, tz_label=tz_lbl)
 
     # 3. Consolidated Waypoints tab (only if any GPX contained <wpt> elements)
     if all_waypoints:
@@ -897,7 +871,7 @@ def convert_gpx_dir_to_excel(
 
     # Console report for Stage 1 (Excel build)
     print("=" * 96)
-    print(f"CAIRN-LOG :: GPX-TO-EXCEL CONVERTER  ({len(tracks_with_names)} GPX file(s))")
+    print(f"CAIRN-LOG :: GPX-TO-EXCEL CONVERTER  ({len(tracks_with_names)} GPX file(s), TZ={tz_lbl})")
     print("=" * 96)
     if include_summary:
         print("  [TAB] Summary")
@@ -919,8 +893,8 @@ def convert_gpx_dir_to_excel(
 # =============================================================================
 
 def get_drive_service(
-    credentials_path: Path = CREDENTIALS_PATH,
-    token_path: Path = TOKEN_PATH,
+    credentials_path: Path,
+    token_path: Path,
 ) -> Any:
     """Authenticate via OAuth 2.0 (``drive.file`` scope) and return a Drive v3 client.
 
@@ -1055,13 +1029,14 @@ def find_existing_google_sheet(
 def upload_xlsx_to_google_sheet(
     xlsx_path: Path,
     sheet_title: str | None = None,
-    drive_folder: str | None = DEFAULT_DRIVE_FOLDER,
+    drive_folder: str | None = None,
     drive_folder_id: str | None = None,
     existing_sheet_id: str | None = None,
     force_new: bool = False,
-    credentials_path: Path = CREDENTIALS_PATH,
-    token_path: Path = TOKEN_PATH,
+    credentials_path: Path | None = None,
+    token_path: Path | None = None,
     service: Any = None,
+    cfg: CairnConfig | None = None,
 ) -> dict:
     """Upload a local ``.xlsx`` workbook to Google Drive and convert it to a Google Sheet.
 
@@ -1076,7 +1051,8 @@ def upload_xlsx_to_google_sheet(
 
     Args:
         xlsx_path: Path to the local ``.xlsx`` file to upload.
-        sheet_title: Title for the Google Sheet (defaults to ``xlsx_path.stem``).
+        sheet_title: Title for the Google Sheet (defaults to ``google_drive.default_sheet_title``
+            or ``xlsx_path.stem``).
         drive_folder: Optional Drive folder name to find or create under My Drive.
         drive_folder_id: Optional explicit Drive folder ID (overrides ``drive_folder``).
         existing_sheet_id: Optional explicit Google Sheet ID to overwrite in place.
@@ -1084,24 +1060,31 @@ def upload_xlsx_to_google_sheet(
         credentials_path: Path to OAuth client secret JSON.
         token_path: Path to cached OAuth user token JSON.
         service: Optional pre-built Drive v3 service (useful for testing).
+        cfg: Optional ``CairnConfig`` (defaults to ``load_config()``).
 
     Returns:
         Dict with keys ``id``, ``name``, ``webViewLink``, and ``action``
         (``"updated"`` or ``"created"``).
     """
+    cfg = cfg or load_config()
     if not xlsx_path.exists():
         raise FileNotFoundError(f"Excel workbook not found for upload: {xlsx_path.resolve()}")
 
-    title = (sheet_title or xlsx_path.stem).strip()
+    cred_p = credentials_path or cfg.paths.credentials_path
+    tok_p = token_path or cfg.paths.token_path
+    eff_folder = drive_folder if drive_folder is not None else cfg.google_drive.default_drive_folder
+    eff_title = sheet_title if sheet_title is not None else cfg.google_drive.default_sheet_title
+    title = (eff_title or xlsx_path.stem).strip()
+
     if service is None:
-        service = get_drive_service(credentials_path=credentials_path, token_path=token_path)
+        service = get_drive_service(credentials_path=cred_p, token_path=tok_p)
 
     from googleapiclient.http import MediaFileUpload
 
     # Resolve optional destination folder ID
     parent_id = drive_folder_id
-    if not parent_id and drive_folder:
-        parent_id = find_or_create_drive_folder(service, drive_folder)
+    if not parent_id and eff_folder:
+        parent_id = find_or_create_drive_folder(service, eff_folder)
 
     # Determine whether to update an existing Google Sheet in place or create a new one
     target_id = existing_sheet_id
@@ -1154,24 +1137,30 @@ def upload_xlsx_to_google_sheet(
 # =============================================================================
 
 def parse_args() -> argparse.Namespace:
-    """Parse CLI arguments for Excel generation and Google Sheets upload."""
+    """Parse CLI arguments for config selection, Excel generation, and Google Sheets upload."""
     parser = argparse.ArgumentParser(
         description=(
-            "Convert all GPX files in data/gpx/ into an Excel workbook under output/ "
+            "Convert all GPX files in paths.gpx_dir into an Excel workbook "
             "and upload/convert it into a native Google Sheet."
         )
     )
     parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help=f"Path to YAML configuration file (default: {DEFAULT_CONFIG_PATH}).",
+    )
+    parser.add_argument(
         "--gpx-dir",
         type=Path,
-        default=GPX_DIR,
-        help=f"Directory containing .gpx files (default: {GPX_DIR}).",
+        default=None,
+        help="Override paths.gpx_dir from config.yml.",
     )
     parser.add_argument(
         "--output",
         type=Path,
-        default=OUTPUT_XLSX,
-        help=f"Output Excel workbook path (default: {OUTPUT_XLSX}).",
+        default=None,
+        help="Override paths.output_xlsx from config.yml.",
     )
     parser.add_argument(
         "--no-summary",
@@ -1192,18 +1181,18 @@ def parse_args() -> argparse.Namespace:
         help="Skip rebuilding from GPX and upload the existing --output .xlsx workbook.",
     )
 
-    # Google Drive / Sheets destination options
+    # Google Drive / Sheets destination options (default None -> inherit from config.yml)
     parser.add_argument(
         "--sheet-title",
         type=str,
         default=None,
-        help="Title for the Google Sheet in Drive (default: filename stem of --output).",
+        help="Override google_drive.default_sheet_title (default: stem of output_xlsx).",
     )
     parser.add_argument(
         "--drive-folder",
         type=str,
-        default=DEFAULT_DRIVE_FOLDER,
-        help="Google Drive folder name under My Drive (created if absent).",
+        default=None,
+        help="Override google_drive.default_drive_folder (created under My Drive if absent).",
     )
     parser.add_argument(
         "--drive-folder-id",
@@ -1225,28 +1214,32 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--credentials",
         type=Path,
-        default=CREDENTIALS_PATH,
-        help=f"Path to OAuth Desktop client_secret.json (default: {CREDENTIALS_PATH}).",
+        default=None,
+        help="Override paths.credentials_path from config.yml.",
     )
     parser.add_argument(
         "--token",
         type=Path,
-        default=TOKEN_PATH,
-        help=f"Path to cached OAuth token.json (default: {TOKEN_PATH}).",
+        default=None,
+        help="Override paths.token_path from config.yml.",
     )
     return parser.parse_args()
 
 
 def main() -> None:
-    """Entry point: build the Excel workbook and upload/convert it to Google Sheets."""
+    """Entry point: load config, build Excel workbook, and upload/convert to Google Sheets."""
     args = parse_args()
+    cfg = load_config(args.config)
 
-    xlsx_path = args.output
+    gpx_dir = args.gpx_dir or cfg.paths.gpx_dir
+    xlsx_path = args.output or cfg.paths.output_xlsx
+
     if not args.upload_only:
         xlsx_path = convert_gpx_dir_to_excel(
-            gpx_dir=args.gpx_dir,
-            output_xlsx=args.output,
+            gpx_dir=gpx_dir,
+            output_xlsx=xlsx_path,
             include_summary=not args.no_summary,
+            cfg=cfg,
         )
 
     if not args.local_only:
@@ -1259,6 +1252,7 @@ def main() -> None:
             force_new=args.force_new,
             credentials_path=args.credentials,
             token_path=args.token,
+            cfg=cfg,
         )
 
 
