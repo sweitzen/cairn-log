@@ -397,9 +397,70 @@ Latitude,Longitude,Waypoint_Name
 
 ## Suggested LLM Review Prompt
 
-Once a day is exported, upload `manifest.md` and each story unit's photos/videos (or contact sheets) into your AI chat (with your converted Google Sheet attached as a notebook source if desired) and use a prompt like:
+Once a day is exported, start an AI chat with `manifest.md` (plus your converted Google Sheet and any optional weather or trail-note logs attached as notebook/project sources), then upload full-resolution photos and videos **one story unit at a time** from `output/<YYYY-MM-DD>/DayXX_YY/`. For very high-volume days (~250+ items), split the day across two chats (attaching `manifest.md` to both) to keep visual recall sharp.
 
-> Here is `manifest.md` and the media for Day X. For each story unit, describe where on trail we are, what we're looking at across the frames, our mileage and elevation change from the start of the day, and draft a Facebook post ready to pair with that subfolder—then generate one Markdown file per story unit (`DayXX_YY_descriptions.md`) ready to save in `data/descriptions/<YYYY-MM-DD>/`, matching `media_metadata_tagger.py`'s YAML frontmatter + `## Story` + `## Media` schema.
+Copy, paste, and customize the bracketed placeholders below for your trip:
+
+```markdown
+Day [X]: [YYYY-MM-DD] - [Start Location] to [End Location]
+(Optional for split days: Units [A]–[B])
+
+Here is `manifest.md` for Day [X], followed by the full-resolution photos and videos uploaded one story unit at a time.
+
+### Workflow (Unit-by-Unit Full-Res)
+1. I will upload `manifest.md` in this opening message alongside the first batch of full-resolution files for the
+   starting story unit (respecting the chat's per-message upload limit, e.g., 10 files).
+2. Wait until I confirm all files for the current story unit are uploaded ("done" / "last one") before generating that
+   unit's output. While waiting, just acknowledge receipt briefly.
+3. Once a unit is complete, output its finished Markdown file (`Day[XX]_[YY]_descriptions.md`) ready to save into
+   `data/descriptions/[YYYY-MM-DD]/`, then stand by for the next story unit's files.
+
+### Content & Classification Rules
+- **Per-Unit Deliverables:** For each story unit, describe where on the route we are, what is visible across the
+  frames, our mileage and elevation change from the start of the day, and draft a social-media-ready post (`## Story`)
+  paired with that subfolder.
+- **Field Context & Trail Conditions:** Weave in interesting geology, human/trail history, flora/fauna, and notable
+  local features along the way. Actively highlight notable route conditions whenever visible (e.g., narrow or exposed
+  stretches above steep drop-offs, washed-out/scoured tread, loose rock, stream crossings, or snow/scree sections).
+- **POV & Names:** Write consistently in **first person** across both `## Story` and `## Media`—use **I / me / my**
+  (and **we / us / our** for the group) rather than third-person names for the photographer. Refer to hiking companions
+  as **[Partner/Companion Name(s) and pronouns]** (note who typically appears on camera or in `.mp4` clips, if helpful).
+- **Minimal Gear & Clothing Details:** Do **not** explicitly name or describe personal gear or clothing (brands,
+  colors, hats, jackets, packs, pads, or trekking poles) unless an item is central or specifically noteworthy to the
+  frame (e.g., a trail-meal break or shelter/condensation camp shot). Use simple phrasing like "my gear" or "her pack"
+  if reference is needed.
+- **Clean Frame Focus, Telemetry & Video Audio:** Skip mentioning minor camera or framing blemishes (such as a stray
+  finger edge) in captions. For GPS/telemetry screenshots (e.g., `*_GPS Status.jpg`), concisely note key readings
+  visible at full resolution alongside trail mile and elevation. For `.mp4` video clips, inspect both visual action and
+  audible trail commentary or ambient sound.
+- **Viewing Direction & Landmarks:** For **primarily landscape shots**, specify the cardinal/intercardinal direction of
+  view (derived from GPX coordinates, trail bearing, and sun angle) and call out named landmarks (peaks, buttes, passes,
+  ridges, drainages, formations). For **non-landscape shots** (portraits, flora/rock macros, camp scenes, artifact
+  close-ups), focus on the subject—only include viewing direction or background landmarks if something especially
+  noteworthy in the background wasn't already caught in another frame of that unit.
+- **Weather & Field Logs *(Optional — delete if unused)*:** Cross-reference `[Trip Weather / Microclimate Log]` in my
+  notebook sources. Capture overnight lows, humidity, radiative cooling, and shelter/sensor setup in the evening/night
+  unit, while placing **morning wakeup observations** (e.g., tent condensation, frost, wind) in the **next morning's
+  first unit** (`DayXX_01`). Include notable daytime temperature or weather extremes once where relevant without
+  repeating them across adjacent units.
+
+### Output Format (`media_metadata_tagger.py` Schema)
+Output each finished story unit as a single Markdown code block (`Day[XX]_[YY]_descriptions.md`) matching this exact
+structure:
+- **YAML Frontmatter:** `unit`, `date` (use the true local date from `manifest.md`), `title` (**strictly ≤ 64
+  characters** so legacy `IPTC:ObjectName` never truncates), `location`, `trail_mile`, `elevation_ft` (using `→`),
+  `time`, `expected_count` (exact combined photo + video count), and `tags` (include the unit ID `DayXX_YY` plus key
+  landmarks, geology/flora, and recurring trip themes).
+- **`## Story`:** First-person narrative (**≤ 2,200 characters** for Instagram compatibility) combining trail
+  telemetry, geology/history/flora, weather/conditions, and my day-specific commentary below.
+- **`## Media`:** First-person numbered list (`- **#01** (\`filename\`): ...`), kept on a **single line per entry**,
+  comfortably **under 1,000 characters** each (Google Photos UI comfort zone and well under IPTC's 2,000-byte cap),
+  and matched 1-to-1 by exact filename (including telemetry screenshots, `.mp4` videos, and burst filenames like `(0)`).
+
+### Day [X] Trail Notes & Commentary
+- [Paste any morning wakeup/weather notes from the previous night, pacing/nutrition/hydration/gear notes, wildlife or
+  ranger/hiker encounters, split-day Part 1 carryover notes, or special context for specific frames here.]
+```
 
 ---
 
