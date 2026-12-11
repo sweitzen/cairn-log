@@ -7,12 +7,16 @@ Purpose
 Reads human-edited, per-story-unit Markdown description files stored in
 ``data/descriptions/`` and losslessly embeds each file's individual caption,
 unit title, and frontmatter tags into the exported copies inside ``output/``
-using **ExifTool**.
+using **ExifTool**—then copies each validated Markdown file into the day's
+``output/<YYYY-MM-DD>/_review/`` bundle alongside ``manifest.md`` and the
+numbered contact sheets.
 
 This module is strictly non-destructive toward raw source data: original files
-in ``data/photos/`` and ``data/gpx/`` are never touched. Only the exported
-story-unit copies under ``output/<YYYY-MM-DD>/DayXX_YY/`` are tagged (with
-original file modification timestamps preserved via ExifTool ``-P``).
+in ``data/photos/``, ``data/gpx/``, and ``data/descriptions/`` are never moved,
+renamed, or modified. Only the exported story-unit copies under
+``output/<YYYY-MM-DD>/DayXX_YY/`` and synced review copies under
+``output/<YYYY-MM-DD>/_review/`` are written (with original media modification
+timestamps preserved via ExifTool ``-P``).
 
 Filename-First Matching Guarantee
 ---------------------------------
@@ -31,18 +35,24 @@ narrative, frontmatter metadata (including ``time``, ``location``,
 
 Directory Layout
 ----------------
-Expected inputs::
+Expected master inputs (per-day subfolders recommended; flat layout also works)::
 
     cairn-log/
     ├── media_metadata_tagger.py
     ├── data/
     │   └── descriptions/
-    │       ├── Day01_01.md                 # Flat layout (recommended)
-    │       ├── Day01_02.md                 # ...or nested under YYYY-MM-DD/
-    │       └── Day01_03.md
+    │       └── 2026-11-22/
+    │           ├── Day01_01_descriptions.md
+    │           ├── Day01_02_descriptions.md
+    │           └── Day01_03_descriptions.md
     └── output/
         └── 2026-11-22/
-            ├── Day01_01/                   # Exported photos, screenshots & .mp4 clips
+            ├── _review/                        # Auto-synced copies placed beside sheets & manifest
+            │   ├── manifest.md
+            │   ├── Day01_01_contact_sheet.jpg
+            │   ├── Day01_01_descriptions.md
+            │   └── ...
+            ├── Day01_01/                       # Exported photos, screenshots & .mp4 clips
             ├── Day01_02/
             └── Day01_03/
 
@@ -119,14 +129,15 @@ Pre-Flight Validation Gate (Fail-Fast Per Unit)
 -----------------------------------------------
 Before ExifTool modifies a single file in a story unit, the script verifies:
 
-1. Target folder ``output/<date>/<unit>/`` exists (resolved via frontmatter
+1. No duplicate description files claim the same story unit ID.
+2. Target folder ``output/<date>/<unit>/`` exists (resolved via frontmatter
    ``date`` + ``unit``, or by scanning ``output/*/<unit>/``).
-2. Exact item count matches between parsed ``## Media`` entries, actual media
+3. Exact item count matches between parsed ``## Media`` entries, actual media
    files in the output subfolder, and frontmatter ``expected_count`` (if set).
-3. Strict 1-to-1 **filename** alignment (completely independent of list or
+4. Strict 1-to-1 **filename** alignment (completely independent of list or
    directory order): no duplicate filenames, no missing files, no extra
    untagged media files in the folder, and no empty descriptions.
-4. Length compliance checks:
+5. Length compliance checks:
    - Warns above 1,000 characters per photo/video (Google Photos UI comfort zone).
    - Warns (or fails under ``--strict``) above 2,000 UTF-8 bytes per photo/video
      (IPTC ``Caption-Abstract`` storage limit).
@@ -134,7 +145,7 @@ Before ExifTool modifies a single file in a story unit, the script verifies:
      (Instagram post caption limit).
 
 If any validation error occurs for a unit, **zero files in that unit are
-written**, and a detailed diagnostic report is printed.
+written or copied**, and a detailed diagnostic report is printed.
 
 Dependencies & ExifTool Setup (Windows)
 ---------------------------------------
@@ -153,7 +164,7 @@ Validate and preview without modifying any files (safe first run)::
 
     python media_metadata_tagger.py --dry-run
 
-Tag all story units found in ``data/descriptions/``::
+Tag all story units found in ``data/descriptions/`` (and sync copies to ``_review/``)::
 
     python media_metadata_tagger.py
 
@@ -166,6 +177,10 @@ Tag every story unit belonging to a specific trip day or date::
 
     python media_metadata_tagger.py --day 1
     python media_metadata_tagger.py --day 2026-11-22
+
+Tag without copying Markdown files into ``output/<date>/_review/``::
+
+    python media_metadata_tagger.py --day 1 --no-copy-review
 
 Treat IPTC/Instagram length warnings as hard errors::
 
@@ -182,6 +197,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -201,6 +217,11 @@ except ImportError:
 # Default project paths (relative to the cairn-log project root)
 DESCRIPTIONS_DIR = Path("data/descriptions")
 OUTPUT_ROOT = Path("output")
+
+# Day-level review subfolder inside output/<YYYY-MM-DD>/ where contact sheets,
+# manifest.md, and synced DayXX_YY_descriptions.md copies live together.
+# Matches REVIEW_SUBDIR in export_units.py. Set to "" for day root.
+REVIEW_SUBDIR = "_review"
 
 # Optional explicit path to exiftool.exe (leave None for automatic discovery)
 EXIFTOOL_PATH: Path | None = None
@@ -224,6 +245,7 @@ INSTAGRAM_STORY_MAX_CHARS = 2200  # Instagram post caption limit for ## Story
 # Regex patterns for parsing Markdown structure
 SECTION_HEADING_RE = re.compile(r"^##\s+(.+?)\s*$")
 # Filename is required and serves as the primary key; #NN index is optional/informational.
+# Supports Samsung burst filenames containing parentheses like 20261123_114954(0).jpg.
 # Matches:
 #   - **#01** (`20261122_135031.jpg`): Caption text
 #   - #01 (`20261122_135031.jpg`): Caption text
@@ -259,7 +281,7 @@ class MediaEntry:
 
 @dataclass
 class StoryUnitDescription:
-    """Structured representation of one ``data/descriptions/DayXX_YY.md`` file."""
+    """Structured representation of one ``DayXX_YY_descriptions.md`` file."""
 
     source_path: Path
     unit: str
@@ -280,6 +302,11 @@ class StoryUnitDescription:
         """Extract 1-based integer day number from unit ID (e.g., ``Day01_01`` -> ``1``)."""
         m = UNIT_DAY_RE.match(self.unit)
         return int(m.group(1)) if m else None
+
+    @property
+    def canonical_filename(self) -> str:
+        """Return the canonical review filename matching contact sheets (``DayXX_YY_descriptions.md``)."""
+        return f"{self.unit}_descriptions.md"
 
     @property
     def media_by_filename(self) -> dict[str, MediaEntry]:
@@ -414,7 +441,7 @@ def parse_description_file(md_path: Path) -> StoryUnitDescription:
     entry inside ``## Media`` (including indented continuation lines).
 
     Args:
-        md_path: Path to ``data/descriptions/DayXX_YY.md``.
+        md_path: Path to a story-unit description Markdown file.
 
     Returns:
         Populated ``StoryUnitDescription`` dataclass.
@@ -561,6 +588,40 @@ def resolve_unit_directory(desc: StoryUnitDescription, output_root: Path) -> tup
         f"Exported unit folder not found at '{hint}'. "
         "Run export_units.py first to create the output subfolders."
     )
+
+
+def get_review_destination(
+    desc: StoryUnitDescription,
+    unit_dir: Path,
+    review_subdir: str = REVIEW_SUBDIR,
+) -> Path:
+    """Return the canonical synced copy path inside ``output/<date>/_review/``.
+
+    Always uses ``DayXX_YY_descriptions.md`` so the synced file matches
+    ``DayXX_YY_contact_sheet.jpg`` even if the master file in
+    ``data/descriptions/`` uses an older naming scheme.
+    """
+    day_dir = unit_dir.parent
+    review_dir = day_dir / review_subdir if review_subdir else day_dir
+    return review_dir / desc.canonical_filename
+
+
+def sync_description_to_review(
+    desc: StoryUnitDescription,
+    unit_dir: Path,
+    review_subdir: str = REVIEW_SUBDIR,
+) -> Path:
+    """Copy a validated master description file into ``output/<date>/_review/``.
+
+    Uses ``shutil.copy2`` to preserve file timestamps and guards against
+    copying a file onto itself. Never modifies the master file in
+    ``data/descriptions/``.
+    """
+    dest_path = get_review_destination(desc, unit_dir, review_subdir=review_subdir)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    if desc.source_path.resolve() != dest_path.resolve():
+        shutil.copy2(desc.source_path, dest_path)
+    return dest_path
 
 
 def validate_unit(
@@ -972,20 +1033,31 @@ def verify_sample_readback(
 
 
 # =============================================================================
-# Discovery, Filtering & CLI Entry Point
+# Discovery, Duplicate Detection, Filtering & CLI Entry Point
 # =============================================================================
 
 def discover_description_files(descriptions_dir: Path) -> list[Path]:
-    """Find all story-unit ``.md`` files under ``data/descriptions/`` (flat or nested)."""
+    """Find all story-unit ``.md`` files under ``data/descriptions/`` (flat or per-day folders)."""
     if not descriptions_dir.exists():
         raise FileNotFoundError(
             f"Descriptions directory not found: {descriptions_dir.resolve()}\n"
-            "Create it and place your edited DayXX_YY.md files inside."
+            "Create it and place your edited DayXX_YY_descriptions.md files inside "
+            "(flat or in per-day YYYY-MM-DD/ subfolders)."
         )
     return sorted(
         p for p in descriptions_dir.rglob("*.md")
-        if p.is_file() and not p.name.startswith("_") and p.name.lower() != "readme.md"
+        if p.is_file()
+        and not p.name.startswith("_")
+        and p.name.lower() not in {"readme.md", "manifest.md"}
     )
+
+
+def find_duplicate_units(descriptions: list[StoryUnitDescription]) -> dict[str, list[StoryUnitDescription]]:
+    """Return a map of lowercased unit IDs declared by more than one Markdown file."""
+    by_unit: dict[str, list[StoryUnitDescription]] = defaultdict(list)
+    for desc in descriptions:
+        by_unit[desc.unit.lower()].append(desc)
+    return {uid: items for uid, items in by_unit.items() if len(items) > 1}
 
 
 def filter_descriptions(
@@ -1024,8 +1096,9 @@ def parse_args() -> argparse.Namespace:
     """Parse CLI options for target selection, validation strictness, and ExifTool."""
     parser = argparse.ArgumentParser(
         description=(
-            "Validate data/descriptions/*.md files and embed titles, tags, and "
-            "per-item descriptions into exported media under output/ using ExifTool."
+            "Validate data/descriptions/**/*.md files, embed titles/tags/descriptions "
+            "into exported media under output/ using ExifTool, and copy validated "
+            "DayXX_YY_descriptions.md files into output/<date>/_review/."
         )
     )
     parser.add_argument(
@@ -1046,7 +1119,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Parse and run all validation checks without modifying any media files.",
+        help="Parse and run all validation checks without modifying or copying any files.",
     )
     parser.add_argument(
         "--strict",
@@ -1059,10 +1132,15 @@ def parse_args() -> argparse.Namespace:
         help="Read back written metadata from sample files after tagging to confirm success.",
     )
     parser.add_argument(
+        "--no-copy-review",
+        action="store_true",
+        help="Skip copying validated DayXX_YY_descriptions.md files into output/<date>/_review/.",
+    )
+    parser.add_argument(
         "--descriptions-dir",
         type=Path,
         default=DESCRIPTIONS_DIR,
-        help=f"Directory containing DayXX_YY.md files (default: {DESCRIPTIONS_DIR}).",
+        help=f"Directory containing DayXX_YY_descriptions.md files (default: {DESCRIPTIONS_DIR}).",
     )
     parser.add_argument(
         "--output-dir",
@@ -1080,13 +1158,15 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
-    """Entry point: load, validate, and losslessly tag story-unit media files."""
+    """Entry point: load, validate, tag story-unit media, and sync copies to _review/."""
     args = parse_args()
+    copy_to_review = not args.no_copy_review
 
     print("=" * 96)
     print(
         f"CAIRN-LOG :: MEDIA METADATA TAGGER  "
-        f"(dry_run={args.dry_run}, strict={args.strict}, verify={args.verify})"
+        f"(dry_run={args.dry_run}, strict={args.strict}, verify={args.verify}, "
+        f"sync_review={copy_to_review})"
     )
     print("=" * 96)
 
@@ -1110,6 +1190,12 @@ def main() -> int:
         print("No matching description files for the requested --unit / --day filter.")
         return 1 if parse_errors else 0
 
+    # Sort deterministically by (date, unit) so output is always chronological
+    targets.sort(key=lambda d: (d.date or "", d.unit.lower(), str(d.source_path)))
+
+    # Fail fast on duplicate unit IDs (e.g., leftover old filename alongside renamed file)
+    dup_units = find_duplicate_units(targets)
+
     # Locate ExifTool up front (skip requirement during --dry-run)
     exiftool_bin: Path | None = None
     if not args.dry_run:
@@ -1119,13 +1205,32 @@ def main() -> int:
     units_ok = 0
     units_failed = parse_errors
     total_files_tagged = 0
+    total_review_synced = 0
+    reported_dup_units: set[str] = set()
 
     for desc in targets:
+        uid_low = desc.unit.lower()
+        if uid_low in dup_units:
+            if uid_low not in reported_dup_units:
+                reported_dup_units.add(uid_low)
+                units_failed += 1
+                dups = ", ".join(str(d.source_path) for d in dup_units[uid_low])
+                print(f"\n[{desc.unit}] [ERROR] Duplicate description files found for unit '{desc.unit}':")
+                print(f"  Files : {dups}")
+                print("  [SKIP]  Remove or archive the duplicate file — zero files modified in this unit.")
+            continue
+
         val = validate_unit(desc, args.output_dir, strict=args.strict)
         n_vid = sum(1 for _, p in val.matched_files if p.suffix.lower() in VIDEO_EXTS)
         n_img = len(val.matched_files) - n_vid
 
-        print(f"\n[{desc.unit}] {desc.source_path.name} -> {val.unit_dir or '<UNRESOLVED>'}")
+        rel_src = desc.source_path
+        try:
+            rel_src = desc.source_path.relative_to(args.descriptions_dir)
+        except ValueError:
+            pass
+
+        print(f"\n[{desc.unit}] {rel_src} -> {val.unit_dir or '<UNRESOLVED>'}")
         if desc.title:
             print(f"  Title   : {desc.title}")
         if desc.time:
@@ -1147,9 +1252,16 @@ def main() -> int:
             print("  [SKIP]  Validation failed — zero files modified in this unit.")
             continue
 
+        assert val.unit_dir is not None
+        review_dest = get_review_destination(desc, val.unit_dir)
+
         if args.dry_run:
             units_ok += 1
-            print(f"  [DRY-RUN OK] All {len(val.matched_files)} file(s) validated by filename and ready to tag.")
+            sync_note = f"; would sync -> {review_dest}" if copy_to_review else ""
+            print(
+                f"  [DRY-RUN OK] All {len(val.matched_files)} file(s) validated by filename "
+                f"and ready to tag{sync_note}."
+            )
             continue
 
         assert exiftool_bin is not None
@@ -1174,12 +1286,21 @@ def main() -> int:
                 if err_ln.strip():
                     print(f"  [EXIFTOOL NOTE] {err_ln.strip()}")
 
+        if copy_to_review:
+            synced_path = sync_description_to_review(desc, val.unit_dir)
+            total_review_synced += 1
+            print(f"  [OK] Synced review copy -> {synced_path}")
+
         if args.verify:
             for vline in verify_sample_readback(val, exiftool_bin):
                 print(vline)
 
     print("\n" + "=" * 96)
-    mode_lbl = "VALIDATED (dry-run)" if args.dry_run else f"TAGGED ({total_files_tagged} files)"
+    if args.dry_run:
+        mode_lbl = "VALIDATED (dry-run)"
+    else:
+        sync_lbl = f", {total_review_synced} synced to {REVIEW_SUBDIR}/" if copy_to_review else ""
+        mode_lbl = f"TAGGED ({total_files_tagged} files{sync_lbl})"
     print(f"SUMMARY: {units_ok} unit(s) {mode_lbl}, {units_failed} failed.")
     return 1 if units_failed > 0 else 0
 

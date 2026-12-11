@@ -2,7 +2,7 @@
 
 A local Python pipeline that turns raw multi-day hiking photos, videos, and GPX tracks into organized, Facebook-ready **story units** (≤ 24 items per subfolder), complete with numbered contact sheets, a telemetry-rich Markdown manifest, an AI-friendly Excel / Google Sheets GPX workbook, and lossless EXIF/IPTC/XMP/QuickTime metadata tagging for Windows File Explorer, Google Photos, and Lightroom.
 
-`cairn-log` is **strictly non-destructive**: your original files in `data/photos/`, `data/gpx/`, and `data/descriptions/` are never moved, renamed, or modified. All sorted subfolders, review artifacts, spreadsheets, and tagged media copies are written under `output/`.
+`cairn-log` is **strictly non-destructive**: your original files in `data/photos/`, `data/gpx/`, and `data/descriptions/` are never moved, renamed, or modified. All sorted subfolders, review artifacts, spreadsheets, tagged media copies, and synced review descriptions are written under `output/`.
 
 ---
 
@@ -11,8 +11,8 @@ A local Python pipeline that turns raw multi-day hiking photos, videos, and GPX 
 1. **Pre-flight alignment check (`check_alignment.py`):** Verifies that your photo EXIF timestamps, timezone offsets, and GPS coordinates match your GPX tracks across all trip days—catching clock drift, DST mismatches, camera quirks, or GPX recording gaps before exporting.
 2. **GPX-to-spreadsheet conversion (`gpx_to_excel.py`):** Converts verbose raw GPX XML files into a flat, multi-tab Excel workbook (`output/gpx_tracks.xlsx`) and optionally uploads/converts it directly into a native **Google Sheet** in your Google Drive so Gemini and notebook sources can read every trackpoint, mileage marker, and smoothed elevation metric cleanly.
 3. **Deterministic story-unit export (`export_units.py`):** Handles the exact geospatial math—reading raw EXIF metadata, interpolating positions along your GPX tracks, smoothing elevation noise, partitioning each day into natural ≤ 24-item story units via dynamic programming, copying raw media into subfolders, and rendering numbered contact sheets plus a day-level `manifest.md`.
-4. **Visual synthesis & storytelling (LLM):** You upload one day's lightweight `_review/` folder (`manifest.md` + a handful of contact sheets)—optionally alongside the converted Google Sheet as a notebook source—into an AI chat (such as Gemini) to identify landmarks, draft story-unit narratives and per-photo captions, and save your verified/edited Markdown files into `data/descriptions/`.
-5. **Lossless metadata tagging (`media_metadata_tagger.py`):** Parses each Markdown file in `data/descriptions/`, validates exact file counts and 1-to-1 filenames, and losslessly embeds the unit title, frontmatter tags, and per-item descriptions into the exported photos, screenshots, and `.mp4` clips under `output/` using **ExifTool**.
+4. **Visual synthesis & storytelling (LLM):** You upload one day's `manifest.md` and story-unit photos/videos (or contact sheets)—optionally alongside the converted Google Sheet as a notebook source—into an AI chat (such as Gemini) to identify landmarks, draft story-unit narratives and per-photo captions, and save your verified/edited master Markdown files into `data/descriptions/<YYYY-MM-DD>/DayXX_YY_descriptions.md`.
+5. **Lossless metadata tagging & review sync (`media_metadata_tagger.py`):** Parses each Markdown file in `data/descriptions/`, validates exact file counts and 1-to-1 filenames, losslessly embeds the unit title, frontmatter tags, and per-item descriptions into the exported photos, screenshots, and `.mp4` clips under `output/` using **ExifTool**, and copies each validated `DayXX_YY_descriptions.md` into `output/<YYYY-MM-DD>/_review/` right beside `manifest.md` and the contact sheets.
 
 ---
 
@@ -33,10 +33,13 @@ cairn-log/
 │   └── token.json                                   # Auto-generated & refreshed after first sign-in
 └── data/
     ├── waypoints.csv                                # Optional: named route landmarks
-    ├── descriptions/                                # Human-edited story-unit Markdown files
-    │   ├── day_1_unit_1_descriptions.md             # Flat or nested; matched via frontmatter unit/date
-    │   ├── day_1_unit_2_descriptions.md
-    │   └── ...
+    ├── descriptions/                                # Master human-edited story-unit Markdown files
+    │   ├── 2026-11-22/                              # Per-day subfolders (recommended; flat also works)
+    │   │   ├── Day01_01_descriptions.md
+    │   │   ├── Day01_02_descriptions.md
+    │   │   └── Day01_03_descriptions.md
+    │   └── 2026-11-23/
+    │       └── ...
     ├── gpx/
     │   ├── onx-20261122-hermit-rest-th-to-santa-maria-spring.gpx
     │   ├── onx-20261123-santa-maria-spring-to-hermit-creek-camp.gpx
@@ -53,11 +56,14 @@ cairn-log/
 output/
 ├── gpx_tracks.xlsx                                  # Multi-tab Excel workbook of all GPX tracks
 └── 2026-11-22/
-    ├── _review/                                     # Day-level bundle for easy drag-and-drop
+    ├── _review/                                     # Day-level bundle (sheets, manifest & synced .md)
     │   ├── manifest.md                              # Day telemetry, unit stats & #01..#NN tables
     │   ├── Day01_01_contact_sheet.jpg               # Numbered thumbnail grid matching manifest
+    │   ├── Day01_01_descriptions.md                 # Auto-synced copy from data/descriptions/
     │   ├── Day01_02_contact_sheet.jpg
-    │   └── Day01_03_contact_sheet.jpg
+    │   ├── Day01_02_descriptions.md
+    │   ├── Day01_03_contact_sheet.jpg
+    │   └── Day01_03_descriptions.md
     ├── Day01_01/                                    # Story unit 1 (copied & tagged photos/videos)
     ├── Day01_02/                                    # Story unit 2
     └── Day01_03/                                    # Story unit 3
@@ -149,7 +155,7 @@ python export_units.py --all
 python export_units.py --day 1 --no-copy
 ```
 
-> **Idempotent per-day re-runs:** Re-exporting a day automatically removes stale `DayXX_YY/` subfolders and `_review/` artifacts for **that day only** before regenerating them, leaving other exported days untouched. If you re-export a day that was already tagged, simply re-run `media_metadata_tagger.py --day <N>` to reapply metadata from `data/descriptions/`.
+> **Idempotent per-day re-runs:** Re-exporting a day automatically removes stale `DayXX_YY/` subfolders and `_review/` artifacts for **that day only** before regenerating them, leaving other exported days untouched. Because your master Markdown files live safely in `data/descriptions/`, simply re-run `media_metadata_tagger.py --day <N>` afterward to re-tag media and re-sync `DayXX_YY_descriptions.md` into `_review/`.
 
 ### 3. Convert GPX Tracks to Excel & Google Sheets
 
@@ -175,13 +181,13 @@ python gpx_to_excel.py --force-new
 
 Additional CLI flags: `--gpx-dir`, `--output`, `--drive-folder-id` (for uploading into an existing Drive folder created outside this script), `--sheet-id` (to overwrite a specific Sheet ID in place), `--credentials`, and `--token`.
 
-### 4. Validate & Tag Exported Media From Markdown Descriptions
+### 4. Validate, Tag Exported Media & Sync Descriptions to `_review/`
 
 ```bash
 # Dry-run validation only (checks counts, filenames & length limits without ExifTool)
 python media_metadata_tagger.py --day 1 --dry-run
 
-# Tag all story units for a specific day or date and read back sample tags
+# Tag all story units for a day, copy DayXX_YY_descriptions.md to _review/, and verify read-back
 python media_metadata_tagger.py --day 1 --verify
 python media_metadata_tagger.py --day 2026-11-22 --verify
 
@@ -190,6 +196,9 @@ python media_metadata_tagger.py --unit Day01_01 Day01_02
 
 # Tag every description file under data/descriptions/
 python media_metadata_tagger.py --all
+
+# Tag without copying validated .md files into output/<date>/_review/
+python media_metadata_tagger.py --day 1 --no-copy-review
 
 # Fail if any caption exceeds 2,000 UTF-8 bytes (IPTC) or ## Story exceeds 2,200 chars (Instagram)
 python media_metadata_tagger.py --day 1 --strict
@@ -271,19 +280,19 @@ Converts every `.gpx` file in `data/gpx/` into a clean, multi-sheet Excel workbo
 ---
 
 ### `media_metadata_tagger.py` — Description Parser, Validator & Lossless Media Tagger
-Reads one human-edited Markdown file per story unit from `data/descriptions/` and losslessly injects each item's description, unit title, and tags into the exported copies under `output/` via a single batched ExifTool `-json=` call per unit.
+Reads one human-edited master Markdown file per story unit from `data/descriptions/` (recommended layout: `data/descriptions/<YYYY-MM-DD>/DayXX_YY_descriptions.md`), losslessly injects each item's description, unit title, and tags into the exported copies under `output/` via a single batched ExifTool `-json=` call per unit, and copies each validated Markdown file into `output/<YYYY-MM-DD>/_review/DayXX_YY_descriptions.md`.
 
 #### 1. Story-Unit Markdown Schema
-Each `.md` file uses YAML frontmatter followed by `## Story` (overall post narrative—**not** written to individual media files) and `## Media` (1-to-1 per-file captions). Files can be named freely (e.g., `Day01_03.md` or `day_1_unit_3_descriptions.md`) and stored flat or in subfolders under `data/descriptions/`; routing uses the frontmatter `unit` and `date` fields:
+Each `.md` file uses YAML frontmatter followed by `## Story` (overall post narrative—**not** written to individual media files) and `## Media` (1-to-1 per-file captions). Master files are discovered recursively under `data/descriptions/` and routed using frontmatter `unit` and `date` fields; synced `_review/` copies are always named canonically as `DayXX_YY_descriptions.md` to match `DayXX_YY_contact_sheet.jpg`:
 
 ```markdown
 ---
 unit: Day01_03
 date: 2026-11-22
-title: "Dripping Springs Junction, Sunset Alpenglow & Nightfall at Santa Maria Spring"
+title: "Dripping Springs Junction, Sunset Alpenglow & Nightfall"
 location: "Dripping Springs Junction to Santa Maria Spring, Hermit Trail, Grand Canyon National Park"
 trail_mile: "1.79–2.37 mi"
-elevation_ft: "5,108 -> 4,856 ft (net -1,722 ft)"
+elevation_ft: "5,108 → 4,856 ft (net -1,722 ft)"
 time: "5:14 PM – 7:50 PM MST (2h 36m)"
 expected_count: 19
 tags:
@@ -308,15 +317,17 @@ Overall Facebook/Instagram story narrative for this unit...
 
 #### 2. Filename-First Matching & Fail-Fast Pre-Flight Validation
 Before ExifTool modifies a single file in a story unit, `validate_unit()` enforces:
-- **Strict filename matching (order-independent):** Every `## Media` line is matched to disk strictly by its filename (`entry.filename.lower()`), never by Markdown bullet order, directory sort order, or `#NN` index numbers.
-- **Exact count & 1-to-1 alignment:** Confirms the target `output/<date>/<unit>/` folder exists, item counts match across `expected_count`, `## Media`, and actual folder files, and there are no duplicates, missing files, extra untagged media files, or blank descriptions. Any error skips the entire unit with zero files modified.
+- **Duplicate-unit protection:** Aborts cleanly if two `.md` files under `data/descriptions/` declare the same `unit` ID.
+- **Strict filename matching (order-independent):** Every `## Media` line is matched to disk strictly by its filename (`entry.filename.lower()`), never by Markdown bullet order, directory sort order, or `#NN` index numbers. Supports `*_GPS Status.jpg`, `.mp4` videos, and Samsung `(0)` burst filenames.
+- **Exact count & 1-to-1 alignment:** Confirms the target `output/<date>/<unit>/` folder exists, item counts match across `expected_count`, `## Media`, and actual folder files, and there are no duplicates, missing files, extra untagged media files, or blank descriptions. Any error skips the entire unit with zero files modified or copied.
 - **Length checks:** Warns above 1,000 characters per photo/video (Google Photos UI comfort zone); warns (or errors with `--strict`) above 2,000 UTF-8 bytes per photo/video (IPTC `Caption-Abstract` limit) or above 2,200 characters for `## Story` (Instagram post caption limit).
 
-#### 3. Cross-App Metadata Mapping
+#### 3. Cross-App Metadata Mapping & `_review/` Sync
 Executes ExifTool in UTF-8 batch mode with `-overwrite_original -P` (keeping folders clean and preserving original file modification timestamps):
-- **JPEG (`.jpg`, `.jpeg`, including `*_GPS Status.jpg` screenshots):** Writes description to `XMP-dc:Description`, `IPTC:Caption-Abstract`, `EXIF:ImageDescription`, `EXIF:XPComment`, and `EXIF:XPSubject`; unit title to `XMP-dc:Title`, `IPTC:ObjectName`, and `EXIF:XPTitle`; tags to `XMP-dc:Subject`, `IPTC:Keywords`, and `EXIF:XPKeywords` (semicolon-delimited for Windows); plus `IPTC:CodedCharacterSet=UTF8`. *(Note: Legacy `IPTC:ObjectName` truncates at 64 bytes with a harmless minor warning for longer titles, while the full untruncated title is preserved in `XMP-dc:Title` and `EXIF:XPTitle`.)*
+- **JPEG (`.jpg`, `.jpeg`, including `*_GPS Status.jpg` screenshots):** Writes description to `XMP-dc:Description`, `IPTC:Caption-Abstract`, `EXIF:ImageDescription`, `EXIF:XPComment`, and `EXIF:XPSubject`; unit title to `XMP-dc:Title`, `IPTC:ObjectName`, and `EXIF:XPTitle`; tags to `XMP-dc:Subject`, `IPTC:Keywords`, and `EXIF:XPKeywords` (semicolon-delimited for Windows); plus `IPTC:CodedCharacterSet=UTF8`. *(Keep titles ≤ 64 characters to avoid legacy `IPTC:ObjectName` truncation warnings; full titles are always stored in `XMP-dc:Title` and `EXIF:XPTitle`.)*
 - **MP4 / MOV / M4V videos:** Writes description to `XMP-dc:Description`, `QuickTime:Description`, `QuickTime:Comment`, `ItemList:Description`, and `ItemList:Comment`; unit title to `XMP-dc:Title`, `QuickTime:Title`, and `ItemList:Title`; tags to `XMP-dc:Subject` and `QuickTime:Keywords`.
 - **PNG / TIFF / HEIC / HEIF / WebP:** Writes format-appropriate XMP, EXIF, PNG, and IPTC equivalents.
+- **Automatic `_review/` sync:** After tagging succeeds, copies the validated Markdown file to `output/<YYYY-MM-DD>/_review/DayXX_YY_descriptions.md` (preserving timestamps via `shutil.copy2`; disable with `--no-copy-review`).
 
 #### 4. Reusable Parser for Future Apps
 `StoryUnitDescription`, `MediaEntry`, and `parse_description_file()` are cleanly decoupled from ExifTool so future scripts (such as an Instagram, Facebook, or blog publisher) can import `media_metadata_tagger` directly to read each unit's frontmatter, `## Story` body, and `media_by_filename` lookup.
@@ -367,8 +378,9 @@ Latitude,Longitude,Waypoint_Name
 
 | Constant | Default | Purpose |
 | :--- | :--- | :--- |
-| `DESCRIPTIONS_DIR` | `data/descriptions` | Root folder scanned recursively for story-unit `.md` files. |
+| `DESCRIPTIONS_DIR` | `data/descriptions` | Root folder scanned recursively for master story-unit `.md` files. |
 | `OUTPUT_ROOT` | `output` | Root folder containing exported `YYYY-MM-DD/DayXX_YY/` media subfolders. |
+| `REVIEW_SUBDIR` | `"_review"` | Subfolder inside `output/<date>/` receiving synced `DayXX_YY_descriptions.md` copies. |
 | `EXIFTOOL_PATH` | `None` | Optional hardcoded path to `exiftool.exe` (`None` = auto-discover). |
 | `GOOGLE_PHOTOS_WARN_CHARS` | `1000` | Soft warning threshold for per-item captions (Google Photos UI comfort zone). |
 | `IPTC_MAX_BYTES` | `2000` | IPTC `Caption-Abstract` UTF-8 byte limit (warning, or error with `--strict`). |
@@ -378,9 +390,9 @@ Latitude,Longitude,Waypoint_Name
 
 ## Suggested LLM Review Prompt
 
-Once a day is exported, drag `manifest.md` and the day's `*_contact_sheet.jpg` files from `output/<YYYY-MM-DD>/_review/` into your AI chat (with your converted Google Sheet attached as a notebook source if desired) and use a prompt like:
+Once a day is exported, upload `manifest.md` and each story unit's photos/videos (or contact sheets) into your AI chat (with your converted Google Sheet attached as a notebook source if desired) and use a prompt like:
 
-> Here are the contact sheets and `manifest.md` for Day X. For each story unit, describe where on trail we are, what we're looking at across the frames, our mileage and elevation change from the start of the day, and draft a Facebook post ready to pair with that subfolder—then generate one Markdown file per story unit matching `media_metadata_tagger.py`'s YAML frontmatter + `## Story` + `## Media` schema.
+> Here is `manifest.md` and the media for Day X. For each story unit, describe where on trail we are, what we're looking at across the frames, our mileage and elevation change from the start of the day, and draft a Facebook post ready to pair with that subfolder—then generate one Markdown file per story unit (`DayXX_YY_descriptions.md`) ready to save in `data/descriptions/<YYYY-MM-DD>/`, matching `media_metadata_tagger.py`'s YAML frontmatter + `## Story` + `## Media` schema.
 
 ---
 
@@ -391,4 +403,4 @@ Once a day is exported, drag `manifest.md` and the day's `*_contact_sheet.jpg` f
 3. Run `python check_alignment.py` to confirm photo timestamps, camera clocks, and GPX tracks align cleanly (and pick the cleanest track if multiple GPX files exist for a day).
 4. Run `python gpx_to_excel.py --sheet-title "<Trip Name> GPX Tracks"` to generate the Excel workbook and upload/convert it into a Google Sheet for your notebook sources.
 5. Run `python export_units.py --all --dry-run` to inspect the proposed story units and verify any midnight-rollover reassignments, then run `python export_units.py --all` to generate the subfolders and `_review/` bundles.
-6. Draft and edit your per-unit Markdown description files in `data/descriptions/`, validate them with `python media_metadata_tagger.py --all --dry-run`, and embed the metadata into `output/` with `python media_metadata_tagger.py --all --verify`.
+6. Draft and edit your master per-unit Markdown description files in `data/descriptions/<YYYY-MM-DD>/DayXX_YY_descriptions.md`, validate them with `python media_metadata_tagger.py --all --dry-run`, and embed metadata + sync review copies into `output/` with `python media_metadata_tagger.py --all --verify`.
