@@ -433,6 +433,9 @@ Here is `manifest.md` for Day [X], followed by the full-resolution photos and vi
   colors, hats, jackets, packs, pads, or trekking poles) unless an item is central or specifically noteworthy to the
   frame (e.g., a trail-meal break or shelter/condensation camp shot). Use simple phrasing like "my gear" or "her pack"
   if reference is needed.
+- **Scientific & Common Names:** Include full identification (Latin/scientific names) in `## Story` and only in the
+  **first** instance of `## Media` annotations; use only the common name in subsequent `## Media` mentions of the same
+  species/taxon.
 - **Clean Frame Focus, Telemetry & Video Audio:** Skip mentioning minor camera or framing blemishes (such as a stray
   finger edge) in captions. For GPS/telemetry screenshots (e.g., `*_GPS Status.jpg`), concisely note key readings
   visible at full resolution alongside trail mile and elevation. For `.mp4` video clips, inspect both visual action and
