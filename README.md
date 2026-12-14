@@ -414,6 +414,10 @@ Here is `manifest.md` for Day [X], followed by the full-resolution photos and vi
    unit's output. While waiting, just acknowledge receipt briefly.
 3. Once a unit is complete, output its finished Markdown file (`Day[XX]_[YY]_descriptions.md`) ready to save into
    `data/descriptions/[YYYY-MM-DD]/`, then stand by for the next story unit's files.
+4. **Model Escalation Check:** While reviewing a unit's full-resolution files, let me know (before or right alongside 
+   the generated Markdown) if any frame contains ambiguous flora/geology/fossils, unclear landmark sightlines, faint 
+   text, or complex analytical questions where switching to a higher-tier model and/or deeper thinking mode (and 
+   regenerating) would likely produce noticeably better results.
 
 ### Content & Classification Rules
 - **Per-Unit Deliverables:** For each story unit, describe where on the route we are, what is visible across the
