@@ -155,7 +155,7 @@ If `config.yml` is omitted or only defines the keys you want to override, `confi
 | **`telemetry`** | `ele_smooth_window`, `ele_deadband_ft`, `off_site_threshold_mi`, `moving_min_speed_mph`, `max_moving_gap_sec`, `min_grade_step_ft`, `max_abs_grade_pct` | `5`, `12.0`, `1.0`, `0.25`, `300.0`, `15.0`, `100.0` | `export_units.py`, `export_maps.py`, `gpx_to_excel.py` |
 | **`story_units`** | `max_items_per_unit`, `min_unit_size`, `large_gap_min_unit_size`, `large_gap_min`, `large_gap_mi`, `unit_base_cost`, `phase_change_bonus`, `large_gap_bonus` | `24`, `6`, `3`, `90.0`, `5.0`, `10.5`, `6.0`, `14.0` | `export_units.py`, `export_maps.py` |
 | **`contact_sheet`** | `enabled`, `cols`, `cell_img_w`, `cell_img_h`, `jpeg_quality` | `false`, `4`, `560`, `420`, `88` | `export_units.py` |
-| **`maps`** | `output_subdir`, `basemap`, `tile_cache_dir`, `include_day_overview`, `include_elevation_profile`, `use_descriptions`, `parse_caption_directions`, `include_gps_status_pins`, `min_unit_span_mi`, `pin_cluster_px`, `width_px`, `height_px`, `dpi`, `jpeg_quality`, colors | `"_maps"`, `"USGS.Hybrid"`, `".cache/map_tiles"`, `true`, `true`, `true`, `true`, `false`, `0.35`, `28`, `1600x1200`, `150`, `90` | `export_maps.py` |
+| **`maps`** | `output_subdir`, `basemap`, `contour_mode`, `contour_opacity`, `contour_max_density`, `tile_cache_dir`, `include_day_overview`, `include_elevation_profile`, `use_descriptions`, `parse_caption_directions`, `include_gps_status_pins`, `min_unit_span_mi`, `pin_cluster_px`, `width_px`, `height_px`, `dpi`, `jpeg_quality`, colors | `"_maps"`, `"USGS.Hybrid"`, `"auto"`, `0.65`, `0.12`, `".cache/map_tiles"`, `true`, `true`, `true`, `true`, `false`, `0.35`, `28`, `1600x1200`, `150`, `90` | `export_maps.py` |
 | **`annotated_gpx`** | `enabled`, `include_full_day_track`, `include_unit_tracks`, `include_unit_waypoints`, `combine_trip_file` | `false`, `true`, `true`, `true`, `false` | `export_maps.py` |
 | **`google_drive`** | `default_sheet_title`, `default_drive_folder` | `null`, `null` | `gpx_to_excel.py` |
 | **`tagging`** | `sync_to_review`, `google_photos_warn_chars`, `iptc_max_bytes`, `instagram_story_max_chars` | `true`, `1000`, `2000`, `2200` | `media_metadata_tagger.py` |
@@ -284,7 +284,7 @@ python export_maps.py --unit Day01_01 Day01_03 --basemap USGS.USTopo
 python export_maps.py --day 1 --offline
 ```
 
-Additional CLI flags: `--config`, `--maps-only`, `--no-overview`, `--no-elevation`, and `--no-directions`.
+Additional CLI flags: `--config`, `--contours {auto,index,full,off}`, `--maps-only`, `--no-overview`, `--no-elevation`, and `--no-directions`.
 
 ---
 
@@ -355,7 +355,7 @@ All review artifacts for a day are collected in `output/<YYYY-MM-DD>/_review/`:
 Reuses `export_units.build_trip_plan()` and `media_metadata_tagger.parse_description_file()` to render social-ready 2D maps and onX Backcountry GPX files into `output/<YYYY-MM-DD>/_maps/`—safely isolated from `_review/` and `DayXX_YY/`.
 
 #### 1. Live Basemap Presets & Disk Caching (No API Keys, No GDAL)
-- **`USGS.Hybrid` *(default; also aliased as `USGS.USImageryTopo`)*:** Because USGS retired its pre-flattened `USGSImageryTopo` endpoint on November 16, 2026, `USGS.Hybrid` composites USGS's active `USGSImageryOnly` satellite tiles with transparent PNG32 overlays from USGS 3DEP `contours` and GNIS `geonames` MapServers—recreating the classic USGS Satellite + Topo Hybrid look automatically.
+- **`USGS.Hybrid` *(default; also aliased as `USGS.USImageryTopo`)*:** Because USGS retired its pre-flattened `USGSImageryTopo` endpoint on November 16, 2026, `USGS.Hybrid` composites USGS's active `USGSImageryOnly` satellite tiles with transparent PNG32 overlays from USGS 3DEP `contours` and GNIS `geonames` MapServers—recreating the classic USGS Satellite + Topo Hybrid look automatically. Under `maps.contour_mode: "auto"` (default) and `maps.contour_opacity: 0.65`, Day Overview maps, wide frames (`≥ 1.25 mi`), and steep canyon zoomed maps whose full contours exceed `contour_max_density` automatically switch to USGS **Index Contours + Index Labels only** so dense cliff-band lines never obscure the satellite imagery underneath (override per run with `--contours auto|index|full|off`).
 - **Additional Built-In Presets:** `USGS.USTopo` (classic US Topo quads), `USGS.USImagery` (satellite only), `Esri.Hybrid` (Esri World Imagery + Boundaries & Places), and `OpenTopoMap` (worldwide topographic maps for non-US trips).
 - **Local Tile Cache (`.cache/map_tiles/`):** Caches every downloaded tile and overlay on disk so re-rendering maps after color or layout tweaks takes seconds (and supports `--offline` re-renders).
 
@@ -366,7 +366,7 @@ Reuses `export_units.build_trip_plan()` and `media_metadata_tagger.parse_descrip
 
 #### 3. Zoomed Story-Unit Maps (`DayXX_YY_map.jpg`)
 - **Smart Framing & Culled-File Parity:** Zooms tightly onto the unit's GPX slice and kept photo coordinates (enforcing `maps.min_unit_span_mi` so z15/z16 tiles stay sharp), displaying the muted full-day track beneath the bold active segment. Automatically filters out any photos you deleted from `output/<date>/DayXX_YY/`.
-- **Screen-Space Pin Clustering & Telemetry Filtering:** Groups colocated pins within `maps.pin_cluster_px` into compact badges (`3`, `4–7`, `4–6,9`), using purple fill whenever a cluster includes an `.mp4` clip. Excludes `*_GPS Status.jpg` screenshots from map pins by default while preserving original `manifest.md` `#NN` numbering on all remaining pins.
+- **Screen-Space Pin Clustering, Start/Stop Clearance & Telemetry Filtering:** Groups colocated pins within `maps.pin_cluster_px` into compact badges (`3`, `4–7`, `4–6,9`), using purple fill whenever a cluster includes an `.mp4` clip. Automatically displaces Start/Stop photo pin badges (and any closely packed neighboring badges) off the track with crisp white leader lines so the green Start dot, red Stop dot, and every numbered badge remain unobstructed—while keeping all yellow camera view wedges anchored at the exact GPS position on the trail. Excludes `*_GPS Status.jpg` screenshots from map pins by default while preserving original `manifest.md` `#NN` numbering on all remaining pins.
 - **3-Tier Camera Direction Lookup & Merged FOV Wedges:**
   1. *Tier 1 (EXIF):* Reads native `EXIF:GPSImgDirection` when recorded by the camera.
   2. *Tier 2 (Captions):* When EXIF bearing is absent and `DayXX_YY_descriptions.md` exists, extracts explicit viewing-verb directions (e.g., *"looking NNW"*, *"facing east-southeast"*, *"panning from WNW to NNE"*) while ignoring proper nouns like *"South Rim"* or *"North Rim"*.

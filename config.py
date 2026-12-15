@@ -107,6 +107,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "maps": {
         "output_subdir": "_maps",
         "basemap": "USGS.Hybrid",
+        "contour_mode": "auto",
+        "contour_opacity": 0.65,
+        "contour_max_density": 0.12,
         "tile_cache_dir": ".cache/map_tiles",
         "include_day_overview": True,
         "include_elevation_profile": True,
@@ -250,6 +253,9 @@ class MapsConfig:
 
     output_subdir: str
     basemap: str
+    contour_mode: str
+    contour_opacity: float
+    contour_max_density: float
     tile_cache_dir: Path
     include_day_overview: bool
     include_elevation_profile: bool
@@ -698,6 +704,9 @@ def load_config(config_path: Path | str | None = None) -> CairnConfig:
     map_q = int(mp_sec["jpeg_quality"])
     min_span = float(mp_sec["min_unit_span_mi"])
     cluster_px = int(mp_sec["pin_cluster_px"])
+    contour_mode = str(mp_sec["contour_mode"]).strip().lower()
+    contour_opacity = float(mp_sec["contour_opacity"])
+    contour_max_density = float(mp_sec["contour_max_density"])
     if map_w < 400 or map_h < 300:
         raise ValueError("maps.width_px must be >= 400 and maps.height_px must be >= 300.")
     if map_dpi < 50:
@@ -708,9 +717,18 @@ def load_config(config_path: Path | str | None = None) -> CairnConfig:
         raise ValueError("maps.min_unit_span_mi must be > 0.")
     if cluster_px < 0:
         raise ValueError("maps.pin_cluster_px must be >= 0.")
+    if contour_mode not in {"auto", "index", "full", "off"}:
+        raise ValueError("maps.contour_mode must be one of: 'auto', 'index', 'full', 'off'.")
+    if not (0.0 <= contour_opacity <= 1.0):
+        raise ValueError("maps.contour_opacity must be between 0.0 and 1.0.")
+    if not (0.01 <= contour_max_density <= 1.0):
+        raise ValueError("maps.contour_max_density must be between 0.01 and 1.0.")
     maps_cfg = MapsConfig(
         output_subdir=str(mp_sec["output_subdir"] or "").strip(),
         basemap=str(mp_sec["basemap"]).strip() or "USGS.Hybrid",
+        contour_mode=contour_mode,
+        contour_opacity=contour_opacity,
+        contour_max_density=contour_max_density,
         tile_cache_dir=Path(str(mp_sec["tile_cache_dir"])),
         include_day_overview=bool(mp_sec["include_day_overview"]),
         include_elevation_profile=bool(mp_sec["include_elevation_profile"]),

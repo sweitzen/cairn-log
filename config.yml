@@ -167,6 +167,23 @@ maps:
   # Note: Legacy "USGS.USImageryTopo" is automatically aliased to "USGS.Hybrid".
   basemap: "USGS.Hybrid"
 
+  # USGS 3DEP contour detail mode (applies to USGS.Hybrid; override via --contours):
+  #   - "auto"  : Index contours only on Day Overview maps, wide frames (>= 1.25 mi),
+  #               and any zoomed steep-canyon map where full contours exceed
+  #               contour_max_density; delicate full contours on gentle/tight zooms
+  #   - "index" : Index contours + index labels only on every map (cleanest over cliffs)
+  #   - "full"  : All USGS contours (index + intermediate) on every map
+  #   - "off"   : No contour overlay (keeps satellite imagery + GNIS place labels)
+  contour_mode: "auto"
+
+  # Opacity (0.0-1.0) of the USGS contour overlay over satellite imagery so
+  # terrain textures and the trail track stay vivid (GNIS labels remain at 1.0)
+  contour_opacity: 0.65
+
+  # Max fraction (0.01-1.0) of map pixels covered by full contours before "auto"
+  # mode switches a zoomed map to Index Contours only (prevents dense cliff clutter)
+  contour_max_density: 0.12
+
   # Local disk cache for downloaded map tiles & overlays (listed in .gitignore)
   tile_cache_dir: ".cache/map_tiles"
 

@@ -138,6 +138,9 @@ from media_metadata_tagger import (
 EARTH_MERCATOR_RADIUS_M = 6_378_137.0
 INITIAL_RES_M_PER_PX = 2.0 * math.pi * EARTH_MERCATOR_RADIUS_M / 256.0  # 156543.0339...
 USER_AGENT = "cairn-log/1.0 (+https://github.com/cairn-log; local hiking map tool)"
+# Leaf layer IDs on USGS 3DEP contours/MapServer for Index Contours + Index Labels only
+# (omits dense intermediate/supplemental lines that obscure steep canyon walls at wide zoom)
+USGS_CONTOUR_INDEX_LAYERS = "show:1,2,3,4,5,6,7,8,10,11,15,16,21,25,29,33"
 
 
 @dataclass(frozen=True)
@@ -473,6 +476,27 @@ def _stitch_xyz_layer(
     return mosaic, (left_x, right_x, bot_y, top_y), loaded
 
 
+def _measure_overlay_density(rgba_img: Image.Image, alpha_threshold: int = 24) -> float:
+    """Return the fraction [0.0, 1.0] of pixels in ``rgba_img`` above ``alpha_threshold``."""
+    alpha_hist = rgba_img.getchannel("A").histogram()
+    total = sum(alpha_hist)
+    if total <= 0:
+        return 0.0
+    ink = sum(alpha_hist[alpha_threshold + 1 :])
+    return ink / total
+
+
+def _scale_rgba_alpha(rgba_img: Image.Image, opacity: float) -> Image.Image:
+    """Return a copy of ``rgba_img`` with its alpha channel scaled by ``opacity`` (0.0–1.0)."""
+    if opacity >= 0.999:
+        return rgba_img
+    factor = max(0.0, min(1.0, opacity))
+    out = rgba_img.copy()
+    alpha = out.getchannel("A").point(lambda a: int(round(a * factor)))
+    out.putalpha(alpha)
+    return out
+
+
 def _fetch_cached_arcgis_export_overlay(
     export_url: str,
     layer_slug: str,
@@ -481,14 +505,15 @@ def _fetch_cached_arcgis_export_overlay(
     height_px: int,
     cache_dir: Path,
     offline: bool = False,
+    layers_param: str | None = None,
 ) -> Image.Image | None:
     """Fetch a single pixel-aligned transparent PNG32 overlay from an ArcGIS MapServer."""
     xmin, xmax, ymin, ymax = bounds
-    # Clamp export dimensions to ArcGIS server limits and fast transfer sizes
     req_w = max(256, min(2048, int(width_px)))
     req_h = max(256, min(2048, int(height_px)))
 
-    key_str = f"{layer_slug}|{xmin:.1f},{ymin:.1f},{xmax:.1f},{ymax:.1f}|{req_w}x{req_h}"
+    layer_key = layers_param or "default"
+    key_str = f"{layer_slug}|{layer_key}|{xmin:.1f},{ymin:.1f},{xmax:.1f},{ymax:.1f}|{req_w}x{req_h}"
     digest = hashlib.sha1(key_str.encode("utf-8")).hexdigest()[:16]
     cache_path = cache_dir / "overlays" / layer_slug / f"{digest}.png"
 
@@ -502,18 +527,20 @@ def _fetch_cached_arcgis_export_overlay(
     if offline:
         return None
 
-    params = urllib.parse.urlencode(
-        {
-            "bbox": f"{xmin:.2f},{ymin:.2f},{xmax:.2f},{ymax:.2f}",
-            "bboxSR": "3857",
-            "imageSR": "3857",
-            "size": f"{req_w},{req_h}",
-            "format": "png32",
-            "transparent": "true",
-            "dpi": "110",
-            "f": "image",
-        }
-    )
+    param_dict: dict[str, str] = {
+        "bbox": f"{xmin:.2f},{ymin:.2f},{xmax:.2f},{ymax:.2f}",
+        "bboxSR": "3857",
+        "imageSR": "3857",
+        "size": f"{req_w},{req_h}",
+        "format": "png32",
+        "transparent": "true",
+        "dpi": "110",
+        "f": "image",
+    }
+    if layers_param:
+        param_dict["layers"] = layers_param
+
+    params = urllib.parse.urlencode(param_dict)
     raw = _download_bytes(f"{export_url}?{params}", timeout_sec=20.0, retries=2)
     if not raw:
         return None
@@ -535,8 +562,16 @@ def fetch_basemap_image(
     target_h_px: int,
     cache_dir: Path,
     offline: bool = False,
+    is_overview: bool = False,
+    contour_mode: str = "auto",
+    contour_opacity: float = 0.65,
+    contour_max_density: float = 0.12,
 ) -> tuple[Image.Image, bool]:
     """Fetch, composite, and crop a basemap image exactly aligned to ``bounds``.
+
+    For USGS contour overlays, honors ``contour_mode`` (``auto``, ``index``,
+    ``full``, ``off``) and ``contour_opacity`` so steep canyon walls never
+    obscure the underlying satellite imagery.
 
     Returns:
         Tuple ``(rgb_image, had_tiles)`` where ``rgb_image`` is cropped and
@@ -553,7 +588,6 @@ def fetch_basemap_image(
         transparent_bg=False,
     )
 
-    # Composite any XYZ tile overlays (e.g., Esri Reference labels)
     for ov_slug, ov_url in preset.overlay_xyz_urls:
         ov_mosaic, _, ov_loaded = _stitch_xyz_layer(
             ov_url,
@@ -567,7 +601,6 @@ def fetch_basemap_image(
         if ov_loaded > 0 and ov_mosaic.size == base_mosaic.size:
             base_mosaic = Image.alpha_composite(base_mosaic, ov_mosaic)
 
-    # Crop exact requested bounds out of the stitched tile mosaic
     xmin, xmax, ymin, ymax = bounds
     tx0, tx1, ty0, ty1 = tile_bounds
     mw, mh = base_mosaic.size
@@ -585,21 +618,81 @@ def fetch_basemap_image(
         )
     ).resize((target_w_px, target_h_px), Image.Resampling.LANCZOS)
 
-    # Composite any ArcGIS REST transparent overlays (e.g., USGS 3DEP Contours & GNIS Geonames)
+    _, mid_lat = mercator_to_lonlat(0.5 * (xmin + xmax), 0.5 * (ymin + ymax))
+    ground_width_mi = ((xmax - xmin) * max(0.2, math.cos(math.radians(mid_lat)))) / 1609.344
+
     if loaded > 0:
         for ov_slug, ov_url in preset.overlay_export_urls:
-            ov_img = _fetch_cached_arcgis_export_overlay(
-                ov_url,
-                ov_slug,
-                bounds,
-                target_w_px,
-                target_h_px,
-                cache_dir,
-                offline=offline,
-            )
+            ov_img: Image.Image | None = None
+            eff_opacity = 1.0
+
+            if ov_slug == "usgs_contours":
+                if contour_mode == "off" or contour_opacity <= 0.0:
+                    continue
+
+                use_index_only = (
+                    contour_mode == "index"
+                    or (contour_mode == "auto" and (is_overview or ground_width_mi >= 1.25))
+                )
+                if use_index_only:
+                    ov_img = _fetch_cached_arcgis_export_overlay(
+                        ov_url,
+                        "usgs_contours_index",
+                        bounds,
+                        target_w_px,
+                        target_h_px,
+                        cache_dir,
+                        offline=offline,
+                        layers_param=USGS_CONTOUR_INDEX_LAYERS,
+                    )
+                    eff_opacity = contour_opacity
+                else:
+                    ov_img = _fetch_cached_arcgis_export_overlay(
+                        ov_url,
+                        "usgs_contours_full",
+                        bounds,
+                        target_w_px,
+                        target_h_px,
+                        cache_dir,
+                        offline=offline,
+                    )
+                    eff_opacity = contour_opacity * 0.85
+                    if (
+                        contour_mode == "auto"
+                        and ov_img is not None
+                        and _measure_overlay_density(ov_img) > contour_max_density
+                    ):
+                        idx_img = _fetch_cached_arcgis_export_overlay(
+                            ov_url,
+                            "usgs_contours_index",
+                            bounds,
+                            target_w_px,
+                            target_h_px,
+                            cache_dir,
+                            offline=offline,
+                            layers_param=USGS_CONTOUR_INDEX_LAYERS,
+                        )
+                        if idx_img is not None:
+                            ov_img = idx_img
+                            eff_opacity = contour_opacity
+                        else:
+                            eff_opacity = min(eff_opacity, 0.38)
+            else:
+                ov_img = _fetch_cached_arcgis_export_overlay(
+                    ov_url,
+                    ov_slug,
+                    bounds,
+                    target_w_px,
+                    target_h_px,
+                    cache_dir,
+                    offline=offline,
+                )
+
             if ov_img is not None:
                 if ov_img.size != cropped.size:
                     ov_img = ov_img.resize(cropped.size, Image.Resampling.LANCZOS)
+                if eff_opacity < 0.999:
+                    ov_img = _scale_rgba_alpha(ov_img, eff_opacity)
                 cropped = Image.alpha_composite(cropped, ov_img)
 
     return cropped.convert("RGB"), (loaded > 0)
@@ -1536,7 +1629,16 @@ def render_day_overview_map(
     )
 
     basemap_img, had_tiles = fetch_basemap_image(
-        preset, bounds, panel_w_px, panel_h_px, mp.tile_cache_dir, offline=offline
+        preset,
+        bounds,
+        panel_w_px,
+        panel_h_px,
+        mp.tile_cache_dir,
+        offline=offline,
+        is_overview=True,
+        contour_mode=mp.contour_mode,
+        contour_opacity=mp.contour_opacity,
+        contour_max_density=mp.contour_max_density,
     )
     xmin, xmax, ymin, ymax = bounds
 
@@ -1686,6 +1788,163 @@ def render_day_overview_map(
     plt.close(fig)
 
 
+def _estimate_badge_half_size_px(label: str, is_single: bool) -> tuple[float, float]:
+    """Estimate rendered screen half-width and half-height (px) of a numbered pin badge."""
+    if is_single:
+        return 14.0, 14.0
+    half_w = max(16.0, 4.8 * len(label) + 9.0)
+    return half_w, 12.5
+
+
+def _boxes_overlap(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+    pad: float = 3.0,
+) -> bool:
+    """Return ``True`` if two pixel bounding boxes ``(x0, y0, x1, y1)`` overlap."""
+    return not (
+        a[2] + pad <= b[0]
+        or b[2] + pad <= a[0]
+        or a[3] + pad <= b[1]
+        or b[3] + pad <= a[1]
+    )
+
+
+def _angular_diff_deg(a: float, b: float) -> float:
+    """Return shortest angular distance in degrees ``[0, 180]`` between two bearings."""
+    d = abs((a - b) % 360.0)
+    return 360.0 - d if d > 180.0 else d
+
+
+def _place_unit_pin_badges(
+    clusters: list[PinCluster],
+    cluster_wedges: list[tuple[list[tuple[float, float]], bool]],
+    bounds: tuple[float, float, float, float],
+    panel_w_px: int,
+    panel_h_px: int,
+    start_px: tuple[float, float] | None,
+    end_px: tuple[float, float] | None,
+    track_pts_px: list[tuple[float, float]],
+) -> list[tuple[float, float, bool, bool]]:
+    """Compute collision-free badge placements ``(badge_mx, badge_my, displaced, on_endpoint)``.
+
+    Keeps every cluster's camera view wedges strictly anchored at ``(cl.mx, cl.my)``
+    while displacing any badge that collides with the green Start dot, red Stop
+    dot, or an already-placed neighbor badge—preferring clean open space off the
+    active trail line and away from the cluster's own camera view wedges.
+    """
+    xmin, xmax, ymin, ymax = bounds
+    span_x = max(1e-6, xmax - xmin)
+    span_y = max(1e-6, ymax - ymin)
+
+    obstacles: list[tuple[float, float, float, float]] = []
+    if start_px is not None:
+        obstacles.append((start_px[0] - 13.0, start_px[1] - 13.0, start_px[0] + 13.0, start_px[1] + 13.0))
+    if end_px is not None:
+        obstacles.append((end_px[0] - 13.0, end_px[1] - 13.0, end_px[0] + 13.0, end_px[1] + 13.0))
+
+    hud_boxes = [
+        (0.0, panel_h_px - 88.0, min(panel_w_px * 0.30, 340.0), float(panel_h_px)),
+        (panel_w_px - 96.0, 0.0, float(panel_w_px), 106.0),
+        (panel_w_px - 420.0, panel_h_px - 34.0, float(panel_w_px), float(panel_h_px)),
+    ]
+
+    if len(track_pts_px) > 80:
+        step = max(1, len(track_pts_px) // 80)
+        sampled_track = track_pts_px[::step]
+    else:
+        sampled_track = track_pts_px
+
+    def _px_to_merc(px: float, py: float) -> tuple[float, float]:
+        mx = xmin + (px / panel_w_px) * span_x
+        my = ymax - (py / panel_h_px) * span_y
+        return mx, my
+
+    placements: list[tuple[float, float, bool, bool]] = []
+    margin_x = 24.0
+    margin_y = 20.0
+
+    for cl, (wedges, _is_halo) in zip(clusters, cluster_wedges):
+        lbl = cl.label
+        is_single = len(cl.indices) == 1 and len(lbl) <= 2
+        hw, hh = _estimate_badge_half_size_px(lbl, is_single)
+
+        on_endpoint = False
+        if start_px is not None and math.hypot(cl.px - start_px[0], cl.py - start_px[1]) <= 14.0:
+            on_endpoint = True
+        if end_px is not None and math.hypot(cl.px - end_px[0], cl.py - end_px[1]) <= 14.0:
+            on_endpoint = True
+
+        home_box = (cl.px - hw, cl.py - hh, cl.px + hw, cl.py + hh)
+        in_frame = (
+            home_box[0] >= margin_x
+            and home_box[2] <= panel_w_px - margin_x
+            and home_box[1] >= margin_y
+            and home_box[3] <= panel_h_px - margin_y
+        )
+        home_collides = (
+            (not in_frame)
+            or any(_boxes_overlap(home_box, ob, pad=3.0) for ob in obstacles)
+            or any(_boxes_overlap(home_box, hb, pad=2.0) for hb in hud_boxes)
+        )
+
+        if not home_collides:
+            obstacles.append(home_box)
+            placements.append((cl.mx, cl.my, False, on_endpoint))
+            continue
+
+        best_score = float("inf")
+        best_px = (cl.px, cl.py)
+        base_r = max(34.0, hw + 17.0)
+        radii = (base_r, base_r + 16.0, base_r + 34.0)
+
+        for r_idx, rad in enumerate(radii):
+            for k in range(16):
+                compass_deg = k * 22.5
+                ang_rad = math.radians(compass_deg)
+                cx = cl.px + math.sin(ang_rad) * rad
+                cy = cl.py - math.cos(ang_rad) * rad
+                cand_box = (cx - hw, cy - hh, cx + hw, cy + hh)
+
+                score = r_idx * 4.5
+
+                if (
+                    cand_box[0] < margin_x
+                    or cand_box[2] > panel_w_px - margin_x
+                    or cand_box[1] < margin_y
+                    or cand_box[3] > panel_h_px - margin_y
+                ):
+                    score += 5000.0
+
+                for ob in obstacles:
+                    if _boxes_overlap(cand_box, ob, pad=4.0):
+                        score += 2000.0
+                for hb in hud_boxes:
+                    if _boxes_overlap(cand_box, hb, pad=3.0):
+                        score += 1200.0
+
+                if sampled_track:
+                    min_trk_d = min(math.hypot(cx - tx0, cy - ty0) for tx0, ty0 in sampled_track)
+                    if min_trk_d < 20.0:
+                        score += (20.0 - min_trk_d) * 5.0
+
+                for w_center, w_sweep in wedges:
+                    ang_sep = _angular_diff_deg(compass_deg, w_center)
+                    if ang_sep < (w_sweep / 2.0 + 18.0):
+                        score += 28.0
+
+                if score < best_score:
+                    best_score = score
+                    best_px = (cx, cy)
+
+        bx, by = _px_to_merc(best_px[0], best_px[1])
+        placed_box = (best_px[0] - hw, best_px[1] - hh, best_px[0] + hw, best_px[1] + hh)
+        obstacles.append(placed_box)
+        placements.append((bx, by, True, on_endpoint))
+
+    return placements
+
+
 def render_unit_map(
     day_plan: dict,
     unit: dict,
@@ -1749,7 +2008,16 @@ def render_unit_map(
     )
 
     basemap_img, had_tiles = fetch_basemap_image(
-        preset, bounds, panel_w_px, panel_h_px, mp.tile_cache_dir, offline=offline
+        preset,
+        bounds,
+        panel_w_px,
+        panel_h_px,
+        mp.tile_cache_dir,
+        offline=offline,
+        is_overview=False,
+        contour_mode=mp.contour_mode,
+        contour_opacity=mp.contour_opacity,
+        contour_max_density=mp.contour_max_density,
     )
     xmin, xmax, ymin, ymax = bounds
     span_x = xmax - xmin
@@ -1766,14 +2034,24 @@ def render_unit_map(
         ax_map.plot(tx, ty, color="#0F172A", linewidth=4.6, alpha=0.70, solid_capstyle="round", zorder=3)
         ax_map.plot(tx, ty, color=mp.track_context_color, linewidth=2.0, alpha=0.80, linestyle="--", zorder=4)
 
-    # 2. Highlighted active story-unit track segment
+    # 2. Highlighted active story-unit track segment + prominent Start/Stop dots
+    start_px: tuple[float, float] | None = None
+    end_px: tuple[float, float] | None = None
+    track_pts_px: list[tuple[float, float]] = []
+
     if len(u_slice) >= 2:
         ux, uy = zip(*(lonlat_to_mercator(p["lon"], p["lat"]) for p in u_slice))
         ax_map.plot(ux, uy, color="#0F172A", linewidth=7.2, alpha=0.90, solid_capstyle="round", zorder=6)
         ax_map.plot(ux, uy, color=mp.track_highlight_color, linewidth=4.0, alpha=0.98, solid_capstyle="round", zorder=7)
-        # Subtle Start/End anchor rings underneath the numbered pins
-        ax_map.scatter([ux[0]], [uy[0]], s=110, facecolor=START_PIN_HEX, edgecolor="#FFFFFF", linewidth=1.6, zorder=8)
-        ax_map.scatter([ux[-1]], [uy[-1]], s=110, facecolor=END_PIN_HEX, edgecolor="#FFFFFF", linewidth=1.6, zorder=8)
+        # Prominent Start/Stop markers sitting cleanly on the track ends above the camera wedges
+        ax_map.scatter([ux[0]], [uy[0]], s=96, facecolor=START_PIN_HEX, edgecolor="#FFFFFF", linewidth=1.8, zorder=19)
+        ax_map.scatter([ux[-1]], [uy[-1]], s=96, facecolor=END_PIN_HEX, edgecolor="#FFFFFF", linewidth=1.8, zorder=19)
+        start_px = ((ux[0] - xmin) / span_x * panel_w_px, (ymax - uy[0]) / span_y * panel_h_px)
+        end_px = ((ux[-1] - xmin) / span_x * panel_w_px, (ymax - uy[-1]) / span_y * panel_h_px)
+        track_pts_px = [
+            ((mx0 - xmin) / span_x * panel_w_px, (ymax - my0) / span_y * panel_h_px)
+            for mx0, my0 in zip(ux, uy)
+        ]
     elif unit["is_stationary"] and not unit["is_offsite"]:
         lat, lon, _ = unit["start_coords"]
         if lat is not None and lon is not None:
@@ -1782,13 +2060,25 @@ def render_unit_map(
 
     # 3. Screen-space clustered photo/video pins + angularly merged camera-facing FOV wedges
     clusters = cluster_pins_screen_space(plottable, bounds, panel_w_px, panel_h_px, mp.pin_cluster_px)
+    cluster_wedges = [merge_cluster_wedges(cl.bearings) for cl in clusters]
+    badge_placements = _place_unit_pin_badges(
+        clusters=clusters,
+        cluster_wedges=cluster_wedges,
+        bounds=bounds,
+        panel_w_px=panel_w_px,
+        panel_h_px=panel_h_px,
+        start_px=start_px,
+        end_px=end_px,
+        track_pts_px=track_pts_px,
+    )
+
     mpp_x = span_x / panel_w_px
     wedge_radius_m = 46.0 * mpp_x
     halo_radius_m = 34.0 * mpp_x
     total_wedges = 0
 
-    for cl in clusters:
-        wedges, is_halo = merge_cluster_wedges(cl.bearings)
+    for cl, (wedges, is_halo), (bx, by, displaced, on_endpoint) in zip(clusters, cluster_wedges, badge_placements):
+        # Camera view wedges stay strictly anchored at the true GPS point (cl.mx, cl.my)
         if is_halo:
             total_wedges += 1
             ax_map.add_patch(
@@ -1806,7 +2096,6 @@ def render_unit_map(
         else:
             for center_deg, sweep_deg in wedges:
                 total_wedges += 1
-                # Convert compass bearing (CW from North) -> Matplotlib math angle (CCW from East)
                 math_center = (90.0 - center_deg) % 360.0
                 hw = sweep_deg / 2.0
                 ax_map.add_patch(
@@ -1822,7 +2111,6 @@ def render_unit_map(
                         zorder=13,
                     )
                 )
-                # Crisp center sightline ray inside narrow directional wedges (<= 75° sweep)
                 if sweep_deg <= 75.0:
                     rad_ang = math.radians(math_center)
                     tip_x = cl.mx + math.cos(rad_ang) * wedge_radius_m * 0.96
@@ -1836,14 +2124,21 @@ def render_unit_map(
                         zorder=14,
                     )
 
-        # Draw compact numbered badge centered on cluster centroid
+        # Draw crisp dark-cased white leader line when badge is displaced off Start/Stop or a neighbor
         pin_fill = mp.pin_video_color if cl.has_video else mp.pin_photo_color
+        if displaced:
+            ax_map.plot([cl.mx, bx], [cl.my, by], color="#0F172A", linewidth=2.6, alpha=0.85, zorder=17)
+            ax_map.plot([cl.mx, bx], [cl.my, by], color="#FFFFFF", linewidth=1.2, alpha=0.95, zorder=18)
+            if not on_endpoint:
+                ax_map.scatter([cl.mx], [cl.my], s=32, facecolor=pin_fill, edgecolor="#FFFFFF", linewidth=1.1, zorder=18)
+
+        # Draw compact numbered badge at its collision-free position (bx, by)
         lbl = cl.label
         is_single = len(cl.indices) == 1 and len(lbl) <= 2
         box_style = "circle,pad=0.28" if is_single else "round,pad=0.26,rounding_size=0.45"
         ax_map.text(
-            cl.mx,
-            cl.my,
+            bx,
+            by,
             lbl,
             color="#FFFFFF",
             fontsize=8.2 if len(lbl) <= 4 else 7.4,
@@ -1907,6 +2202,8 @@ def render_unit_map(
     unit_handles: list[Any] = []
     if len(u_slice) >= 2:
         unit_handles.append(Line2D([0], [0], color=mp.track_highlight_color, linewidth=3.2, label="Unit Track"))
+        unit_handles.append(Line2D([0], [0], marker="o", color="none", markerfacecolor=START_PIN_HEX, markeredgecolor="#FFFFFF", markeredgewidth=1.2, markersize=7.5, label="Unit Start"))
+        unit_handles.append(Line2D([0], [0], marker="o", color="none", markerfacecolor=END_PIN_HEX, markeredgecolor="#FFFFFF", markeredgewidth=1.2, markersize=7.5, label="Unit Stop"))
     unit_handles.append(
         Line2D([0], [0], marker="o", color="none", markerfacecolor=mp.pin_photo_color, markeredgecolor="#FFFFFF", markeredgewidth=1.1, markersize=7.5, label="Photo Pin")
     )
@@ -2126,6 +2423,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=f"Override maps.basemap ({', '.join(BASEMAP_PRESETS.keys())}).",
     )
+    parser.add_argument(
+        "--contours",
+        choices=("auto", "index", "full", "off"),
+        default=None,
+        help="Override maps.contour_mode for USGS.Hybrid (auto, index, full, off).",
+    )
 
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument(
@@ -2188,7 +2491,7 @@ def main() -> int:
     do_combine_gpx = False if args.maps_only else (args.combine_gpx or (do_gpx and cfg.annotated_gpx.combine_trip_file))
     do_overview = False if (args.no_overview or args.unit) else cfg.maps.include_day_overview
 
-    if args.no_elevation or args.no_directions:
+    if args.no_elevation or args.no_directions or args.contours is not None:
         # Build a lightweight copy of cfg.maps with CLI toggles applied
         from dataclasses import replace
 
@@ -2196,6 +2499,7 @@ def main() -> int:
             cfg,
             maps=replace(
                 cfg.maps,
+                contour_mode=args.contours if args.contours is not None else cfg.maps.contour_mode,
                 include_elevation_profile=False if args.no_elevation else cfg.maps.include_elevation_profile,
                 parse_caption_directions=False if args.no_directions else cfg.maps.parse_caption_directions,
             ),
@@ -2216,7 +2520,7 @@ def main() -> int:
     print("=" * 96)
     print(
         f"CAIRN-LOG :: ANNOTATED MAP & GPX EXPORTER  "
-        f"(basemap={preset.name}, maps={do_maps}, gpx={do_gpx}, dry_run={args.dry_run})"
+        f"(basemap={preset.name}, contours={cfg.maps.contour_mode}, maps={do_maps}, gpx={do_gpx}, dry_run={args.dry_run})"
     )
     print("=" * 96)
 
