@@ -1816,6 +1816,30 @@ def _angular_diff_deg(a: float, b: float) -> float:
     return 360.0 - d if d > 180.0 else d
 
 
+def _point_to_box_dist_px(px: float, py: float, box: tuple[float, float, float, float]) -> float:
+    """Return Euclidean pixel distance from point ``(px, py)`` to axis-aligned ``box``."""
+    dx = max(box[0] - px, 0.0, px - box[2])
+    dy = max(box[1] - py, 0.0, py - box[3])
+    return math.hypot(dx, dy)
+
+
+def _segments_intersect(
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    q1: tuple[float, float],
+    q2: tuple[float, float],
+) -> bool:
+    """Return ``True`` if 2D line segments ``p1-p2`` and ``q1-q2`` strictly cross."""
+    def _orient(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> float:
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    o1 = _orient(p1, p2, q1)
+    o2 = _orient(p1, p2, q2)
+    o3 = _orient(q1, q2, p1)
+    o4 = _orient(q1, q2, p2)
+    return (o1 * o2 < 0.0) and (o3 * o4 < 0.0)
+
+
 def _place_unit_pin_badges(
     clusters: list[PinCluster],
     cluster_wedges: list[tuple[list[tuple[float, float]], bool]],
@@ -1826,31 +1850,36 @@ def _place_unit_pin_badges(
     end_px: tuple[float, float] | None,
     track_pts_px: list[tuple[float, float]],
 ) -> list[tuple[float, float, bool, bool]]:
-    """Compute collision-free badge placements ``(badge_mx, badge_my, displaced, on_endpoint)``.
+    """Compute displaced, collision-free badge placements ``(badge_mx, badge_my, displaced, on_endpoint)``.
 
-    Keeps every cluster's camera view wedges strictly anchored at ``(cl.mx, cl.my)``
-    while displacing any badge that collides with the green Start dot, red Stop
-    dot, or an already-placed neighbor badge—preferring clean open space off the
-    active trail line and away from the cluster's own camera view wedges.
+    Displaces **every** numbered photo/video badge off its GPS anchor point with
+    a crisp leader line so the active trail line, green Start dot, red Stop dot,
+    blue/purple anchor dots, and yellow camera view wedges all remain completely
+    unobstructed on every zoomed story-unit map.
     """
     xmin, xmax, ymin, ymax = bounds
     span_x = max(1e-6, xmax - xmin)
     span_y = max(1e-6, ymax - ymin)
 
+    # Pre-seed ALL anchor dots (Start, Stop, and every cluster GPS point) so no
+    # displaced badge can ever land on top of another photo's on-track anchor dot.
     obstacles: list[tuple[float, float, float, float]] = []
     if start_px is not None:
         obstacles.append((start_px[0] - 13.0, start_px[1] - 13.0, start_px[0] + 13.0, start_px[1] + 13.0))
     if end_px is not None:
         obstacles.append((end_px[0] - 13.0, end_px[1] - 13.0, end_px[0] + 13.0, end_px[1] + 13.0))
+    for cl in clusters:
+        obstacles.append((cl.px - 9.5, cl.py - 9.5, cl.px + 9.5, cl.py + 9.5))
 
+    # Avoid HUD boxes: bottom-left scale bar, top-right North arrow, bottom-right attribution
     hud_boxes = [
         (0.0, panel_h_px - 88.0, min(panel_w_px * 0.30, 340.0), float(panel_h_px)),
         (panel_w_px - 96.0, 0.0, float(panel_w_px), 106.0),
         (panel_w_px - 420.0, panel_h_px - 34.0, float(panel_w_px), float(panel_h_px)),
     ]
 
-    if len(track_pts_px) > 80:
-        step = max(1, len(track_pts_px) // 80)
+    if len(track_pts_px) > 100:
+        step = max(1, len(track_pts_px) // 100)
         sampled_track = track_pts_px[::step]
     else:
         sampled_track = track_pts_px
@@ -1861,6 +1890,7 @@ def _place_unit_pin_badges(
         return mx, my
 
     placements: list[tuple[float, float, bool, bool]] = []
+    placed_leaders: list[tuple[tuple[float, float], tuple[float, float]]] = []
     margin_x = 24.0
     margin_y = 20.0
 
@@ -1875,38 +1905,22 @@ def _place_unit_pin_badges(
         if end_px is not None and math.hypot(cl.px - end_px[0], cl.py - end_px[1]) <= 14.0:
             on_endpoint = True
 
-        home_box = (cl.px - hw, cl.py - hh, cl.px + hw, cl.py + hh)
-        in_frame = (
-            home_box[0] >= margin_x
-            and home_box[2] <= panel_w_px - margin_x
-            and home_box[1] >= margin_y
-            and home_box[3] <= panel_h_px - margin_y
-        )
-        home_collides = (
-            (not in_frame)
-            or any(_boxes_overlap(home_box, ob, pad=3.0) for ob in obstacles)
-            or any(_boxes_overlap(home_box, hb, pad=2.0) for hb in hud_boxes)
-        )
-
-        if not home_collides:
-            obstacles.append(home_box)
-            placements.append((cl.mx, cl.my, False, on_endpoint))
-            continue
-
+        # Search 16 compass angles x 3 rings for the cleanest displaced callout position
         best_score = float("inf")
         best_px = (cl.px, cl.py)
         base_r = max(34.0, hw + 17.0)
-        radii = (base_r, base_r + 16.0, base_r + 34.0)
+        radii = (base_r, base_r + 18.0, base_r + 38.0)
 
         for r_idx, rad in enumerate(radii):
             for k in range(16):
                 compass_deg = k * 22.5
                 ang_rad = math.radians(compass_deg)
+                # Screen coordinates: +x = East (+sin), -y = North (-cos)
                 cx = cl.px + math.sin(ang_rad) * rad
                 cy = cl.py - math.cos(ang_rad) * rad
                 cand_box = (cx - hw, cy - hh, cx + hw, cy + hh)
 
-                score = r_idx * 4.5
+                score = r_idx * 6.0  # Mild preference for tight, readable leader lines
 
                 if (
                     cand_box[0] < margin_x
@@ -1923,15 +1937,23 @@ def _place_unit_pin_badges(
                     if _boxes_overlap(cand_box, hb, pad=3.0):
                         score += 1200.0
 
-                if sampled_track:
-                    min_trk_d = min(math.hypot(cx - tx0, cy - ty0) for tx0, ty0 in sampled_track)
-                    if min_trk_d < 20.0:
-                        score += (20.0 - min_trk_d) * 5.0
+                # Prevent crossing leader lines between nearby switchback callouts
+                cand_seg = ((cl.px, cl.py), (cx, cy))
+                for l_start, l_end in placed_leaders:
+                    if _segments_intersect(cand_seg[0], cand_seg[1], l_start, l_end):
+                        score += 650.0
 
+                # Step cleanly off the trail polyline (measured to full badge box edges)
+                if sampled_track:
+                    min_edge_d = min(_point_to_box_dist_px(tx0, ty0, cand_box) for tx0, ty0 in sampled_track)
+                    if min_edge_d < 12.0:
+                        score += (12.0 - min_edge_d) * 14.0
+
+                # Prefer stepping behind/away from this cluster's own yellow camera view wedges
                 for w_center, w_sweep in wedges:
                     ang_sep = _angular_diff_deg(compass_deg, w_center)
-                    if ang_sep < (w_sweep / 2.0 + 18.0):
-                        score += 28.0
+                    if ang_sep < (w_sweep / 2.0 + 20.0):
+                        score += 55.0
 
                 if score < best_score:
                     best_score = score
@@ -1940,6 +1962,7 @@ def _place_unit_pin_badges(
         bx, by = _px_to_merc(best_px[0], best_px[1])
         placed_box = (best_px[0] - hw, best_px[1] - hh, best_px[0] + hw, best_px[1] + hh)
         obstacles.append(placed_box)
+        placed_leaders.append(((cl.px, cl.py), best_px))
         placements.append((bx, by, True, on_endpoint))
 
     return placements
@@ -2029,10 +2052,16 @@ def render_unit_map(
         _draw_offline_grid_fallback(ax_map, bounds)
 
     # 1. Muted full-day context track beneath the zoomed view
+    context_pts_px: list[tuple[float, float]] = []
     if pts and not unit["is_offsite"]:
         tx, ty = zip(*(lonlat_to_mercator(p["lon"], p["lat"]) for p in pts))
         ax_map.plot(tx, ty, color="#0F172A", linewidth=4.6, alpha=0.70, solid_capstyle="round", zorder=3)
         ax_map.plot(tx, ty, color=mp.track_context_color, linewidth=2.0, alpha=0.80, linestyle="--", zorder=4)
+        context_pts_px = [
+            ((mx0 - xmin) / span_x * panel_w_px, (ymax - my0) / span_y * panel_h_px)
+            for mx0, my0 in zip(tx, ty)
+            if xmin <= mx0 <= xmax and ymin <= my0 <= ymax
+        ]
 
     # 2. Highlighted active story-unit track segment + prominent Start/Stop dots
     start_px: tuple[float, float] | None = None
@@ -2057,6 +2086,7 @@ def render_unit_map(
         if lat is not None and lon is not None:
             cx, cy = lonlat_to_mercator(lon, lat)
             ax_map.scatter([cx], [cy], s=180, facecolor="none", edgecolor=CAMP_PIN_HEX, linewidth=2.6, zorder=8)
+        track_pts_px = context_pts_px
 
     # 3. Screen-space clustered photo/video pins + angularly merged camera-facing FOV wedges
     clusters = cluster_pins_screen_space(plottable, bounds, panel_w_px, panel_h_px, mp.pin_cluster_px)
@@ -2124,13 +2154,13 @@ def render_unit_map(
                         zorder=14,
                     )
 
-        # Draw crisp dark-cased white leader line when badge is displaced off Start/Stop or a neighbor
+        # Draw crisp dark-cased white leader line & on-track anchor dot for every displaced badge
         pin_fill = mp.pin_video_color if cl.has_video else mp.pin_photo_color
         if displaced:
             ax_map.plot([cl.mx, bx], [cl.my, by], color="#0F172A", linewidth=2.6, alpha=0.85, zorder=17)
             ax_map.plot([cl.mx, bx], [cl.my, by], color="#FFFFFF", linewidth=1.2, alpha=0.95, zorder=18)
             if not on_endpoint:
-                ax_map.scatter([cl.mx], [cl.my], s=32, facecolor=pin_fill, edgecolor="#FFFFFF", linewidth=1.1, zorder=18)
+                ax_map.scatter([cl.mx], [cl.my], s=54, facecolor=pin_fill, edgecolor="#FFFFFF", linewidth=1.4, zorder=19)
 
         # Draw compact numbered badge at its collision-free position (bx, by)
         lbl = cl.label
