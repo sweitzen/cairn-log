@@ -1,0 +1,2354 @@
+"""
+cairn-log :: Annotated Topo Map Cards & onX Backcountry GPX Exporter
+====================================================================
+
+Purpose
+-------
+Generates publication-ready 2D annotated topographic/satellite-hybrid map cards
+and optional onX Backcountry-ready annotated GPX files from your ``cairn-log``
+trip data:
+
+1. **Full-Day Overview Map (``DayXX_overview_map.jpg``):**
+   Frames the entire day's GPX route with distinct alternating colors for each
+   story unit, clean numbered Start/Stop annotations (``01``, ``02``, ...),
+   optional named route waypoints, scale bar, North arrow, and a paired
+   full-day smoothed elevation profile with shaded unit bands.
+2. **Zoomed Story-Unit Maps (``DayXX_YY_map.jpg``):**
+   Zooms tightly onto each story unit (with a configurable minimum map span so
+   basemap tiles stay sharp), overlaying the muted full-day track, bold active
+   unit segment, screen-space clustered numbered photo/video pins (matching
+   ``manifest.md`` ``#01``..``#NN`` 1-to-1 while excluding ``*_GPS Status.jpg``
+   telemetry screenshots), translucent camera-facing FOV wedges resolved via a
+   3-tier bearing lookup, and a paired full-day elevation profile highlighting
+   the active unit.
+3. **Annotated GPX Exports for onX Backcountry (``DayXX_YYYY-MM-DD_annotated.gpx``):**
+   Opt-in via ``--gpx`` / ``--gpx-only`` (or ``annotated_gpx.enabled: true`` in
+   ``config.yml``). Exports valid GPX 1.1 containing the unaltered full-day
+   context ``<trk>``, one sliced selectable ``<trk>`` per active trail story
+   unit (so you can recolor a single unit's segment in onX), and Start/End
+   ``<wpt>`` pins (merging stationary camp units into a single pin). Pass
+   ``--combine-gpx`` to also build one master ``output/trip_annotated.gpx``.
+
+This module is strictly non-destructive: original files in ``data/`` are never
+modified, and all generated maps and GPX files are written into a dedicated
+``output/<YYYY-MM-DD>/_maps/`` folder—keeping them isolated from both
+``export_units.py``'s ``_review/`` rebuilds and ``media_metadata_tagger.py``'s
+strict 1-to-1 ``DayXX_YY/`` file count checks.
+
+Basemap Note (USGS 2026 Retirement Handled Automatically)
+---------------------------------------------------------
+USGS retired its pre-flattened ``USGSImageryTopo`` service on November 16, 2026.
+``cairn-log``'s default ``USGS.Hybrid`` preset (also aliased as
+``USGS.USImageryTopo``) reconstructs the exact USGS Satellite + Topo Hybrid
+client-side using USGS's active National Map services:
+  - Base tiles: ``USGSImageryOnly`` (cached Web Mercator XYZ tiles, z <= 16)
+  - Overlay 1 : ``carto.nationalmap.gov`` 3DEP ``contours`` (transparent PNG32)
+  - Overlay 2 : ``carto.nationalmap.gov`` GNIS ``geonames`` (transparent PNG32)
+
+All downloaded tiles and overlays are cached locally in ``.cache/map_tiles/``
+so tweaking styling or regenerating maps takes only a few seconds.
+
+3-Tier Camera Bearing Lookup
+----------------------------
+1. **Tier 1 — Native EXIF:** Reads ``EXIF:GPSImgDirection`` (and ref ``T``/``M``).
+2. **Tier 2 — Description Captions:** When EXIF bearing is absent and a matching
+   ``DayXX_YY_descriptions.md`` exists, parses explicit viewing-verb phrases
+   (e.g., *"looking NNW"*, *"facing east-southeast"*, *"panning from WNW to NNE"*)
+   while ignoring proper nouns like *"South Rim"* or *"North Rim"*.
+3. **Tier 3 — Pin Only:** Plots a clean numbered pin with no directional wedge
+   when neither source provides a bearing (never guesses from travel heading).
+
+Dependencies
+------------
+- Standard ``cairn-log`` core packages (``gpxpy``, ``Pillow``, ``PyYAML``)
+- ``matplotlib>=3.8.0`` (only required when rendering map cards; ``--gpx-only``
+  and ``--dry-run`` work without ``matplotlib`` installed)
+
+Usage Examples
+--------------
+Render Day 1 overview + zoomed story-unit map cards (uses ``config.yml`` defaults)::
+
+    python export_maps.py --day 1
+
+Render map cards AND export annotated GPX files for Days 1–4::
+
+    python export_maps.py --day 1 2 3 4 --gpx
+
+Render all days + per-day GPX + one combined master GPX for onX Backcountry::
+
+    python export_maps.py --all --gpx --combine-gpx
+
+Export annotated GPX files only (no tile downloads or matplotlib required)::
+
+    python export_maps.py --all --gpx-only --combine-gpx
+
+Spot-render specific story units with a different basemap preset::
+
+    python export_maps.py --unit Day01_01 Day01_03 --basemap USGS.USTopo
+
+Preview planned outputs without downloading tiles or writing files::
+
+    python export_maps.py --all --gpx --dry-run
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import math
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import gpxpy.gpx
+from PIL import ExifTags, Image
+
+from config import CairnConfig, DEFAULT_CONFIG_PATH, load_config
+from export_units import (
+    build_trip_plan,
+    effective_coords,
+    format_duration,
+    haversine_m,
+    interpolate_gpx,
+    load_optional_waypoints,
+    m_to_ft,
+    m_to_mi,
+    select_target_days,
+)
+from media_metadata_tagger import (
+    StoryUnitDescription,
+    discover_description_files,
+    parse_description_file,
+)
+
+
+# =============================================================================
+# Basemap Presets & Cartographic Palette
+# =============================================================================
+
+EARTH_MERCATOR_RADIUS_M = 6_378_137.0
+INITIAL_RES_M_PER_PX = 2.0 * math.pi * EARTH_MERCATOR_RADIUS_M / 256.0  # 156543.0339...
+USER_AGENT = "cairn-log/1.0 (+https://github.com/cairn-log; local hiking map tool)"
+
+
+@dataclass(frozen=True)
+class BasemapPreset:
+    """Tile and dynamic-overlay definition for a 2D map basemap."""
+
+    name: str
+    slug: str
+    base_url: str
+    max_zoom: int
+    attribution: str
+    overlay_xyz_urls: tuple[tuple[str, str], ...] = ()
+    overlay_export_urls: tuple[tuple[str, str], ...] = ()
+
+
+BASEMAP_PRESETS: dict[str, BasemapPreset] = {
+    "USGS.Hybrid": BasemapPreset(
+        name="USGS.Hybrid",
+        slug="usgs_imagery_only",
+        base_url="https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}",
+        max_zoom=16,
+        attribution="Basemap: USGS National Map (Imagery + 3DEP Contours & GNIS)",
+        overlay_export_urls=(
+            ("usgs_contours", "https://carto.nationalmap.gov/arcgis/rest/services/contours/MapServer/export"),
+            ("usgs_geonames", "https://carto.nationalmap.gov/arcgis/rest/services/geonames/MapServer/export"),
+        ),
+    ),
+    "USGS.USTopo": BasemapPreset(
+        name="USGS.USTopo",
+        slug="usgs_topo",
+        base_url="https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}",
+        max_zoom=16,
+        attribution="Basemap: USGS The National Map (US Topo)",
+    ),
+    "USGS.USImagery": BasemapPreset(
+        name="USGS.USImagery",
+        slug="usgs_imagery_only",
+        base_url="https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}",
+        max_zoom=16,
+        attribution="Basemap: USGS The National Map (Orthoimagery)",
+    ),
+    "Esri.Hybrid": BasemapPreset(
+        name="Esri.Hybrid",
+        slug="esri_world_imagery",
+        base_url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        max_zoom=18,
+        attribution="Basemap: Esri World Imagery & Boundaries/Places",
+        overlay_xyz_urls=(
+            (
+                "esri_ref_labels",
+                "https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
+            ),
+        ),
+    ),
+    "OpenTopoMap": BasemapPreset(
+        name="OpenTopoMap",
+        slug="opentopomap",
+        base_url="https://tile.opentopomap.org/{z}/{x}/{y}.png",
+        max_zoom=17,
+        attribution="Basemap: OpenTopoMap (CC-BY-SA) / OpenStreetMap contributors",
+    ),
+}
+
+# Friendly aliases (including retired USGS.USImageryTopo -> live USGS.Hybrid)
+BASEMAP_ALIASES: dict[str, str] = {
+    "usgs.usimagerytopo": "USGS.Hybrid",
+    "usgs.imagerytopo": "USGS.Hybrid",
+    "usgs.hybrid": "USGS.Hybrid",
+    "usgs.ustopo": "USGS.USTopo",
+    "usgs.topo": "USGS.USTopo",
+    "usgs.usimagery": "USGS.USImagery",
+    "usgs.imagery": "USGS.USImagery",
+    "esri.hybrid": "Esri.Hybrid",
+    "opentopomap": "OpenTopoMap",
+}
+
+# High-contrast alternating unit colors for Day Overview maps
+OVERVIEW_UNIT_PALETTE: list[str] = [
+    "#FF6B2B",  # Coral orange
+    "#22D3EE",  # Cyan
+    "#FACC15",  # Gold
+    "#34D399",  # Emerald
+    "#F472B6",  # Rose/magenta
+    "#60A5FA",  # Sky blue
+    "#FB923C",  # Amber
+    "#A3E635",  # Lime
+    "#C084FC",  # Violet
+    "#2DD4BF",  # Teal
+]
+
+# Dark card theme colors (matches export_units.py visual style)
+CARD_BG_HEX = "#11151C"
+PANEL_BG_HEX = "#1A202C"
+BORDER_HEX = "#334155"
+TEXT_PRIMARY_HEX = "#F8FAFC"
+TEXT_MUTED_HEX = "#CBD5E1"
+START_PIN_HEX = "#22C55E"
+END_PIN_HEX = "#EF4444"
+CAMP_PIN_HEX = "#F59E0B"
+
+
+def resolve_basemap_preset(name: str) -> BasemapPreset:
+    """Resolve a basemap preset name or alias into a ``BasemapPreset``."""
+    raw = name.strip()
+    if raw in BASEMAP_PRESETS:
+        return BASEMAP_PRESETS[raw]
+    low = raw.lower()
+    if low in BASEMAP_ALIASES:
+        canonical = BASEMAP_ALIASES[low]
+        if low in {"usgs.usimagerytopo", "usgs.imagerytopo"}:
+            print(
+                "[MAP NOTE] USGS retired USGSImageryTopo on Nov 16, 2026; "
+                "using live composite preset 'USGS.Hybrid' (USGSImageryOnly + Contours + Geonames)."
+            )
+        return BASEMAP_PRESETS[canonical]
+    valid = ", ".join(BASEMAP_PRESETS.keys())
+    raise ValueError(f"Unknown basemap preset '{name}'. Available presets: {valid}")
+
+
+# =============================================================================
+# Web Mercator (EPSG:3857) Projection & Tile Stitcher
+# =============================================================================
+
+def lonlat_to_mercator(lon: float, lat: float) -> tuple[float, float]:
+    """Project WGS84 ``(lon, lat)`` in degrees to Web Mercator ``(x, y)`` meters."""
+    clamped_lat = max(-85.05112878, min(85.05112878, lat))
+    x = math.radians(lon) * EARTH_MERCATOR_RADIUS_M
+    y = math.log(math.tan(math.pi / 4.0 + math.radians(clamped_lat) / 2.0)) * EARTH_MERCATOR_RADIUS_M
+    return x, y
+
+
+def mercator_to_lonlat(x: float, y: float) -> tuple[float, float]:
+    """Convert Web Mercator ``(x, y)`` meters back to WGS84 ``(lon, lat)`` degrees."""
+    lon = math.degrees(x / EARTH_MERCATOR_RADIUS_M)
+    lat = math.degrees(2.0 * math.atan(math.exp(y / EARTH_MERCATOR_RADIUS_M)) - math.pi / 2.0)
+    return lon, lat
+
+
+def _lonlat_to_tile_xy(lon: float, lat: float, zoom: int) -> tuple[int, int]:
+    """Convert WGS84 ``(lon, lat)`` to integer XYZ tile indices at ``zoom``."""
+    clamped_lat = max(-85.05112878, min(85.05112878, lat))
+    n = 1 << zoom
+    x = int(math.floor((lon + 180.0) / 360.0 * n))
+    lat_rad = math.radians(clamped_lat)
+    y = int(math.floor((1.0 - math.asinh(math.tan(lat_rad)) / math.pi) / 2.0 * n))
+    return max(0, min(n - 1, x)), max(0, min(n - 1, y))
+
+
+def _tile_xy_to_mercator_bounds(tx: int, ty: int, zoom: int) -> tuple[float, float, float, float]:
+    """Return ``(xmin, ymin, xmax, ymax)`` in Web Mercator meters for tile ``(tx, ty, zoom)``."""
+    n = float(1 << zoom)
+    world_span = 2.0 * math.pi * EARTH_MERCATOR_RADIUS_M
+    tile_span = world_span / n
+    xmin = -world_span / 2.0 + tx * tile_span
+    xmax = xmin + tile_span
+    ymax = world_span / 2.0 - ty * tile_span
+    ymin = ymax - tile_span
+    return xmin, ymin, xmax, ymax
+
+
+def compute_framed_mercator_bounds(
+    points_lonlat: list[tuple[float, float]],
+    aspect_w_over_h: float,
+    pad_frac: float = 0.18,
+    min_span_mi: float = 0.35,
+) -> tuple[float, float, float, float]:
+    """Compute padded Web Mercator bounds ``(xmin, xmax, ymin, ymax)`` matching ``aspect_w_over_h``.
+
+    Enforces a minimum ground span (corrected for Mercator latitude scale
+    ``1 / cos(lat)``) so zoomed-in unit maps never over-zoom past crisp tile
+    resolution.
+    """
+    if not points_lonlat:
+        raise ValueError("Cannot compute map bounds from an empty coordinate list.")
+
+    xs, ys = zip(*(lonlat_to_mercator(lon, lat) for lon, lat in points_lonlat))
+    xmin, xmax = min(xs), max(xs)
+    ymin, ymax = min(ys), max(ys)
+
+    cx = 0.5 * (xmin + xmax)
+    cy = 0.5 * (ymin + ymax)
+    _, mid_lat = mercator_to_lonlat(cx, cy)
+    merc_scale = 1.0 / max(0.2, math.cos(math.radians(mid_lat)))
+
+    min_span_m = min_span_mi * 1609.344 * merc_scale
+    span_x = max((xmax - xmin) * (1.0 + 2.0 * pad_frac), min_span_m)
+    span_y = max((ymax - ymin) * (1.0 + 2.0 * pad_frac), min_span_m / max(0.5, aspect_w_over_h))
+
+    # Expand the tighter axis so final bounds match the panel's exact aspect ratio
+    if span_x / span_y < aspect_w_over_h:
+        span_x = span_y * aspect_w_over_h
+    else:
+        span_y = span_x / aspect_w_over_h
+
+    return (
+        cx - span_x / 2.0,
+        cx + span_x / 2.0,
+        cy - span_y / 2.0,
+        cy + span_y / 2.0,
+    )
+
+
+def choose_tile_zoom(
+    bounds: tuple[float, float, float, float],
+    target_width_px: int,
+    max_zoom: int,
+    max_tiles: int = 80,
+) -> int:
+    """Choose the sharpest XYZ zoom level within ``max_zoom`` and ``max_tiles``."""
+    xmin, xmax, ymin, ymax = bounds
+    desired_mpp = max(1e-6, (xmax - xmin) / max(1, target_width_px))
+    z = int(math.ceil(math.log2(INITIAL_RES_M_PER_PX / desired_mpp)))
+    z = max(1, min(max_zoom, z))
+
+    lon_min, lat_min = mercator_to_lonlat(xmin, ymin)
+    lon_max, lat_max = mercator_to_lonlat(xmax, ymax)
+
+    # Step down if the tile grid would exceed max_tiles (keeps downloads polite & fast)
+    while z > 1:
+        tx0, ty0 = _lonlat_to_tile_xy(lon_min, lat_max, z)
+        tx1, ty1 = _lonlat_to_tile_xy(lon_max, lat_min, z)
+        if (tx1 - tx0 + 1) * (ty1 - ty0 + 1) <= max_tiles:
+            break
+        z -= 1
+    return z
+
+
+def _download_bytes(url: str, timeout_sec: float = 15.0, retries: int = 2) -> bytes | None:
+    """Fetch raw bytes over HTTPS with a polite User-Agent and retry backoff."""
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    for attempt in range(retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                if getattr(resp, "status", 200) == 200:
+                    return resp.read()
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError):
+            if attempt < retries:
+                time.sleep(0.35 * (attempt + 1))
+    return None
+
+
+def _fetch_cached_xyz_tile(
+    url_template: str,
+    layer_slug: str,
+    z: int,
+    x: int,
+    y: int,
+    cache_dir: Path,
+    offline: bool = False,
+) -> Image.Image | None:
+    """Load one 256x256 XYZ tile from disk cache, downloading on miss unless ``offline``."""
+    cache_path = cache_dir / layer_slug / str(z) / str(x) / f"{y}.png"
+    if cache_path.is_file():
+        try:
+            with Image.open(cache_path) as im:
+                return im.convert("RGBA")
+        except Exception:
+            pass
+
+    if offline:
+        return None
+
+    url = url_template.format(z=z, x=x, y=y)
+    raw = _download_bytes(url)
+    if not raw:
+        return None
+
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            rgba = im.convert("RGBA")
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        rgba.save(cache_path, format="PNG")
+        return rgba
+    except Exception:
+        return None
+
+
+def _stitch_xyz_layer(
+    url_template: str,
+    layer_slug: str,
+    bounds: tuple[float, float, float, float],
+    zoom: int,
+    cache_dir: Path,
+    offline: bool = False,
+    transparent_bg: bool = False,
+) -> tuple[Image.Image, tuple[float, float, float, float], int]:
+    """Download/cache and stitch all XYZ tiles covering ``bounds`` at ``zoom``.
+
+    Returns:
+        Tuple ``(stitched_rgba, stitched_mercator_bounds, tiles_loaded)``.
+    """
+    xmin, xmax, ymin, ymax = bounds
+    lon_min, lat_min = mercator_to_lonlat(xmin, ymin)
+    lon_max, lat_max = mercator_to_lonlat(xmax, ymax)
+
+    tx0, ty0 = _lonlat_to_tile_xy(lon_min, lat_max, zoom)
+    tx1, ty1 = _lonlat_to_tile_xy(lon_max, lat_min, zoom)
+    cols = tx1 - tx0 + 1
+    rows = ty1 - ty0 + 1
+
+    bg_color = (0, 0, 0, 0) if transparent_bg else (30, 36, 46, 255)
+    mosaic = Image.new("RGBA", (cols * 256, rows * 256), bg_color)
+
+    coords = [(tx, ty) for ty in range(ty0, ty1 + 1) for tx in range(tx0, tx1 + 1)]
+    loaded = 0
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        future_map = {
+            pool.submit(
+                _fetch_cached_xyz_tile,
+                url_template,
+                layer_slug,
+                zoom,
+                tx,
+                ty,
+                cache_dir,
+                offline,
+            ): (tx, ty)
+            for tx, ty in coords
+        }
+        for fut in as_completed(future_map):
+            tx, ty = future_map[fut]
+            tile_im = fut.result()
+            if tile_im is not None:
+                loaded += 1
+                px = (tx - tx0) * 256
+                py = (ty - ty0) * 256
+                mosaic.paste(tile_im, (px, py))
+
+    # Exact Web Mercator extent covered by the outer tile edges
+    left_x, _, _, top_y = _tile_xy_to_mercator_bounds(tx0, ty0, zoom)
+    _, bot_y, right_x, _ = _tile_xy_to_mercator_bounds(tx1, ty1, zoom)
+    return mosaic, (left_x, right_x, bot_y, top_y), loaded
+
+
+def _fetch_cached_arcgis_export_overlay(
+    export_url: str,
+    layer_slug: str,
+    bounds: tuple[float, float, float, float],
+    width_px: int,
+    height_px: int,
+    cache_dir: Path,
+    offline: bool = False,
+) -> Image.Image | None:
+    """Fetch a single pixel-aligned transparent PNG32 overlay from an ArcGIS MapServer."""
+    xmin, xmax, ymin, ymax = bounds
+    # Clamp export dimensions to ArcGIS server limits and fast transfer sizes
+    req_w = max(256, min(2048, int(width_px)))
+    req_h = max(256, min(2048, int(height_px)))
+
+    key_str = f"{layer_slug}|{xmin:.1f},{ymin:.1f},{xmax:.1f},{ymax:.1f}|{req_w}x{req_h}"
+    digest = hashlib.sha1(key_str.encode("utf-8")).hexdigest()[:16]
+    cache_path = cache_dir / "overlays" / layer_slug / f"{digest}.png"
+
+    if cache_path.is_file():
+        try:
+            with Image.open(cache_path) as im:
+                return im.convert("RGBA")
+        except Exception:
+            pass
+
+    if offline:
+        return None
+
+    params = urllib.parse.urlencode(
+        {
+            "bbox": f"{xmin:.2f},{ymin:.2f},{xmax:.2f},{ymax:.2f}",
+            "bboxSR": "3857",
+            "imageSR": "3857",
+            "size": f"{req_w},{req_h}",
+            "format": "png32",
+            "transparent": "true",
+            "dpi": "110",
+            "f": "image",
+        }
+    )
+    raw = _download_bytes(f"{export_url}?{params}", timeout_sec=20.0, retries=2)
+    if not raw:
+        return None
+
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            rgba = im.convert("RGBA")
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        rgba.save(cache_path, format="PNG")
+        return rgba
+    except Exception:
+        return None
+
+
+def fetch_basemap_image(
+    preset: BasemapPreset,
+    bounds: tuple[float, float, float, float],
+    target_w_px: int,
+    target_h_px: int,
+    cache_dir: Path,
+    offline: bool = False,
+) -> tuple[Image.Image, bool]:
+    """Fetch, composite, and crop a basemap image exactly aligned to ``bounds``.
+
+    Returns:
+        Tuple ``(rgb_image, had_tiles)`` where ``rgb_image`` is cropped and
+        resized to ``(target_w_px, target_h_px)`` matching ``bounds``.
+    """
+    zoom = choose_tile_zoom(bounds, target_w_px, preset.max_zoom)
+    base_mosaic, tile_bounds, loaded = _stitch_xyz_layer(
+        preset.base_url,
+        preset.slug,
+        bounds,
+        zoom,
+        cache_dir,
+        offline=offline,
+        transparent_bg=False,
+    )
+
+    # Composite any XYZ tile overlays (e.g., Esri Reference labels)
+    for ov_slug, ov_url in preset.overlay_xyz_urls:
+        ov_mosaic, _, ov_loaded = _stitch_xyz_layer(
+            ov_url,
+            ov_slug,
+            bounds,
+            zoom,
+            cache_dir,
+            offline=offline,
+            transparent_bg=True,
+        )
+        if ov_loaded > 0 and ov_mosaic.size == base_mosaic.size:
+            base_mosaic = Image.alpha_composite(base_mosaic, ov_mosaic)
+
+    # Crop exact requested bounds out of the stitched tile mosaic
+    xmin, xmax, ymin, ymax = bounds
+    tx0, tx1, ty0, ty1 = tile_bounds
+    mw, mh = base_mosaic.size
+    crop_left = (xmin - tx0) / (tx1 - tx0) * mw
+    crop_right = (xmax - tx0) / (tx1 - tx0) * mw
+    crop_top = (ty1 - ymax) / (ty1 - ty0) * mh
+    crop_bottom = (ty1 - ymin) / (ty1 - ty0) * mh
+
+    cropped = base_mosaic.crop(
+        (
+            max(0, int(round(crop_left))),
+            max(0, int(round(crop_top))),
+            min(mw, int(round(crop_right))),
+            min(mh, int(round(crop_bottom))),
+        )
+    ).resize((target_w_px, target_h_px), Image.Resampling.LANCZOS)
+
+    # Composite any ArcGIS REST transparent overlays (e.g., USGS 3DEP Contours & GNIS Geonames)
+    if loaded > 0:
+        for ov_slug, ov_url in preset.overlay_export_urls:
+            ov_img = _fetch_cached_arcgis_export_overlay(
+                ov_url,
+                ov_slug,
+                bounds,
+                target_w_px,
+                target_h_px,
+                cache_dir,
+                offline=offline,
+            )
+            if ov_img is not None:
+                if ov_img.size != cropped.size:
+                    ov_img = ov_img.resize(cropped.size, Image.Resampling.LANCZOS)
+                cropped = Image.alpha_composite(cropped, ov_img)
+
+    return cropped.convert("RGB"), (loaded > 0)
+
+
+# =============================================================================
+# 3-Tier Camera Direction Lookup (EXIF -> Caption Regex -> None)
+# =============================================================================
+
+COMPASS_16_DEG: dict[str, float] = {
+    "n": 0.0,
+    "north": 0.0,
+    "nne": 22.5,
+    "north-northeast": 22.5,
+    "north northeast": 22.5,
+    "northnortheast": 22.5,
+    "ne": 45.0,
+    "northeast": 45.0,
+    "north-east": 45.0,
+    "ene": 67.5,
+    "east-northeast": 67.5,
+    "east northeast": 67.5,
+    "eastnortheast": 67.5,
+    "e": 90.0,
+    "east": 90.0,
+    "ese": 112.5,
+    "east-southeast": 112.5,
+    "east southeast": 112.5,
+    "eastsoutheast": 112.5,
+    "se": 135.0,
+    "southeast": 135.0,
+    "south-east": 135.0,
+    "sse": 157.5,
+    "south-southeast": 157.5,
+    "south southeast": 157.5,
+    "southsoutheast": 157.5,
+    "s": 180.0,
+    "south": 180.0,
+    "ssw": 202.5,
+    "south-southwest": 202.5,
+    "south southwest": 202.5,
+    "southsouthwest": 202.5,
+    "sw": 225.0,
+    "southwest": 225.0,
+    "south-west": 225.0,
+    "wsw": 247.5,
+    "west-southwest": 247.5,
+    "west southwest": 247.5,
+    "westsouthwest": 247.5,
+    "w": 270.0,
+    "west": 270.0,
+    "wnw": 292.5,
+    "west-northwest": 292.5,
+    "west northwest": 292.5,
+    "westnorthwest": 292.5,
+    "nw": 315.0,
+    "northwest": 315.0,
+    "north-west": 315.0,
+    "nnw": 337.5,
+    "north-northwest": 337.5,
+    "north northwest": 337.5,
+    "northnorthwest": 337.5,
+}
+
+# Order longest tokens first so "north-northwest" matches before "north"
+_LONG_DIRS = (
+    r"north[-\s]?northeast|east[-\s]?northeast|east[-\s]?southeast|south[-\s]?southeast|"
+    r"south[-\s]?southwest|west[-\s]?southwest|west[-\s]?northwest|north[-\s]?northwest|"
+    r"north[-\s]?east|south[-\s]?east|south[-\s]?west|north[-\s]?west|"
+    r"north(?:ward|erly)?|south(?:ward|erly)?|east(?:ward|erly)?|west(?:ward|erly)?"
+)
+_ABBR_DIRS = r"NNE|ENE|ESE|SSE|SSW|WSW|WNW|NNW|NE|SE|SW|NW|N|E|S|W"
+_DIR_TOKEN = rf"(?:(?:{_LONG_DIRS})|(?-i:{_ABBR_DIRS}))"
+
+# Capitalized proper-noun suffixes that indicate a place name (e.g. "South Rim"), not a view bearing
+_PROPER_NOUN_FOLLOW = (
+    r"(?!\s+(?-i:Rim|Canyon|Fork|Trail|Camp|Spring|Creek|Point|Butte|Temple|Basin|"
+    r"Gorge|Wall|Walls|Bench|Plateau|Kaibab|Bass|River|Rapid|Rapids|Ridge|Pass|Peak|"
+    r"Mountain|Mesa|Side|Slope|Face|End|Entrance|Gate|Shore|Bank|Branch|Arm|Park))"
+)
+
+_VIEW_VERBS = (
+    r"(?:looking|look|looks|facing|face|faces|viewing|view|views|gazing|gaze|"
+    r"peering|peer|panning|pan|pans|sweeping|sweep|aimed|pointed|oriented|"
+    r"glancing|angled|turned|turning|shot)"
+)
+_BRIDGE = (
+    r"(?:\s+(?:back|down|up|out|across|over|toward|towards|to|into|along|slightly|"
+    r"due|roughly|generally|directly|straight|steeply|almost|nearly|just|off|from|the|a|wide|panoramic)){0,4}"
+)
+
+# Pan/sweep range: e.g. "panning from WNW to NNE", "looking from southwest to northwest"
+CAPTION_SWEEP_RE = re.compile(
+    rf"\b{_VIEW_VERBS}{_BRIDGE}\s+from\s+(?P<d1>{_DIR_TOKEN}){_PROPER_NOUN_FOLLOW}"
+    rf"\s+(?:to|through|toward|towards|around\s+to)\s+(?P<d2>{_DIR_TOKEN}){_PROPER_NOUN_FOLLOW}\b",
+    re.IGNORECASE,
+)
+
+# Single viewing direction: e.g. "looking NNW", "facing east-southeast", "view southwest"
+CAPTION_SINGLE_DIR_RE = re.compile(
+    rf"\b{_VIEW_VERBS}{_BRIDGE}\s+(?P<dir>{_DIR_TOKEN}){_PROPER_NOUN_FOLLOW}\b",
+    re.IGNORECASE,
+)
+
+# Compact parenthetical notation: e.g. "(looking NW)" or "(view ENE)" handled above, plus "(NW view)"
+CAPTION_ADJECTIVE_VIEW_RE = re.compile(
+    rf"\b(?P<dir>{_DIR_TOKEN}){_PROPER_NOUN_FOLLOW}(?:-facing)?\s+(?:view|vista|panorama|outlook|lookout|angle|perspective)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class BearingSample:
+    """Single camera viewing direction sample (center bearing + angular width)."""
+
+    bearing_deg: float        # Degrees clockwise from North [0, 360)
+    sweep_deg: float = 36.0   # Angular FOV/sweep width in degrees
+    source: str = "EXIF"      # "EXIF" or "caption"
+
+
+def _token_to_degrees(token: str) -> float | None:
+    """Convert a compass direction word or abbreviation to degrees clockwise from North."""
+    cleaned = re.sub(r"(?:ward|wards|erly)$", "", token.strip().lower())
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return COMPASS_16_DEG.get(cleaned)
+
+
+def extract_exif_bearing(photo_path: Path) -> BearingSample | None:
+    """Tier 1: Read ``EXIF:GPSImgDirection`` (tag 17) from a photo if present."""
+    try:
+        with Image.open(photo_path) as img:
+            exif = img.getexif()
+            if not exif:
+                return None
+            gps_ifd = exif.get_ifd(ExifTags.IFD.GPSInfo)
+            if not gps_ifd:
+                return None
+            raw_dir = gps_ifd.get(17)  # GPSImgDirection
+            if raw_dir is None:
+                return None
+            deg = float(raw_dir)
+            if not math.isfinite(deg):
+                return None
+            return BearingSample(bearing_deg=deg % 360.0, sweep_deg=36.0, source="EXIF")
+    except Exception:
+        return None
+
+
+def parse_caption_bearings(caption: str | None) -> list[BearingSample]:
+    """Tier 2: Extract explicit viewing-direction bearings from a ``## Media`` caption.
+
+    Requires explicit viewing verbs (``looking``, ``facing``, ``view``,
+    ``panning``, etc.) and filters out capitalized place names (e.g.,
+    ``South Rim``, ``North Rim``, ``West Fork``) to avoid false positives.
+    """
+    if not caption:
+        return []
+
+    samples: list[BearingSample] = []
+
+    # 1. Check explicit pan/sweep ranges first ("panning from WNW to NNE")
+    used_spans: list[tuple[int, int]] = []
+    for m in CAPTION_SWEEP_RE.finditer(caption):
+        d1 = _token_to_degrees(m.group("d1"))
+        d2 = _token_to_degrees(m.group("d2"))
+        if d1 is not None and d2 is not None:
+            # Take shortest angular arc between d1 and d2
+            delta = (d2 - d1 + 540.0) % 360.0 - 180.0
+            center = (d1 + delta / 2.0) % 360.0
+            sweep = max(36.0, min(220.0, abs(delta) + 24.0))
+            samples.append(BearingSample(bearing_deg=center, sweep_deg=sweep, source="caption"))
+            used_spans.append(m.span())
+
+    def _overlaps(span: tuple[int, int]) -> bool:
+        return any(not (span[1] <= s0 or span[0] >= s1) for s0, s1 in used_spans)
+
+    # 2. Check explicit single viewing directions ("looking NNW", "facing east-southeast")
+    for pattern in (CAPTION_SINGLE_DIR_RE, CAPTION_ADJECTIVE_VIEW_RE):
+        for m in pattern.finditer(caption):
+            if _overlaps(m.span()):
+                continue
+            deg = _token_to_degrees(m.group("dir"))
+            if deg is not None:
+                samples.append(BearingSample(bearing_deg=deg, sweep_deg=36.0, source="caption"))
+                used_spans.append(m.span())
+
+    return samples
+
+
+def resolve_item_bearings(
+    item: dict,
+    caption: str | None,
+    parse_captions: bool = True,
+) -> list[BearingSample]:
+    """3-Tier bearing lookup: EXIF GPSImgDirection -> Caption viewing verb -> None."""
+    # Tier 1: Native EXIF compass direction (photos only)
+    if item["kind"] == "photo":
+        exif_b = extract_exif_bearing(item["path"])
+        if exif_b is not None:
+            return [exif_b]
+
+    # Tier 2: Explicit viewing direction parsed from DayXX_YY_descriptions.md
+    if parse_captions and caption:
+        cap_b = parse_caption_bearings(caption)
+        if cap_b:
+            return cap_b
+
+    # Tier 3: Clean pin with no direction arrow
+    return []
+
+
+# =============================================================================
+# Screen-Space Pin Clustering & Angular Wedge Merging
+# =============================================================================
+
+@dataclass
+class PinCluster:
+    """One or more colocated photo/video items grouped into a single map badge."""
+
+    indices: list[int] = field(default_factory=list)
+    mx_list: list[float] = field(default_factory=list)
+    my_list: list[float] = field(default_factory=list)
+    px_list: list[float] = field(default_factory=list)
+    py_list: list[float] = field(default_factory=list)
+    has_video: bool = False
+    bearings: list[BearingSample] = field(default_factory=list)
+
+    @property
+    def mx(self) -> float:
+        """Mean Web Mercator X coordinate."""
+        return sum(self.mx_list) / len(self.mx_list)
+
+    @property
+    def my(self) -> float:
+        """Mean Web Mercator Y coordinate."""
+        return sum(self.my_list) / len(self.my_list)
+
+    @property
+    def px(self) -> float:
+        """Mean screen X pixel."""
+        return sum(self.px_list) / len(self.px_list)
+
+    @property
+    def py(self) -> float:
+        """Mean screen Y pixel."""
+        return sum(self.py_list) / len(self.py_list)
+
+    @property
+    def label(self) -> str:
+        """Compact badge text such as ``'3'``, ``'4–7'``, or ``'4–6,9'``."""
+        nums = sorted(set(self.indices))
+        if not nums:
+            return ""
+        runs: list[tuple[int, int]] = []
+        start = prev = nums[0]
+        for n in nums[1:]:
+            if n == prev + 1:
+                prev = n
+            else:
+                runs.append((start, prev))
+                start = prev = n
+        runs.append((start, prev))
+
+        parts = [f"{a}" if a == b else f"{a}–{b}" for a, b in runs]
+        joined = ",".join(parts)
+        if len(joined) > 9 and len(runs) > 1:
+            return f"{nums[0]}…{nums[-1]}"
+        return joined
+
+
+def cluster_pins_screen_space(
+    plottable_items: list[dict],
+    bounds: tuple[float, float, float, float],
+    map_w_px: int,
+    map_h_px: int,
+    cluster_px: int,
+) -> list[PinCluster]:
+    """Group colocated media items whose rendered centers fall within ``cluster_px`` pixels."""
+    xmin, xmax, ymin, ymax = bounds
+    span_x = max(1e-6, xmax - xmin)
+    span_y = max(1e-6, ymax - ymin)
+
+    clusters: list[PinCluster] = []
+    for it in plottable_items:
+        lat, lon = it["pin_lat"], it["pin_lon"]
+        mx, my = lonlat_to_mercator(lon, lat)
+        px = (mx - xmin) / span_x * map_w_px
+        py = (ymax - my) / span_y * map_h_px
+
+        target: PinCluster | None = None
+        if cluster_px > 0 and clusters:
+            best_d = float("inf")
+            for cl in clusters:
+                d = math.hypot(px - cl.px, py - cl.py)
+                if d <= cluster_px and d < best_d:
+                    best_d = d
+                    target = cl
+
+        if target is None:
+            target = PinCluster()
+            clusters.append(target)
+
+        target.indices.append(it["display_idx"])
+        target.mx_list.append(mx)
+        target.my_list.append(my)
+        target.px_list.append(px)
+        target.py_list.append(py)
+        if it["kind"] == "video":
+            target.has_video = True
+        target.bearings.extend(it["bearings"])
+
+    return clusters
+
+
+def merge_cluster_wedges(
+    bearings: list[BearingSample],
+    close_merge_deg: float = 30.0,
+    arc_merge_deg: float = 45.0,
+) -> tuple[list[tuple[float, float]], bool]:
+    """Merge a cluster's camera bearings into clean non-cluttered directional wedges.
+
+    Algorithm:
+      1. Converts each ``BearingSample`` into a circular angular interval
+         ``[start_deg, end_deg]`` in ``[0, 360)``.
+      2. Merges overlapping intervals and intervals whose centers/edges lie
+         within ``close_merge_deg`` (handling 350°/10° North wrap-around).
+      3. When 4+ wedges remain or total coverage is broad, merges adjacent
+         intervals separated by <= ``arc_merge_deg`` into continuous panoramic arcs.
+      4. If merged coverage exceeds 300°, returns ``([], True)`` signaling a
+         clean 360° panoramic halo.
+
+    Returns:
+        Tuple ``(wedges, is_full_halo)`` where each wedge is
+        ``(center_compass_deg, sweep_width_deg)``.
+    """
+    if not bearings:
+        return [], False
+
+    # Represent each sample as an expanded angular interval on the circle [0, 360)
+    raw_intervals: list[tuple[float, float]] = []
+    for b in bearings:
+        half = max(18.0, min(180.0, b.sweep_deg / 2.0))
+        a = (b.bearing_deg - half) % 360.0
+        c = (b.bearing_deg + half) % 360.0
+        if b.sweep_deg >= 359.0:
+            return [], True
+        if a <= c:
+            raw_intervals.append((a, c))
+        else:
+            # Wraps across 0°/360° North
+            raw_intervals.append((a, 360.0))
+            raw_intervals.append((0.0, c))
+
+    def _merge_with_gap(intervals: list[tuple[float, float]], gap_tol: float) -> list[tuple[float, float]]:
+        if not intervals:
+            return []
+        srt = sorted(intervals, key=lambda t: t[0])
+        merged: list[list[float]] = [[srt[0][0], srt[0][1]]]
+        for s, e in srt[1:]:
+            if s <= merged[-1][1] + gap_tol:
+                merged[-1][1] = max(merged[-1][1], e)
+            else:
+                merged.append([s, e])
+        # Wrap-around merge between last interval and first interval across 360°/0°
+        if len(merged) > 1 and (merged[0][0] + 360.0) - merged[-1][1] <= gap_tol:
+            first_s, first_e = merged.pop(0)
+            merged[-1][1] = max(merged[-1][1], first_e + 360.0)
+        return [(a, b) for a, b in merged]
+
+    # First merge close bearings (within ~12° edge gap ~= 30° center separation for 36° wedges)
+    merged = _merge_with_gap(raw_intervals, gap_tol=max(0.0, close_merge_deg - 24.0))
+
+    # If still cluttered (>3 wedges), merge neighboring quadrants into panoramic sweeps
+    if len(merged) > 3:
+        merged = _merge_with_gap(merged, gap_tol=max(0.0, arc_merge_deg - 20.0))
+
+    total_span = sum(min(360.0, e - s) for s, e in merged)
+    if total_span >= 300.0:
+        return [], True
+
+    wedges: list[tuple[float, float]] = []
+    for s, e in merged:
+        span = min(300.0, max(36.0, e - s))
+        center = (s + (e - s) / 2.0) % 360.0
+        wedges.append((center, span))
+    return wedges, False
+
+
+# =============================================================================
+# Description Loading & Culled-File Sync
+# =============================================================================
+
+def load_descriptions_by_unit(cfg: CairnConfig) -> dict[str, StoryUnitDescription]:
+    """Load all ``data/descriptions/**/*.md`` files keyed by lowercased unit ID."""
+    if not cfg.maps.use_descriptions or not cfg.paths.descriptions_dir.exists():
+        return {}
+
+    out: dict[str, StoryUnitDescription] = {}
+    for md_path in discover_description_files(cfg.paths.descriptions_dir):
+        try:
+            desc = parse_description_file(md_path)
+            out[desc.unit.lower()] = desc
+        except Exception as exc:
+            print(f"  [WARN] Could not parse description {md_path.name}: {exc}")
+    return out
+
+
+def prepare_unit_for_mapping(
+    unit: dict,
+    date_str: str,
+    desc: StoryUnitDescription | None,
+    cfg: CairnConfig,
+) -> dict:
+    """Align unit items with kept files in ``output/<date>/<unit>/``, indices, and bearings.
+
+    Respects culled photos (if ``output/<date>/<unit>/`` already exists), preserves
+    original ``manifest.md`` / description ``#NN`` indices before skipping
+    ``*_GPS Status.jpg`` pins, and resolves 3-tier camera bearings.
+    """
+    unit_id = unit["unit_id"]
+    items = list(unit["items"])
+
+    # Filter out any photos manually culled from output/<date>/<unit>/
+    exported_dir = cfg.paths.output_dir / date_str / unit_id
+    if exported_dir.is_dir():
+        kept_names = {
+            p.name.lower()
+            for p in exported_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in cfg.media.all_media_exts
+        }
+        if kept_names:
+            filtered = [it for it in items if it["filename"].lower() in kept_names]
+            if filtered:
+                items = filtered
+
+    media_lookup = desc.media_by_filename if desc else {}
+    prepared_items: list[dict] = []
+
+    for pos, it in enumerate(items, start=1):
+        entry = media_lookup.get(it["filename"].lower())
+        display_idx = entry.index if (entry and entry.index is not None) else pos
+        caption = entry.description if entry else None
+
+        lat, lon, coord_src = effective_coords(it)
+        is_excluded_pin = it["is_gps_status"] and not cfg.maps.include_gps_status_pins
+        bearings = (
+            []
+            if is_excluded_pin
+            else resolve_item_bearings(
+                it,
+                caption=caption,
+                parse_captions=cfg.maps.parse_caption_directions,
+            )
+        )
+
+        prepared_items.append(
+            {
+                **it,
+                "display_idx": display_idx,
+                "pin_lat": lat,
+                "pin_lon": lon,
+                "pin_coord_src": coord_src,
+                "exclude_pin": is_excluded_pin,
+                "bearings": bearings,
+            }
+        )
+
+    title = desc.title if (desc and desc.title) else None
+    first, last = prepared_items[0], prepared_items[-1]
+    mile_start = first["cum_mi"]
+    mile_end = last["cum_mi"]
+    mile_span = max(0.0, mile_end - mile_start)
+    is_stationary = (mile_span < 0.02) or (unit["phase_str"] in {"PRE", "POST"})
+
+    return {
+        **unit,
+        "title": title,
+        "prepared_items": prepared_items,
+        "plottable_items": [
+            it for it in prepared_items
+            if (not it["exclude_pin"]) and it["pin_lat"] is not None and it["pin_lon"] is not None
+        ],
+        "kept_count": len(prepared_items),
+        "ts_start": first["ts"],
+        "ts_end": last["ts"],
+        "time_start": first["time_local"],
+        "time_end": last["time_local"],
+        "duration_str": format_duration(last["ts"] - first["ts"]),
+        "mile_start": mile_start,
+        "mile_end": mile_end,
+        "mile_span": mile_span,
+        "is_stationary": is_stationary,
+    }
+
+
+def slice_gpx_points_for_unit(gpx: dict, unit: dict) -> list[dict]:
+    """Return GPX trackpoints strictly spanning ``unit`` with interpolated endpoints."""
+    if unit["is_offsite"] or unit["is_stationary"]:
+        return []
+
+    pts = gpx["points"]
+    if not pts:
+        return []
+
+    t0 = max(pts[0]["ts"], unit["ts_start"])
+    t1 = min(pts[-1]["ts"], unit["ts_end"])
+    if t1 <= t0:
+        return []
+
+    start_interp = interpolate_gpx(gpx, t0)
+    end_interp = interpolate_gpx(gpx, t1)
+
+    sliced: list[dict] = [
+        {
+            "ts": t0,
+            "time_utc": datetime.fromtimestamp(t0, tz=timezone.utc),
+            "lat": start_interp["lat"],
+            "lon": start_interp["lon"],
+            "ele_ft": start_interp["ele_ft"],
+            "cum_mi": start_interp["cum_mi"],
+        }
+    ]
+    for p in pts:
+        if t0 < p["ts"] < t1:
+            sliced.append(p)
+    sliced.append(
+        {
+            "ts": t1,
+            "time_utc": datetime.fromtimestamp(t1, tz=timezone.utc),
+            "lat": end_interp["lat"],
+            "lon": end_interp["lon"],
+            "ele_ft": end_interp["ele_ft"],
+            "cum_mi": end_interp["cum_mi"],
+        }
+    )
+    return sliced
+
+
+# =============================================================================
+# Matplotlib Cartographic Rendering Helpers
+# =============================================================================
+
+def _compute_smoothed_elevation_series(gpx: dict, window: int) -> tuple[list[float], list[float]]:
+    """Return parallel ``(miles, smooth_ele_ft)`` arrays matching ``export_units.py``."""
+    pts = gpx["points"]
+    raw_eles = [p["ele_ft"] for p in pts]
+    half = max(1, window) // 2
+    miles: list[float] = []
+    eles: list[float] = []
+    for i, p in enumerate(pts):
+        lo = max(0, i - half)
+        hi = min(len(pts), i + half + 1)
+        vals = [e for e in raw_eles[lo:hi] if e is not None]
+        if vals:
+            miles.append(p["cum_mi"])
+            eles.append(sum(vals) / len(vals))
+    return miles, eles
+
+
+def _draw_scale_bar_and_north_arrow(
+    ax: Any,
+    bounds: tuple[float, float, float, float],
+    attribution: str,
+) -> None:
+    """Draw a crisp ground-accurate scale bar, North arrow, and subtle attribution."""
+    import matplotlib.patheffects as pe
+    from matplotlib.patches import FancyBboxPatch
+
+    xmin, xmax, ymin, ymax = bounds
+    span_x = xmax - xmin
+    span_y = ymax - ymin
+
+    _, mid_lat = mercator_to_lonlat(0.5 * (xmin + xmax), 0.5 * (ymin + ymax))
+    cos_lat = max(0.2, math.cos(math.radians(mid_lat)))
+    ground_width_mi = (span_x * cos_lat) / 1609.344
+
+    # Pick a clean human-readable scale bar length (~18% of map width)
+    target_mi = ground_width_mi * 0.18
+    nice_mi = [0.05, 0.1, 0.2, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0]
+    if target_mi < 0.15:
+        target_ft = target_mi * 5280.0
+        nice_ft = [100, 200, 250, 500, 750, 1000]
+        bar_ft = min(nice_ft, key=lambda v: abs(v - target_ft))
+        bar_merc_m = (bar_ft / 3.28084) / cos_lat
+        bar_label = f"{bar_ft:,} ft"
+    else:
+        bar_mi = min(nice_mi, key=lambda v: abs(v - target_mi))
+        bar_merc_m = (bar_mi * 1609.344) / cos_lat
+        bar_label = f"{bar_mi:g} mi"
+
+    # Scale bar in bottom-left corner with subtle translucent backing
+    pad_x = span_x * 0.028
+    pad_y = span_y * 0.045
+    bx0 = xmin + pad_x
+    by0 = ymin + pad_y
+    box_w = bar_merc_m + span_x * 0.025
+    box_h = span_y * 0.068
+
+    ax.add_patch(
+        FancyBboxPatch(
+            (bx0 - span_x * 0.012, by0 - span_y * 0.018),
+            box_w,
+            box_h,
+            boxstyle="round,pad=0.0,rounding_size=" + str(span_y * 0.008),
+            facecolor="#0F172A",
+            edgecolor="#475569",
+            alpha=0.78,
+            linewidth=0.8,
+            zorder=24,
+        )
+    )
+    ax.plot([bx0, bx0 + bar_merc_m], [by0, by0], color="#FFFFFF", linewidth=2.6, solid_capstyle="butt", zorder=25)
+    tick_h = span_y * 0.012
+    ax.plot([bx0, bx0], [by0 - tick_h * 0.3, by0 + tick_h], color="#FFFFFF", linewidth=1.6, zorder=25)
+    ax.plot([bx0 + bar_merc_m, bx0 + bar_merc_m], [by0 - tick_h * 0.3, by0 + tick_h], color="#FFFFFF", linewidth=1.6, zorder=25)
+    ax.text(
+        bx0 + bar_merc_m / 2.0,
+        by0 + span_y * 0.014,
+        bar_label,
+        color="#FFFFFF",
+        fontsize=8.5,
+        fontweight="bold",
+        ha="center",
+        va="bottom",
+        zorder=26,
+    )
+
+    # North arrow in top-right corner
+    nx = xmax - span_x * 0.036
+    ny = ymax - span_y * 0.078
+    arrow_len = span_y * 0.055
+    ax.add_patch(
+        FancyBboxPatch(
+            (nx - span_x * 0.022, ny - span_y * 0.030),
+            span_x * 0.044,
+            span_y * 0.095,
+            boxstyle="round,pad=0.0,rounding_size=" + str(span_y * 0.008),
+            facecolor="#0F172A",
+            edgecolor="#475569",
+            alpha=0.78,
+            linewidth=0.8,
+            zorder=24,
+        )
+    )
+    ax.annotate(
+        "",
+        xy=(nx, ny + arrow_len * 0.72),
+        xytext=(nx, ny - arrow_len * 0.35),
+        arrowprops={"arrowstyle": "-|>,head_width=0.32,head_length=0.45", "color": "#FFFFFF", "lw": 1.8},
+        zorder=25,
+    )
+    ax.text(
+        nx,
+        ny + arrow_len * 0.76,
+        "N",
+        color="#FFFFFF",
+        fontsize=9,
+        fontweight="bold",
+        ha="center",
+        va="bottom",
+        zorder=26,
+    )
+
+    # Compact basemap attribution in bottom-right corner
+    ax.text(
+        xmax - span_x * 0.012,
+        ymin + span_y * 0.012,
+        attribution,
+        color="#E2E8F0",
+        fontsize=6.8,
+        ha="right",
+        va="bottom",
+        bbox={"facecolor": "#0F172A", "alpha": 0.68, "edgecolor": "none", "pad": 2.0},
+        path_effects=[pe.withStroke(linewidth=1.2, foreground="#0F172A")],
+        zorder=26,
+    )
+
+
+def _draw_named_waypoints(
+    ax: Any,
+    waypoints: list[dict],
+    bounds: tuple[float, float, float, float],
+) -> None:
+    """Plot subtle named landmark triangles inside the visible map extent."""
+    import matplotlib.patheffects as pe
+
+    xmin, xmax, ymin, ymax = bounds
+    pad_x = (xmax - xmin) * 0.04
+    pad_y = (ymax - ymin) * 0.05
+    seen: set[str] = set()
+    plotted_px: list[tuple[float, float]] = []
+
+    for w in waypoints:
+        name = w.get("name", "").strip()
+        if not name or name.lower() in seen:
+            continue
+        mx, my = lonlat_to_mercator(w["lon"], w["lat"])
+        if not (xmin + pad_x <= mx <= xmax - pad_x and ymin + pad_y <= my <= ymax - pad_y):
+            continue
+        # Avoid stacking overlapping waypoint labels
+        if any(abs(mx - ox) < (xmax - xmin) * 0.08 and abs(my - oy) < (ymax - ymin) * 0.045 for ox, oy in plotted_px):
+            continue
+        seen.add(name.lower())
+        plotted_px.append((mx, my))
+
+        ax.scatter(
+            [mx],
+            [my],
+            marker="^",
+            s=36,
+            facecolor="#F8FAFC",
+            edgecolor="#0F172A",
+            linewidth=1.0,
+            zorder=11,
+        )
+        ax.text(
+            mx,
+            my + (ymax - ymin) * 0.013,
+            name,
+            color="#F8FAFC",
+            fontsize=7.2,
+            fontweight="bold",
+            ha="center",
+            va="bottom",
+            path_effects=[pe.withStroke(linewidth=2.4, foreground="#0F172A")],
+            zorder=12,
+        )
+
+
+def _draw_offline_grid_fallback(ax: Any, bounds: tuple[float, float, float, float]) -> None:
+    """Draw a subtle dark cartographic grid when basemap tiles are unavailable."""
+    xmin, xmax, ymin, ymax = bounds
+    ax.set_facecolor("#1E2530")
+    ax.grid(True, color="#334155", linestyle=":", linewidth=0.6, alpha=0.7)
+    ax.text(
+        0.5 * (xmin + xmax),
+        ymin + (ymax - ymin) * 0.96,
+        "[Offline / Tile Unavailable — Vector Route View]",
+        color="#94A3B8",
+        fontsize=8,
+        ha="center",
+        va="top",
+        zorder=25,
+    )
+
+
+def _draw_elevation_panel(
+    ax: Any,
+    gpx: dict,
+    cfg: CairnConfig,
+    highlight_unit: dict | None = None,
+    overview_units: list[dict] | None = None,
+) -> None:
+    """Render the paired full-day smoothed elevation profile strip."""
+    import matplotlib.ticker as mticker
+
+    miles, eles = _compute_smoothed_elevation_series(gpx, cfg.telemetry.ele_smooth_window)
+    ax.set_facecolor(PANEL_BG_HEX)
+    for spine in ax.spines.values():
+        spine.set_color(BORDER_HEX)
+        spine.set_linewidth(0.9)
+
+    if not miles or not eles:
+        ax.text(0.5, 0.5, "No GPX elevation data", color=TEXT_MUTED_HEX, ha="center", va="center", transform=ax.transAxes)
+        return
+
+    ymin = min(eles)
+    ymax = max(eles)
+    yrange = max(120.0, ymax - ymin)
+    y_lo = ymin - yrange * 0.14
+    y_hi = ymax + yrange * 0.18
+
+    # Base full-day elevation curve & subtle fill
+    ax.fill_between(miles, y_lo, eles, color="#64748B", alpha=0.22, zorder=2)
+    ax.plot(miles, eles, color="#94A3B8", linewidth=1.6, zorder=3)
+
+    if overview_units is not None:
+        # Shade each active story unit band with alternating colors matching the overview map
+        for idx, u in enumerate(overview_units):
+            color = OVERVIEW_UNIT_PALETTE[idx % len(OVERVIEW_UNIT_PALETTE)]
+            unit_num = f"{idx + 1:02d}"
+            if u["is_offsite"]:
+                continue
+            if u["is_stationary"]:
+                m_pt = u["mile_start"]
+                ax.axvline(m_pt, color=color, linestyle="--", linewidth=1.2, alpha=0.85, zorder=4)
+                ax.text(
+                    m_pt,
+                    y_hi - yrange * 0.04,
+                    unit_num,
+                    color=color,
+                    fontsize=7.2,
+                    fontweight="bold",
+                    ha="center",
+                    va="top",
+                    bbox={"facecolor": "#0F172A", "edgecolor": color, "alpha": 0.85, "pad": 1.2, "lw": 0.7},
+                    zorder=7,
+                )
+            else:
+                ms, me = u["mile_start"], u["mile_end"]
+                ax.axvspan(ms, me, color=color, alpha=0.16, zorder=1)
+                seg_m = [m for m in miles if ms <= m <= me]
+                seg_e = [e for m, e in zip(miles, eles) if ms <= m <= me]
+                if len(seg_m) >= 2:
+                    ax.plot(seg_m, seg_e, color=color, linewidth=2.6, zorder=5)
+                ax.text(
+                    0.5 * (ms + me),
+                    y_hi - yrange * 0.04,
+                    unit_num,
+                    color=color,
+                    fontsize=7.4,
+                    fontweight="bold",
+                    ha="center",
+                    va="top",
+                    bbox={"facecolor": "#0F172A", "edgecolor": color, "alpha": 0.85, "pad": 1.2, "lw": 0.7},
+                    zorder=7,
+                )
+
+    elif highlight_unit is not None and not highlight_unit["is_offsite"]:
+        hl_color = cfg.maps.track_highlight_color
+        if highlight_unit["is_stationary"]:
+            m_pt = highlight_unit["mile_start"]
+            e_pt = highlight_unit["ele_start"] if highlight_unit["ele_start"] is not None else eles[-1]
+            ax.axvline(m_pt, color=hl_color, linestyle="--", linewidth=1.6, zorder=4)
+            ax.scatter([m_pt], [e_pt], s=55, facecolor=hl_color, edgecolor="#FFFFFF", linewidth=1.4, zorder=6)
+            ax.text(
+                m_pt,
+                y_hi - yrange * 0.05,
+                f" {highlight_unit['unit_id']} ({highlight_unit['phase_str']})",
+                color=hl_color,
+                fontsize=8.0,
+                fontweight="bold",
+                ha="right" if m_pt > miles[-1] * 0.75 else "left",
+                va="top",
+                zorder=7,
+            )
+        else:
+            ms, me = highlight_unit["mile_start"], highlight_unit["mile_end"]
+            ax.axvspan(ms, me, color=hl_color, alpha=0.22, zorder=1)
+            seg_m = [m for m in miles if ms <= m <= me]
+            seg_e = [e for m, e in zip(miles, eles) if ms <= m <= me]
+            if len(seg_m) >= 2:
+                ax.fill_between(seg_m, y_lo, seg_e, color=hl_color, alpha=0.25, zorder=3)
+                ax.plot(seg_m, seg_e, color=hl_color, linewidth=3.0, zorder=5)
+                ax.scatter(
+                    [seg_m[0], seg_m[-1]],
+                    [seg_e[0], seg_e[-1]],
+                    s=34,
+                    facecolor=[START_PIN_HEX, END_PIN_HEX],
+                    edgecolor="#FFFFFF",
+                    linewidth=1.0,
+                    zorder=6,
+                )
+
+    ax.set_xlim(0.0, max(0.1, miles[-1]))
+    ax.set_ylim(y_lo, y_hi)
+    ax.grid(True, color="#334155", linestyle="--", linewidth=0.5, alpha=0.6)
+    ax.tick_params(colors=TEXT_MUTED_HEX, labelsize=8.0)
+    ax.yaxis.set_major_formatter(mticker.FuncFormatter(lambda v, _: f"{v:,.0f} ft"))
+    ax.xaxis.set_major_formatter(mticker.FuncFormatter(lambda v, _: f"{v:.1f} mi"))
+    ax.yaxis.set_major_locator(mticker.MaxNLocator(nbins=4))
+    ax.xaxis.set_major_locator(mticker.MaxNLocator(nbins=7))
+    ax.set_title(
+        f"Day Elevation Profile  (Total {gpx['total_mi']:.2f} mi  |  "
+        f"+{gpx['total_gain_ft']:,.0f} / -{gpx['total_loss_ft']:,.0f} ft smoothed)",
+        color=TEXT_MUTED_HEX,
+        fontsize=8.5,
+        loc="left",
+        pad=4,
+    )
+
+
+def _save_figure_jpeg(fig: Any, out_path: Path, dpi: int, jpeg_quality: int) -> None:
+    """Render a Matplotlib figure to an optimized JPEG via Pillow."""
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=dpi, facecolor=fig.get_facecolor())
+    buf.seek(0)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with Image.open(buf) as im:
+        im.convert("RGB").save(out_path, format="JPEG", quality=jpeg_quality, optimize=True)
+
+
+# =============================================================================
+# Map Card Renderers (Day Overview + Zoomed Story Unit)
+# =============================================================================
+
+def render_day_overview_map(
+    day_plan: dict,
+    prepared_units: list[dict],
+    waypoints: list[dict],
+    preset: BasemapPreset,
+    out_path: Path,
+    cfg: CairnConfig,
+    offline: bool = False,
+) -> None:
+    """Render ``DayXX_overview_map.jpg`` showing the full day's route & unit Start/Stop pins."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.patheffects as pe
+    import matplotlib.pyplot as plt
+    from matplotlib.gridspec import GridSpec
+
+    gpx = day_plan["gpx"]
+    pts = gpx["points"]
+    if not pts:
+        return
+
+    mp = cfg.maps
+    tz_lbl = cfg.trip.tz_label
+    fig_w_in = mp.width_px / mp.dpi
+    fig_h_in = mp.height_px / mp.dpi
+
+    fig = plt.figure(figsize=(fig_w_in, fig_h_in), dpi=mp.dpi, facecolor=CARD_BG_HEX)
+    if mp.include_elevation_profile:
+        gs = GridSpec(2, 1, figure=fig, height_ratios=[0.74, 0.26], hspace=0.15, left=0.06, right=0.98, top=0.840, bottom=0.06)
+        ax_map = fig.add_subplot(gs[0])
+        ax_ele = fig.add_subplot(gs[1])
+    else:
+        gs = GridSpec(1, 1, figure=fig, left=0.04, right=0.98, top=0.840, bottom=0.04)
+        ax_map = fig.add_subplot(gs[0])
+        ax_ele = None
+
+    # Determine map panel pixel geometry for exact Web Mercator aspect ratio
+    pos = ax_map.get_position()
+    panel_w_px = max(300, int(round(pos.width * mp.width_px)))
+    panel_h_px = max(200, int(round(pos.height * mp.height_px)))
+
+    track_lonlat = [(p["lon"], p["lat"]) for p in pts]
+    bounds = compute_framed_mercator_bounds(
+        track_lonlat,
+        aspect_w_over_h=panel_w_px / panel_h_px,
+        pad_frac=0.14,
+        min_span_mi=max(0.5, mp.min_unit_span_mi),
+    )
+
+    basemap_img, had_tiles = fetch_basemap_image(
+        preset, bounds, panel_w_px, panel_h_px, mp.tile_cache_dir, offline=offline
+    )
+    xmin, xmax, ymin, ymax = bounds
+
+    if had_tiles:
+        ax_map.imshow(basemap_img, extent=(xmin, xmax, ymin, ymax), origin="upper", interpolation="bilinear", zorder=0)
+    else:
+        _draw_offline_grid_fallback(ax_map, bounds)
+
+    # Full-day context track (dark casing + bright muted line)
+    tx, ty = zip(*(lonlat_to_mercator(p["lon"], p["lat"]) for p in pts))
+    ax_map.plot(tx, ty, color="#0F172A", linewidth=4.8, alpha=0.85, solid_capstyle="round", zorder=3)
+    ax_map.plot(tx, ty, color=mp.track_context_color, linewidth=2.2, alpha=0.9, solid_capstyle="round", zorder=4)
+
+    # Overlay each story unit's track segment & simple Start/Stop annotations.
+    # Pre-seed Day Start and Day End so unit badge '01' offsets cleanly beside the green Start dot.
+    span_x = xmax - xmin
+    span_y = ymax - ymin
+    label_anchors: list[tuple[float, float]] = [(tx[0], ty[0]), (tx[-1], ty[-1])]
+
+    for idx, u in enumerate(prepared_units):
+        color = OVERVIEW_UNIT_PALETTE[idx % len(OVERVIEW_UNIT_PALETTE)]
+        unit_num = f"{idx + 1:02d}"
+
+        if u["is_offsite"]:
+            continue
+
+        u_slice = slice_gpx_points_for_unit(gpx, u)
+        if len(u_slice) >= 2:
+            ux, uy = zip(*(lonlat_to_mercator(p["lon"], p["lat"]) for p in u_slice))
+            ax_map.plot(ux, uy, color="#0F172A", linewidth=6.2, alpha=0.88, solid_capstyle="round", zorder=6)
+            ax_map.plot(ux, uy, color=color, linewidth=3.4, alpha=0.98, solid_capstyle="round", zorder=7)
+            sx, sy = ux[0], uy[0]
+            ex, ey = ux[-1], uy[-1]
+            # Subtle Stop tick diamond
+            ax_map.scatter([ex], [ey], marker="D", s=34, facecolor=color, edgecolor="#0F172A", linewidth=1.1, zorder=15)
+        else:
+            lat, lon, _ = u["start_coords"]
+            if lat is None or lon is None:
+                continue
+            sx, sy = lonlat_to_mercator(lon, lat)
+
+        # Deconflict overlapping numbered badges (e.g., stationary camp units near trail end)
+        ox, oy = sx, sy
+        for attempt in range(8):
+            if not any(abs(ox - ax0) < span_x * 0.032 and abs(oy - ay0) < span_y * 0.042 for ax0, ay0 in label_anchors):
+                break
+            ang = math.radians(45.0 * attempt + 30.0)
+            rad_x = span_x * 0.030 * (1 + attempt // 4)
+            rad_y = span_y * 0.042 * (1 + attempt // 4)
+            ox = sx + math.cos(ang) * rad_x
+            oy = sy + math.sin(ang) * rad_y
+        label_anchors.append((ox, oy))
+
+        if ox != sx or oy != sy:
+            ax_map.plot([sx, ox], [sy, oy], color="#FFFFFF", linewidth=1.0, alpha=0.85, zorder=16)
+
+        badge_shape = "s" if u["is_stationary"] else "o"
+        ax_map.scatter([sx], [sy], marker=badge_shape, s=28, facecolor=color, edgecolor="#0F172A", linewidth=1.0, zorder=16)
+        ax_map.text(
+            ox,
+            oy,
+            unit_num,
+            color="#0F172A",
+            fontsize=8.2,
+            fontweight="bold",
+            ha="center",
+            va="center",
+            bbox={"boxstyle": "circle,pad=0.26" if not u["is_stationary"] else "round,pad=0.22", "facecolor": color, "edgecolor": "#0F172A", "linewidth": 1.3},
+            zorder=18,
+        )
+
+    # Prominent Day Start & Day End indicators
+    ax_map.scatter([tx[0]], [ty[0]], s=90, facecolor=START_PIN_HEX, edgecolor="#FFFFFF", linewidth=1.8, zorder=19)
+    ax_map.scatter([tx[-1]], [ty[-1]], s=90, facecolor=END_PIN_HEX, edgecolor="#FFFFFF", linewidth=1.8, zorder=19)
+
+    _draw_named_waypoints(ax_map, waypoints, bounds)
+    _draw_scale_bar_and_north_arrow(ax_map, bounds, preset.attribution)
+
+    ax_map.set_xlim(xmin, xmax)
+    ax_map.set_ylim(ymin, ymax)
+    ax_map.set_aspect("equal", adjustable="box")
+    ax_map.set_xticks([])
+    ax_map.set_yticks([])
+    for spine in ax_map.spines.values():
+        spine.set_color(BORDER_HEX)
+        spine.set_linewidth(1.0)
+
+    # Top Header Banner
+    net_ele = (
+        gpx["end_ele_ft"] - gpx["start_ele_ft"]
+        if (gpx["start_ele_ft"] is not None and gpx["end_ele_ft"] is not None)
+        else 0.0
+    )
+    total_items = sum(u["kept_count"] for u in prepared_units)
+    from matplotlib.lines import Line2D
+
+    fig.text(
+        0.04,
+        0.968,
+        f"Day {day_plan['day_num']:02d} Overview — {gpx['route_title']}",
+        color=TEXT_PRIMARY_HEX,
+        fontsize=14.5,
+        fontweight="bold",
+        ha="left",
+        va="top",
+    )
+    fig.text(
+        0.04,
+        0.924,
+        f"{day_plan['date_str']}  |  {gpx['start_local']:%H:%M}–{gpx['end_local']:%H:%M} {tz_lbl}  |  "
+        f"{gpx['total_mi']:.2f} mi  |  {gpx['start_ele_ft']:,.0f} → {gpx['end_ele_ft']:,.0f} ft (net {net_ele:+,.0f} ft)  |  "
+        f"{len(prepared_units)} story units ({total_items} items)",
+        color=TEXT_MUTED_HEX,
+        fontsize=9.3,
+        ha="left",
+        va="top",
+    )
+
+    # Dedicated color-coded legend row cleanly below the subtitle (never overlaps telemetry)
+    ov_handles = [
+        Line2D([0], [0], marker="o", color="none", markerfacecolor=START_PIN_HEX, markeredgecolor="#FFFFFF", markeredgewidth=1.2, markersize=7.5, label="Day Start"),
+        Line2D([0], [0], marker="o", color="none", markerfacecolor=END_PIN_HEX, markeredgecolor="#FFFFFF", markeredgewidth=1.2, markersize=7.5, label="Day End"),
+        Line2D([0], [0], marker="o", color="none", markerfacecolor=OVERVIEW_UNIT_PALETTE[0], markeredgecolor="#0F172A", markeredgewidth=1.0, markersize=7.5, label="Unit Start"),
+        Line2D([0], [0], marker="D", color="none", markerfacecolor=OVERVIEW_UNIT_PALETTE[0], markeredgecolor="#0F172A", markeredgewidth=1.0, markersize=6.5, label="Unit Stop"),
+    ]
+    if any(u["is_stationary"] and not u["is_offsite"] for u in prepared_units):
+        ov_handles.append(
+            Line2D([0], [0], marker="s", color="none", markerfacecolor=CAMP_PIN_HEX, markeredgecolor="#0F172A", markeredgewidth=1.0, markersize=7.0, label="Camp / Night Unit")
+        )
+    fig.legend(
+        handles=ov_handles,
+        loc="center left",
+        bbox_to_anchor=(0.036, 0.874),
+        ncol=len(ov_handles),
+        frameon=False,
+        fontsize=8.3,
+        labelcolor="#CBD5E1",
+        handletextpad=0.45,
+        columnspacing=1.4,
+        borderaxespad=0.0,
+    )
+
+    if ax_ele is not None:
+        _draw_elevation_panel(ax_ele, gpx, cfg, overview_units=prepared_units)
+
+    _save_figure_jpeg(fig, out_path, mp.dpi, mp.jpeg_quality)
+    plt.close(fig)
+
+
+def render_unit_map(
+    day_plan: dict,
+    unit: dict,
+    waypoints: list[dict],
+    preset: BasemapPreset,
+    out_path: Path,
+    cfg: CairnConfig,
+    offline: bool = False,
+) -> tuple[int, int]:
+    """Render zoomed ``DayXX_YY_map.jpg`` with clustered pins and 3-tier FOV wedges.
+
+    Returns:
+        Tuple ``(num_clusters, num_wedges)`` for console reporting.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.gridspec import GridSpec
+    from matplotlib.patches import Circle, Wedge
+
+    gpx = day_plan["gpx"]
+    pts = gpx["points"]
+    mp = cfg.maps
+    tz_lbl = cfg.trip.tz_label
+
+    fig_w_in = mp.width_px / mp.dpi
+    fig_h_in = mp.height_px / mp.dpi
+
+    fig = plt.figure(figsize=(fig_w_in, fig_h_in), dpi=mp.dpi, facecolor=CARD_BG_HEX)
+    if mp.include_elevation_profile and not unit["is_offsite"]:
+        gs = GridSpec(2, 1, figure=fig, height_ratios=[0.74, 0.26], hspace=0.15, left=0.06, right=0.98, top=0.840, bottom=0.06)
+        ax_map = fig.add_subplot(gs[0])
+        ax_ele = fig.add_subplot(gs[1])
+    else:
+        gs = GridSpec(1, 1, figure=fig, left=0.04, right=0.98, top=0.840, bottom=0.04)
+        ax_map = fig.add_subplot(gs[0])
+        ax_ele = None
+
+    pos = ax_map.get_position()
+    panel_w_px = max(300, int(round(pos.width * mp.width_px)))
+    panel_h_px = max(200, int(round(pos.height * mp.height_px)))
+
+    u_slice = slice_gpx_points_for_unit(gpx, unit)
+    plottable = unit["plottable_items"]
+
+    # Gather framing coordinates: active unit track slice + plotted pin locations
+    frame_pts: list[tuple[float, float]] = [(p["lon"], p["lat"]) for p in u_slice]
+    frame_pts.extend((it["pin_lon"], it["pin_lat"]) for it in plottable)
+    if not frame_pts:
+        lat, lon, _ = unit["start_coords"]
+        if lat is not None and lon is not None:
+            frame_pts.append((lon, lat))
+        elif pts:
+            frame_pts.extend((p["lon"], p["lat"]) for p in pts)
+
+    bounds = compute_framed_mercator_bounds(
+        frame_pts,
+        aspect_w_over_h=panel_w_px / panel_h_px,
+        pad_frac=0.24,
+        min_span_mi=mp.min_unit_span_mi,
+    )
+
+    basemap_img, had_tiles = fetch_basemap_image(
+        preset, bounds, panel_w_px, panel_h_px, mp.tile_cache_dir, offline=offline
+    )
+    xmin, xmax, ymin, ymax = bounds
+    span_x = xmax - xmin
+    span_y = ymax - ymin
+
+    if had_tiles:
+        ax_map.imshow(basemap_img, extent=(xmin, xmax, ymin, ymax), origin="upper", interpolation="bilinear", zorder=0)
+    else:
+        _draw_offline_grid_fallback(ax_map, bounds)
+
+    # 1. Muted full-day context track beneath the zoomed view
+    if pts and not unit["is_offsite"]:
+        tx, ty = zip(*(lonlat_to_mercator(p["lon"], p["lat"]) for p in pts))
+        ax_map.plot(tx, ty, color="#0F172A", linewidth=4.6, alpha=0.70, solid_capstyle="round", zorder=3)
+        ax_map.plot(tx, ty, color=mp.track_context_color, linewidth=2.0, alpha=0.80, linestyle="--", zorder=4)
+
+    # 2. Highlighted active story-unit track segment
+    if len(u_slice) >= 2:
+        ux, uy = zip(*(lonlat_to_mercator(p["lon"], p["lat"]) for p in u_slice))
+        ax_map.plot(ux, uy, color="#0F172A", linewidth=7.2, alpha=0.90, solid_capstyle="round", zorder=6)
+        ax_map.plot(ux, uy, color=mp.track_highlight_color, linewidth=4.0, alpha=0.98, solid_capstyle="round", zorder=7)
+        # Subtle Start/End anchor rings underneath the numbered pins
+        ax_map.scatter([ux[0]], [uy[0]], s=110, facecolor=START_PIN_HEX, edgecolor="#FFFFFF", linewidth=1.6, zorder=8)
+        ax_map.scatter([ux[-1]], [uy[-1]], s=110, facecolor=END_PIN_HEX, edgecolor="#FFFFFF", linewidth=1.6, zorder=8)
+    elif unit["is_stationary"] and not unit["is_offsite"]:
+        lat, lon, _ = unit["start_coords"]
+        if lat is not None and lon is not None:
+            cx, cy = lonlat_to_mercator(lon, lat)
+            ax_map.scatter([cx], [cy], s=180, facecolor="none", edgecolor=CAMP_PIN_HEX, linewidth=2.6, zorder=8)
+
+    # 3. Screen-space clustered photo/video pins + angularly merged camera-facing FOV wedges
+    clusters = cluster_pins_screen_space(plottable, bounds, panel_w_px, panel_h_px, mp.pin_cluster_px)
+    mpp_x = span_x / panel_w_px
+    wedge_radius_m = 46.0 * mpp_x
+    halo_radius_m = 34.0 * mpp_x
+    total_wedges = 0
+
+    for cl in clusters:
+        wedges, is_halo = merge_cluster_wedges(cl.bearings)
+        if is_halo:
+            total_wedges += 1
+            ax_map.add_patch(
+                Circle(
+                    (cl.mx, cl.my),
+                    radius=halo_radius_m,
+                    facecolor=mp.wedge_color,
+                    edgecolor="#0F172A",
+                    alpha=0.32,
+                    linewidth=1.1,
+                    linestyle="--",
+                    zorder=13,
+                )
+            )
+        else:
+            for center_deg, sweep_deg in wedges:
+                total_wedges += 1
+                # Convert compass bearing (CW from North) -> Matplotlib math angle (CCW from East)
+                math_center = (90.0 - center_deg) % 360.0
+                hw = sweep_deg / 2.0
+                ax_map.add_patch(
+                    Wedge(
+                        (cl.mx, cl.my),
+                        r=wedge_radius_m,
+                        theta1=math_center - hw,
+                        theta2=math_center + hw,
+                        facecolor=mp.wedge_color,
+                        edgecolor="#0F172A",
+                        alpha=0.44,
+                        linewidth=1.1,
+                        zorder=13,
+                    )
+                )
+                # Crisp center sightline ray inside narrow directional wedges (<= 75° sweep)
+                if sweep_deg <= 75.0:
+                    rad_ang = math.radians(math_center)
+                    tip_x = cl.mx + math.cos(rad_ang) * wedge_radius_m * 0.96
+                    tip_y = cl.my + math.sin(rad_ang) * wedge_radius_m * 0.96
+                    ax_map.plot(
+                        [cl.mx, tip_x],
+                        [cl.my, tip_y],
+                        color="#FEF08A",
+                        linewidth=1.5,
+                        alpha=0.92,
+                        zorder=14,
+                    )
+
+        # Draw compact numbered badge centered on cluster centroid
+        pin_fill = mp.pin_video_color if cl.has_video else mp.pin_photo_color
+        lbl = cl.label
+        is_single = len(cl.indices) == 1 and len(lbl) <= 2
+        box_style = "circle,pad=0.28" if is_single else "round,pad=0.26,rounding_size=0.45"
+        ax_map.text(
+            cl.mx,
+            cl.my,
+            lbl,
+            color="#FFFFFF",
+            fontsize=8.2 if len(lbl) <= 4 else 7.4,
+            fontweight="bold",
+            ha="center",
+            va="center",
+            bbox={"boxstyle": box_style, "facecolor": pin_fill, "edgecolor": "#FFFFFF", "linewidth": 1.4},
+            zorder=20,
+        )
+
+    _draw_named_waypoints(ax_map, waypoints, bounds)
+    _draw_scale_bar_and_north_arrow(ax_map, bounds, preset.attribution)
+
+    ax_map.set_xlim(xmin, xmax)
+    ax_map.set_ylim(ymin, ymax)
+    ax_map.set_aspect("equal", adjustable="box")
+    ax_map.set_xticks([])
+    ax_map.set_yticks([])
+    for spine in ax_map.spines.values():
+        spine.set_color(BORDER_HEX)
+        spine.set_linewidth(1.0)
+
+    # Top Header Banner
+    title_text = f"{unit['unit_id']} — {unit['title']}" if unit["title"] else f"{unit['unit_id']} — {gpx['route_title']}"
+    if len(title_text) > 84:
+        title_text = title_text[:81] + "..."
+
+    mile_str = (
+        f"{unit['mile_start']:.2f}–{unit['mile_end']:.2f} mi"
+        if unit["mile_span"] >= 0.01
+        else f"{unit['mile_start']:.2f} mi ({unit['phase_str']})"
+    )
+    if unit["is_offsite"]:
+        mile_str = f"Off-site (~{unit['max_offsite_mi']:.1f} mi from track)"
+
+    ele_str = ""
+    if unit["ele_start"] is not None and unit["ele_end"] is not None:
+        if abs(unit["ele_end"] - unit["ele_start"]) >= 15:
+            ele_str = f"  |  {unit['ele_start']:,.0f} → {unit['ele_end']:,.0f} ft"
+        else:
+            ele_str = f"  |  {unit['ele_start']:,.0f} ft"
+        if unit["net_ele_end"] is not None:
+            ele_str += f" (net {unit['net_ele_end']:+,.0f} ft)"
+
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+
+    fig.text(0.04, 0.968, title_text, color=TEXT_PRIMARY_HEX, fontsize=14.0, fontweight="bold", ha="left", va="top")
+    fig.text(
+        0.04,
+        0.924,
+        f"{day_plan['date_str']}  |  {unit['time_start']:%H:%M}–{unit['time_end']:%H:%M} {tz_lbl} ({unit['duration_str']})  |  "
+        f"{unit['kept_count']} items  |  Mile {mile_str}{ele_str}",
+        color=TEXT_MUTED_HEX,
+        fontsize=9.2,
+        ha="left",
+        va="top",
+    )
+
+    # Dedicated color-coded legend row cleanly below the subtitle (never overlaps telemetry)
+    unit_handles: list[Any] = []
+    if len(u_slice) >= 2:
+        unit_handles.append(Line2D([0], [0], color=mp.track_highlight_color, linewidth=3.2, label="Unit Track"))
+    unit_handles.append(
+        Line2D([0], [0], marker="o", color="none", markerfacecolor=mp.pin_photo_color, markeredgecolor="#FFFFFF", markeredgewidth=1.1, markersize=7.5, label="Photo Pin")
+    )
+    if any(cl.has_video for cl in clusters):
+        unit_handles.append(
+            Line2D([0], [0], marker="o", color="none", markerfacecolor=mp.pin_video_color, markeredgecolor="#FFFFFF", markeredgewidth=1.1, markersize=7.5, label="Incl. Video")
+        )
+    if total_wedges > 0:
+        unit_handles.append(
+            Patch(facecolor=mp.wedge_color, edgecolor="#0F172A", alpha=0.80, linewidth=0.9, label="Camera View")
+        )
+    fig.legend(
+        handles=unit_handles,
+        loc="center left",
+        bbox_to_anchor=(0.036, 0.874),
+        ncol=len(unit_handles),
+        frameon=False,
+        fontsize=8.3,
+        labelcolor="#CBD5E1",
+        handletextpad=0.45,
+        columnspacing=1.4,
+        borderaxespad=0.0,
+    )
+
+    if ax_ele is not None:
+        _draw_elevation_panel(ax_ele, gpx, cfg, highlight_unit=unit)
+
+    _save_figure_jpeg(fig, out_path, mp.dpi, mp.jpeg_quality)
+    plt.close(fig)
+    return len(clusters), total_wedges
+
+
+# =============================================================================
+# Annotated GPX Exporter (for onX Backcountry)
+# =============================================================================
+
+def _build_gpx_objects_for_day(
+    day_plan: dict,
+    prepared_units: list[dict],
+    cfg: CairnConfig,
+) -> tuple[list[gpxpy.gpx.GPXTrack], list[gpxpy.gpx.GPXWaypoint]]:
+    """Construct GPX 1.1 tracks and waypoints for one trip day."""
+    gpx_data = day_plan["gpx"]
+    ag = cfg.annotated_gpx
+    tz_lbl = cfg.trip.tz_label
+
+    tracks: list[gpxpy.gpx.GPXTrack] = []
+    waypoints: list[gpxpy.gpx.GPXWaypoint] = []
+
+    # 1. Full-day unaltered context track
+    if ag.include_full_day_track and gpx_data["points"]:
+        full_trk = gpxpy.gpx.GPXTrack(
+            name=f"Day {day_plan['day_num']:02d} Full Track — {gpx_data['route_title']}",
+            description=(
+                f"{day_plan['date_str']} | {gpx_data['total_mi']:.2f} mi | "
+                f"+{gpx_data['total_gain_ft']:,.0f}/-{gpx_data['total_loss_ft']:,.0f} ft"
+            ),
+        )
+        seg = gpxpy.gpx.GPXTrackSegment()
+        for p in gpx_data["points"]:
+            ele_m = (p["ele_ft"] / 3.28084) if p["ele_ft"] is not None else None
+            seg.points.append(
+                gpxpy.gpx.GPXTrackPoint(
+                    latitude=p["lat"],
+                    longitude=p["lon"],
+                    elevation=round(ele_m, 2) if ele_m is not None else None,
+                    time=p["time_utc"],
+                )
+            )
+        full_trk.segments.append(seg)
+        tracks.append(full_trk)
+
+    # 2. Per-unit sliced tracks & Start/End (or Camp) waypoints
+    for u in prepared_units:
+        title_suffix = f" — {u['title']}" if u["title"] else ""
+        mile_tag = (
+            f"mi {u['mile_start']:.2f}–{u['mile_end']:.2f}"
+            if u["mile_span"] >= 0.01
+            else f"mi {u['mile_start']:.2f}"
+        )
+        time_tag = f"{u['time_start']:%H:%M}–{u['time_end']:%H:%M} {tz_lbl}"
+
+        # Per-unit selectable <trk> for active trail units
+        if ag.include_unit_tracks and (not u["is_stationary"]) and (not u["is_offsite"]):
+            u_slice = slice_gpx_points_for_unit(gpx_data, u)
+            if len(u_slice) >= 2:
+                u_trk = gpxpy.gpx.GPXTrack(
+                    name=f"{u['unit_id']}{title_suffix} ({mile_tag})",
+                    description=f"{day_plan['date_str']} | {time_tag} | {u['kept_count']} items | {mile_tag}",
+                )
+                u_seg = gpxpy.gpx.GPXTrackSegment()
+                for p in u_slice:
+                    ele_m = (p["ele_ft"] / 3.28084) if p["ele_ft"] is not None else None
+                    u_seg.points.append(
+                        gpxpy.gpx.GPXTrackPoint(
+                            latitude=p["lat"],
+                            longitude=p["lon"],
+                            elevation=round(ele_m, 2) if ele_m is not None else None,
+                            time=p["time_utc"],
+                        )
+                    )
+                u_trk.segments.append(u_seg)
+                tracks.append(u_trk)
+
+        # Boundary <wpt> markers
+        if ag.include_unit_waypoints:
+            if u["is_offsite"]:
+                coords = [(it["pin_lat"], it["pin_lon"]) for it in u["plottable_items"]]
+                if coords:
+                    lat = sum(c[0] for c in coords) / len(coords)
+                    lon = sum(c[1] for c in coords) / len(coords)
+                    waypoints.append(
+                        gpxpy.gpx.GPXWaypoint(
+                            latitude=lat,
+                            longitude=lon,
+                            name=f"{u['unit_id']} Off-Site",
+                            description=f"{u['unit_id']}{title_suffix} | {time_tag} | {u['kept_count']} items",
+                        )
+                    )
+            elif u["is_stationary"]:
+                lat, lon, _ = u["start_coords"]
+                if lat is not None and lon is not None:
+                    ele_m = (u["ele_start"] / 3.28084) if u["ele_start"] is not None else None
+                    waypoints.append(
+                        gpxpy.gpx.GPXWaypoint(
+                            latitude=lat,
+                            longitude=lon,
+                            elevation=round(ele_m, 2) if ele_m is not None else None,
+                            name=f"{u['unit_id']} Camp",
+                            description=f"{u['unit_id']}{title_suffix} | {u['phase_str']} | {time_tag} | {mile_tag}",
+                        )
+                    )
+            else:
+                s_lat, s_lon, _ = u["start_coords"]
+                e_lat, e_lon, _ = u["end_coords"]
+                if s_lat is not None and s_lon is not None:
+                    s_ele_m = (u["ele_start"] / 3.28084) if u["ele_start"] is not None else None
+                    waypoints.append(
+                        gpxpy.gpx.GPXWaypoint(
+                            latitude=s_lat,
+                            longitude=s_lon,
+                            elevation=round(s_ele_m, 2) if s_ele_m is not None else None,
+                            name=f"{u['unit_id']} Start",
+                            description=f"{u['unit_id']} Start{title_suffix} | {u['time_start']:%H:%M} {tz_lbl} | mi {u['mile_start']:.2f}",
+                        )
+                    )
+                if e_lat is not None and e_lon is not None:
+                    e_ele_m = (u["ele_end"] / 3.28084) if u["ele_end"] is not None else None
+                    waypoints.append(
+                        gpxpy.gpx.GPXWaypoint(
+                            latitude=e_lat,
+                            longitude=e_lon,
+                            elevation=round(e_ele_m, 2) if e_ele_m is not None else None,
+                            name=f"{u['unit_id']} End",
+                            description=f"{u['unit_id']} End{title_suffix} | {u['time_end']:%H:%M} {tz_lbl} | mi {u['mile_end']:.2f}",
+                        )
+                    )
+
+    return tracks, waypoints
+
+
+def write_annotated_gpx_file(
+    tracks: list[gpxpy.gpx.GPXTrack],
+    waypoints: list[gpxpy.gpx.GPXWaypoint],
+    out_path: Path,
+    name: str,
+) -> Path:
+    """Serialize tracks and waypoints into a clean GPX 1.1 XML file."""
+    gpx = gpxpy.gpx.GPX()
+    gpx.creator = "cairn-log export_maps.py"
+    gpx.name = name
+    gpx.tracks.extend(tracks)
+    gpx.waypoints.extend(waypoints)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(gpx.to_xml(version="1.1"), encoding="utf-8")
+    return out_path
+
+
+# =============================================================================
+# CLI & Orchestration Entry Point
+# =============================================================================
+
+def parse_args() -> argparse.Namespace:
+    """Parse CLI options for target selection, basemap presets, and GPX exports."""
+    parser = argparse.ArgumentParser(
+        description=(
+            "Render full-day overview maps, zoomed story-unit topo/hybrid maps "
+            "(with clustered photo pins & 3-tier camera view wedges), and optional "
+            "onX Backcountry annotated GPX files."
+        )
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help=f"Path to YAML configuration file (default: {DEFAULT_CONFIG_PATH}).",
+    )
+    parser.add_argument(
+        "--day",
+        nargs="+",
+        help="Day number(s) (e.g., 1 2) or ISO date(s) (e.g., 2026-11-22) to export.",
+    )
+    parser.add_argument(
+        "--unit",
+        nargs="+",
+        help="Specific story-unit ID(s) to render (e.g., Day01_01 Day01_03).",
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Export all discovered trip days.",
+    )
+    parser.add_argument(
+        "--basemap",
+        type=str,
+        default=None,
+        help=f"Override maps.basemap ({', '.join(BASEMAP_PRESETS.keys())}).",
+    )
+
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--gpx-only",
+        action="store_true",
+        help="Export annotated GPX files only (skip rendering map JPEGs and tile downloads).",
+    )
+    mode_group.add_argument(
+        "--maps-only",
+        action="store_true",
+        help="Render map JPEGs only (skip annotated GPX even if enabled in config.yml).",
+    )
+
+    parser.add_argument(
+        "--gpx",
+        action="store_true",
+        help="Also export per-day annotated GPX files for onX Backcountry.",
+    )
+    parser.add_argument(
+        "--combine-gpx",
+        action="store_true",
+        help="Also export one combined output/trip_annotated.gpx across all selected days.",
+    )
+    parser.add_argument(
+        "--no-overview",
+        action="store_true",
+        help="Skip rendering DayXX_overview_map.jpg.",
+    )
+    parser.add_argument(
+        "--no-elevation",
+        action="store_true",
+        help="Omit the bottom elevation profile strip from map cards.",
+    )
+    parser.add_argument(
+        "--no-directions",
+        action="store_true",
+        help="Disable Tier 2 caption-parsed camera directions (keep Tier 1 EXIF only).",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Use cached tiles only (never attempt network tile/overlay downloads).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview planned map cards, pin clusters, and GPX exports without writing files.",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    """Entry point: load config, build trip plan, and export maps and/or annotated GPX."""
+    args = parse_args()
+    cfg = load_config(args.config)
+
+    # Apply per-run CLI overrides onto effective runtime flags
+    do_maps = not args.gpx_only
+    do_gpx = False if args.maps_only else (args.gpx or args.gpx_only or args.combine_gpx or cfg.annotated_gpx.enabled)
+    do_combine_gpx = False if args.maps_only else (args.combine_gpx or (do_gpx and cfg.annotated_gpx.combine_trip_file))
+    do_overview = False if (args.no_overview or args.unit) else cfg.maps.include_day_overview
+
+    if args.no_elevation or args.no_directions:
+        # Build a lightweight copy of cfg.maps with CLI toggles applied
+        from dataclasses import replace
+
+        cfg = replace(
+            cfg,
+            maps=replace(
+                cfg.maps,
+                include_elevation_profile=False if args.no_elevation else cfg.maps.include_elevation_profile,
+                parse_caption_directions=False if args.no_directions else cfg.maps.parse_caption_directions,
+            ),
+        )
+
+    preset = resolve_basemap_preset(args.basemap or cfg.maps.basemap)
+
+    if do_maps and not args.dry_run:
+        try:
+            import matplotlib  # noqa: F401
+        except ImportError as exc:
+            raise ImportError(
+                "Map card rendering requires matplotlib. Install it with:\n"
+                "  pip install matplotlib\n"
+                "(Tip: Run with --gpx-only or --dry-run anytime without matplotlib.)"
+            ) from exc
+
+    print("=" * 96)
+    print(
+        f"CAIRN-LOG :: ANNOTATED MAP & GPX EXPORTER  "
+        f"(basemap={preset.name}, maps={do_maps}, gpx={do_gpx}, dry_run={args.dry_run})"
+    )
+    print("=" * 96)
+
+    day_plans, _ = build_trip_plan(cfg)
+
+    # Resolve target days (--unit overrides day selection by locating matching days)
+    want_units = {u.strip().lower() for u in (args.unit or [])}
+    if want_units:
+        targets = [
+            dp for dp in day_plans
+            if any(u["unit_id"].lower() in want_units for u in dp["units"])
+        ]
+    else:
+        targets = select_target_days(day_plans, args.day, args.all, cfg)
+
+    if not targets:
+        print("No matching days or story units found.")
+        return 1
+
+    # Load descriptions (for polished titles + Tier 2 viewing directions) and shared waypoints
+    descriptions = load_descriptions_by_unit(cfg)
+    shared_waypoints = load_optional_waypoints(cfg.paths.waypoints_csv)
+    for dp in day_plans:
+        shared_waypoints.extend(dp["gpx"]["waypoints"])
+
+    combined_tracks: list[gpxpy.gpx.GPXTrack] = []
+    combined_waypoints: list[gpxpy.gpx.GPXWaypoint] = []
+    maps_written = 0
+    gpx_written = 0
+
+    for dp in targets:
+        day_num = dp["day_num"]
+        date_str = dp["date_str"]
+        maps_subdir = cfg.maps.output_subdir
+        out_dir = (cfg.paths.output_dir / date_str / maps_subdir) if maps_subdir else (cfg.paths.output_dir / date_str)
+
+        prepared_all = [
+            prepare_unit_for_mapping(u, date_str, descriptions.get(u["unit_id"].lower()), cfg)
+            for u in dp["units"]
+        ]
+        prepared_selected = (
+            [u for u in prepared_all if u["unit_id"].lower() in want_units]
+            if want_units
+            else prepared_all
+        )
+
+        print(
+            f"\nDAY {day_num:02d} ({date_str}) — {dp['gpx']['route_title']}\n"
+            f"  Units      : {len(prepared_selected)} selected (of {len(prepared_all)})\n"
+            f"  Output dir : {out_dir}"
+        )
+
+        # 1. Full-day overview map
+        if do_maps and do_overview:
+            ov_path = out_dir / f"Day{day_num:02d}_overview_map.jpg"
+            if args.dry_run:
+                print(f"  [DRY-RUN] overview -> {ov_path}")
+            else:
+                render_day_overview_map(
+                    dp, prepared_all, shared_waypoints, preset, ov_path, cfg, offline=args.offline
+                )
+                maps_written += 1
+                print(f"  [OK] Overview map -> {ov_path.name}")
+
+        # 2. Zoomed per-unit map cards
+        if do_maps:
+            for u in prepared_selected:
+                u_path = out_dir / f"{u['unit_id']}_map.jpg"
+                n_pins = len(u["plottable_items"])
+                n_dir = sum(1 for it in u["plottable_items"] if it["bearings"])
+                if args.dry_run:
+                    print(
+                        f"  [DRY-RUN] {u['unit_id']} -> {u_path.name} "
+                        f"({n_pins} pin items, {n_dir} w/ view direction"
+                        f"{', stationary' if u['is_stationary'] else ''})"
+                    )
+                else:
+                    n_cl, n_wg = render_unit_map(
+                        dp, u, shared_waypoints, preset, u_path, cfg, offline=args.offline
+                    )
+                    maps_written += 1
+                    print(
+                        f"  [OK] {u['unit_id']} -> {u_path.name}  "
+                        f"[{n_pins} items -> {n_cl} pin badge(s), {n_wg} view wedge(s)]"
+                    )
+
+        # 3. Per-day annotated GPX for onX Backcountry
+        if do_gpx:
+            day_trks, day_wpts = _build_gpx_objects_for_day(dp, prepared_selected, cfg)
+            combined_tracks.extend(day_trks)
+            combined_waypoints.extend(day_wpts)
+            gpx_path = out_dir / f"Day{day_num:02d}_{date_str}_annotated.gpx"
+            if args.dry_run:
+                print(
+                    f"  [DRY-RUN] annotated GPX -> {gpx_path.name} "
+                    f"({len(day_trks)} tracks, {len(day_wpts)} waypoints)"
+                )
+            else:
+                write_annotated_gpx_file(
+                    day_trks, day_wpts, gpx_path, name=f"Day {day_num:02d} ({date_str}) — {dp['gpx']['route_title']}"
+                )
+                gpx_written += 1
+                print(
+                    f"  [OK] Annotated GPX -> {gpx_path.name}  "
+                    f"({len(day_trks)} tracks, {len(day_wpts)} waypoints)"
+                )
+
+    # 4. Optional combined multi-day master GPX
+    if do_combine_gpx and (combined_tracks or combined_waypoints):
+        master_path = cfg.paths.output_dir / "trip_annotated.gpx"
+        if args.dry_run:
+            print(
+                f"\n[DRY-RUN] combined GPX -> {master_path} "
+                f"({len(combined_tracks)} tracks, {len(combined_waypoints)} waypoints)"
+            )
+        else:
+            write_annotated_gpx_file(
+                combined_tracks, combined_waypoints, master_path, name="cairn-log Trip Annotated Tracks"
+            )
+            gpx_written += 1
+            print(
+                f"\n[OK] Combined trip GPX -> {master_path}  "
+                f"({len(combined_tracks)} tracks, {len(combined_waypoints)} waypoints)"
+            )
+
+    print("\n" + "=" * 96)
+    if args.dry_run:
+        print("SUMMARY: Dry-run complete (zero files written).")
+    else:
+        print(f"SUMMARY: {maps_written} map card(s) rendered, {gpx_written} annotated GPX file(s) written.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

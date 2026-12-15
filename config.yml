@@ -2,15 +2,17 @@
 # cairn-log :: Central Project Configuration (config.yml)
 # =============================================================================
 # Single source of truth for trip settings, file paths, telemetry smoothing,
-# story-unit partitioning, contact sheet rendering, Google Drive sync, and
-# metadata tagging thresholds across all four cairn-log scripts:
+# story-unit partitioning, contact sheet rendering, annotated topo map cards,
+# onX Backcountry GPX exports, Google Drive sync, and metadata tagging
+# thresholds across all five cairn-log scripts:
 #   - check_alignment.py
 #   - export_units.py
+#   - export_maps.py
 #   - gpx_to_excel.py
 #   - media_metadata_tagger.py
 #
 # Configuration Precedence (highest to lowest):
-#   1. Command-line flags (e.g., --day, --output, --sheet-title, --exiftool)
+#   1. Command-line flags (e.g., --day, --output, --basemap, --gpx, --exiftool)
 #   2. Values in this file (or an alternate file passed via --config)
 #   3. Built-in defaults in config.py (used if a key or this file is omitted)
 #
@@ -38,13 +40,14 @@ trip:
   # Windows because the optional `tzdata` package is not installed.
   timezone_fallback_offset_hours: -7
 
-  # Short timezone label shown in console reports, manifest.md, and Excel
-  # column headers (e.g., "MST", "MDT", "PST", or "Local").
+  # Short timezone label shown in console reports, manifest.md, map headers,
+  # and Excel column headers (e.g., "MST", "MDT", "PST", or "Local").
   # Set to null to derive automatically from the timezone.
   timezone_label: "MST"
 
-  # Default day(s) exported when running `python export_units.py` with no
-  # --day or --all flags (convenient when pressing Run in PyCharm).
+  # Default day(s) exported when running `python export_units.py` or
+  # `python export_maps.py` with no --day or --all flags (convenient when
+  # pressing Run in PyCharm).
   # Examples: ["1"], ["1", "2"], ["2026-11-22"], or null (export all days).
   default_days:
     - "1"
@@ -101,12 +104,12 @@ media:
 # Trail Telemetry, Elevation Smoothing & Pace Metrics
 # -----------------------------------------------------------------------------
 telemetry:
-  # Shared elevation smoothing (guarantees metric parity between export_units.py
-  # and gpx_to_excel.py)
+  # Shared elevation smoothing (guarantees metric parity across export_units.py,
+  # export_maps.py, and gpx_to_excel.py)
   ele_smooth_window: 5           # Centered rolling-average window (trackpoints)
   ele_deadband_ft: 12.0          # Hysteresis deadband (ft) to suppress GPS chatter
 
-  # Off-site PRE/POST detection (export_units.py)
+  # Off-site PRE/POST detection (export_units.py & export_maps.py)
   off_site_threshold_mi: 1.0     # Flag PRE/POST units >= this distance from GPX endpoint
 
   # Moving vs. stationary rest classification & grade filtering (gpx_to_excel.py)
@@ -142,6 +145,90 @@ contact_sheet:
   cell_img_w: 560                # Inner thumbnail width (px)
   cell_img_h: 420                # Inner thumbnail height (px; 4:3 letterboxed frame)
   jpeg_quality: 88               # JPEG quality (1-95; balances crispness & upload size)
+
+
+# -----------------------------------------------------------------------------
+# Annotated Topo Map Cards (export_maps.py)
+# -----------------------------------------------------------------------------
+maps:
+  # Subfolder inside output/<YYYY-MM-DD>/ for map cards and annotated GPX files
+  # (kept separate from _review/ so export_units.py re-runs never wipe maps,
+  # and outside DayXX_YY/ so media_metadata_tagger.py file counts stay exact).
+  output_subdir: "_maps"
+
+  # Basemap preset for 2D map cards (all free, no API keys required):
+  #   - "USGS.Hybrid"    : USGS Satellite (USGSImageryOnly) + live USGS 3DEP
+  #                        Contours & GNIS Geonames overlays (default; replaces
+  #                        USGSImageryTopo retired by USGS on Nov 16, 2026)
+  #   - "USGS.USTopo"    : Classic USGS US Topo quad maps (contours & labels)
+  #   - "USGS.USImagery" : Pure USGS satellite orthoimagery
+  #   - "Esri.Hybrid"    : Esri World Imagery + Boundaries & Places labels
+  #   - "OpenTopoMap"    : Worldwide topographic tiles (best for non-US trips)
+  # Note: Legacy "USGS.USImageryTopo" is automatically aliased to "USGS.Hybrid".
+  basemap: "USGS.Hybrid"
+
+  # Local disk cache for downloaded map tiles & overlays (listed in .gitignore)
+  tile_cache_dir: ".cache/map_tiles"
+
+  # Generate one full-day DayXX_overview_map.jpg showing all unit Start/Stop markers
+  include_day_overview: true
+
+  # Include paired full-day elevation profile strip at the bottom of every card
+  include_elevation_profile: true
+
+  # Pull polished unit titles (and Tier 2 viewing directions) from data/descriptions/
+  use_descriptions: true
+
+  # 3-Tier camera-facing direction lookup for zoomed story-unit maps:
+  #   Tier 1: Native EXIF GPSImgDirection (always checked first)
+  #   Tier 2: Explicit viewing verbs in DayXX_YY_descriptions.md (toggled below)
+  #   Tier 3: Clean numbered pin with no wedge when neither source has a bearing
+  parse_caption_directions: true
+
+  # Exclude *_GPS Status.jpg telemetry screenshots from photo pins (preserves
+  # original manifest.md #NN numbering on all remaining pins)
+  include_gps_status_pins: false
+
+  # Minimum horizontal map span (miles) on zoomed unit maps so tiles stay sharp
+  min_unit_span_mi: 0.35
+
+  # Screen-space clustering radius (pixels) grouping colocated photo pins into
+  # one compact badge (e.g., "4–7") with angularly merged FOV wedges
+  pin_cluster_px: 28
+
+  # Output card resolution (pixels), DPI, and JPEG quality (1-95)
+  width_px: 1600
+  height_px: 1200
+  dpi: 150
+  jpeg_quality: 90
+
+  # Route & marker colors (hex)
+  track_context_color: "#CBD5E1"   # Muted full-day context track on zoomed unit maps
+  track_highlight_color: "#FF6B2B" # High-contrast active story-unit track segment
+  pin_photo_color: "#2563EB"       # Numbered photo pin fill
+  pin_video_color: "#9333EA"       # Pin fill when a cluster contains an .mp4 clip
+  wedge_color: "#FACC15"           # Translucent camera-facing FOV wedge color
+
+
+# -----------------------------------------------------------------------------
+# Annotated GPX Exports for onX Backcountry (export_maps.py)
+# -----------------------------------------------------------------------------
+annotated_gpx:
+  # Set to true to export DayXX_YYYY-MM-DD_annotated.gpx on every export_maps.py
+  # run (or pass --gpx / --gpx-only anytime without changing this setting)
+  enabled: false
+
+  # Include the complete unaltered daily track as a context <trk>
+  include_full_day_track: true
+
+  # Include one sliced <trk> per active story unit (selectable & recolorable in onX)
+  include_unit_tracks: true
+
+  # Include Start/End <wpt> boundary pins (single Camp pin for stationary units)
+  include_unit_waypoints: true
+
+  # Also export one combined output/trip_annotated.gpx covering all target days
+  combine_trip_file: false
 
 
 # -----------------------------------------------------------------------------

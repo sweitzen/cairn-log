@@ -4,11 +4,12 @@ cairn-log :: Central YAML Configuration Loader & Typed Settings Schema
 
 Purpose
 -------
-Provides a single, validated configuration loader shared across all four
+Provides a single, validated configuration loader shared across all five
 ``cairn-log`` pipeline scripts:
 
 - ``check_alignment.py``
 - ``export_units.py``
+- ``export_maps.py``
 - ``gpx_to_excel.py``
 - ``media_metadata_tagger.py``
 
@@ -20,7 +21,7 @@ strongly typed ``CairnConfig`` dataclass.
 
 Precedence Order (Highest to Lowest)
 ------------------------------------
-1. Command-line flags passed to each script (e.g., ``--day``, ``--output``)
+1. Command-line flags passed to each script (e.g., ``--day``, ``--output``, ``--basemap``)
 2. Values in ``config.yml`` (or ``--config path/to/trip.yml``)
 3. Built-in defaults defined in ``DEFAULT_CONFIG`` below
 
@@ -102,6 +103,34 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "cell_img_w": 560,
         "cell_img_h": 420,
         "jpeg_quality": 88,
+    },
+    "maps": {
+        "output_subdir": "_maps",
+        "basemap": "USGS.Hybrid",
+        "tile_cache_dir": ".cache/map_tiles",
+        "include_day_overview": True,
+        "include_elevation_profile": True,
+        "use_descriptions": True,
+        "parse_caption_directions": True,
+        "include_gps_status_pins": False,
+        "min_unit_span_mi": 0.35,
+        "pin_cluster_px": 28,
+        "width_px": 1600,
+        "height_px": 1200,
+        "dpi": 150,
+        "jpeg_quality": 90,
+        "track_context_color": "#CBD5E1",
+        "track_highlight_color": "#FF6B2B",
+        "pin_photo_color": "#2563EB",
+        "pin_video_color": "#9333EA",
+        "wedge_color": "#FACC15",
+    },
+    "annotated_gpx": {
+        "enabled": False,
+        "include_full_day_track": True,
+        "include_unit_tracks": True,
+        "include_unit_waypoints": True,
+        "combine_trip_file": False,
     },
     "google_drive": {
         "default_sheet_title": None,
@@ -216,6 +245,42 @@ class ContactSheetConfig:
 
 
 @dataclass(frozen=True)
+class MapsConfig:
+    """Annotated topo map card rendering, clustering, and basemap parameters."""
+
+    output_subdir: str
+    basemap: str
+    tile_cache_dir: Path
+    include_day_overview: bool
+    include_elevation_profile: bool
+    use_descriptions: bool
+    parse_caption_directions: bool
+    include_gps_status_pins: bool
+    min_unit_span_mi: float
+    pin_cluster_px: int
+    width_px: int
+    height_px: int
+    dpi: int
+    jpeg_quality: int
+    track_context_color: str
+    track_highlight_color: str
+    pin_photo_color: str
+    pin_video_color: str
+    wedge_color: str
+
+
+@dataclass(frozen=True)
+class AnnotatedGpxConfig:
+    """Annotated GPX export controls for onX Backcountry."""
+
+    enabled: bool
+    include_full_day_track: bool
+    include_unit_tracks: bool
+    include_unit_waypoints: bool
+    combine_trip_file: bool
+
+
+@dataclass(frozen=True)
 class GoogleDriveConfig:
     """Default Google Sheet title and Drive folder settings."""
 
@@ -253,6 +318,8 @@ class CairnConfig:
     telemetry: TelemetryConfig
     story_units: StoryUnitsConfig
     contact_sheet: ContactSheetConfig
+    maps: MapsConfig
+    annotated_gpx: AnnotatedGpxConfig
     google_drive: GoogleDriveConfig
     tagging: TaggingConfig
     alignment: AlignmentConfig
@@ -388,7 +455,6 @@ def _optional_path(val: Any) -> Path | None:
     """Convert an optional config path string to a ``Path`` or ``None``."""
     s = _optional_str(val)
     return Path(s) if s is not None else None
-
 
 
 def _strip_inline_yaml_comment(raw: str) -> str:
@@ -625,6 +691,54 @@ def load_config(config_path: Path | str | None = None) -> CairnConfig:
         jpeg_quality=jpeg_q,
     )
 
+    mp_sec = merged["maps"]
+    map_w = int(mp_sec["width_px"])
+    map_h = int(mp_sec["height_px"])
+    map_dpi = int(mp_sec["dpi"])
+    map_q = int(mp_sec["jpeg_quality"])
+    min_span = float(mp_sec["min_unit_span_mi"])
+    cluster_px = int(mp_sec["pin_cluster_px"])
+    if map_w < 400 or map_h < 300:
+        raise ValueError("maps.width_px must be >= 400 and maps.height_px must be >= 300.")
+    if map_dpi < 50:
+        raise ValueError("maps.dpi must be >= 50.")
+    if not (1 <= map_q <= 95):
+        raise ValueError("maps.jpeg_quality must be between 1 and 95.")
+    if min_span <= 0:
+        raise ValueError("maps.min_unit_span_mi must be > 0.")
+    if cluster_px < 0:
+        raise ValueError("maps.pin_cluster_px must be >= 0.")
+    maps_cfg = MapsConfig(
+        output_subdir=str(mp_sec["output_subdir"] or "").strip(),
+        basemap=str(mp_sec["basemap"]).strip() or "USGS.Hybrid",
+        tile_cache_dir=Path(str(mp_sec["tile_cache_dir"])),
+        include_day_overview=bool(mp_sec["include_day_overview"]),
+        include_elevation_profile=bool(mp_sec["include_elevation_profile"]),
+        use_descriptions=bool(mp_sec["use_descriptions"]),
+        parse_caption_directions=bool(mp_sec["parse_caption_directions"]),
+        include_gps_status_pins=bool(mp_sec["include_gps_status_pins"]),
+        min_unit_span_mi=min_span,
+        pin_cluster_px=cluster_px,
+        width_px=map_w,
+        height_px=map_h,
+        dpi=map_dpi,
+        jpeg_quality=map_q,
+        track_context_color=str(mp_sec["track_context_color"]).strip(),
+        track_highlight_color=str(mp_sec["track_highlight_color"]).strip(),
+        pin_photo_color=str(mp_sec["pin_photo_color"]).strip(),
+        pin_video_color=str(mp_sec["pin_video_color"]).strip(),
+        wedge_color=str(mp_sec["wedge_color"]).strip(),
+    )
+
+    ag_sec = merged["annotated_gpx"]
+    annotated_gpx_cfg = AnnotatedGpxConfig(
+        enabled=bool(ag_sec["enabled"]),
+        include_full_day_track=bool(ag_sec["include_full_day_track"]),
+        include_unit_tracks=bool(ag_sec["include_unit_tracks"]),
+        include_unit_waypoints=bool(ag_sec["include_unit_waypoints"]),
+        combine_trip_file=bool(ag_sec["combine_trip_file"]),
+    )
+
     gd_sec = merged["google_drive"]
     drive_cfg = GoogleDriveConfig(
         default_sheet_title=_optional_str(gd_sec.get("default_sheet_title")),
@@ -654,6 +768,8 @@ def load_config(config_path: Path | str | None = None) -> CairnConfig:
         telemetry=telemetry_cfg,
         story_units=units_cfg,
         contact_sheet=sheet_cfg,
+        maps=maps_cfg,
+        annotated_gpx=annotated_gpx_cfg,
         google_drive=drive_cfg,
         tagging=tagging_cfg,
         alignment=alignment_cfg,
