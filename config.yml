@@ -170,15 +170,31 @@ maps:
   # USGS 3DEP contour detail mode (applies to USGS.Hybrid; override via --contours):
   #   - "auto"  : Index contours only on Day Overview maps, wide frames (>= 1.25 mi),
   #               and any zoomed steep-canyon map where full contours exceed
-  #               contour_max_density; delicate full contours on gentle/tight zooms
+  #               contour_max_density; full contours on gentle/tight zooms
   #   - "index" : Index contours + index labels only on every map (cleanest over cliffs)
   #   - "full"  : All USGS contours (index + intermediate) on every map
   #   - "off"   : No contour overlay (keeps satellite imagery + GNIS place labels)
   contour_mode: "auto"
 
-  # Opacity (0.0-1.0) of the USGS contour overlay over satellite imagery so
-  # terrain textures and the trail track stay vivid (GNIS labels remain at 1.0)
-  contour_opacity: 0.65
+  # Recolor USGS earth-brown contour ink client-side for crisp contrast against
+  # red-rock/desert satellite imagery (override per run via --contour-color):
+  #   - "#BAE6FD"  : Pale ice cyan (default; pops over tan/red rock without clashing
+  #                  with the orange trail, royal-blue pins, or yellow view wedges)
+  #   - "#F1F5F9"  : Cool off-white / soft cream (classic Gaia/CalTopo hybrid look)
+  #   - "original" : Keep native USGS brown contours unchanged
+  # When recoloring is active, USGS white elevation-label halos automatically
+  # convert to dark charcoal (#0F172A) for clean label legibility.
+  contour_color: "#BAE6FD"
+
+  # Add a subtle 1-pixel dark (#0F172A) casing outside contour lines so light
+  # contours remain legible across both sunlit sandstone and deep canyon shadows
+  contour_casing: true
+  contour_casing_opacity: 0.45
+
+  # Base opacity (0.0-1.0) of the USGS contour overlay (GNIS labels stay at 1.0).
+  # Density-aware scaling automatically boosts sparse gentle-bench zooms slightly
+  # and softens steep dense cliffs so flat benches never fade out.
+  contour_opacity: 0.78
 
   # Max fraction (0.01-1.0) of map pixels covered by full contours before "auto"
   # mode switches a zoomed map to Index Contours only (prevents dense cliff clutter)

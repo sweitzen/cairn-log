@@ -110,7 +110,7 @@ from pathlib import Path
 from typing import Any
 
 import gpxpy.gpx
-from PIL import ExifTags, Image
+from PIL import ExifTags, Image, ImageFilter
 
 from config import CairnConfig, DEFAULT_CONFIG_PATH, load_config
 from export_units import (
@@ -497,6 +497,104 @@ def _scale_rgba_alpha(rgba_img: Image.Image, opacity: float) -> Image.Image:
     return out
 
 
+def _parse_hex_rgb(hex_color: str) -> tuple[int, int, int]:
+    """Parse a 3- or 6-digit hex color string into an ``(R, G, B)`` tuple."""
+    s = hex_color.strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(ch * 2 for ch in s)
+    if len(s) != 6:
+        raise ValueError(f"Invalid hex color: '{hex_color}'")
+    return int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+
+
+def _compute_density_aware_contour_opacity(base_opacity: float, density: float) -> float:
+    """Adjust contour opacity smoothly from actual ink density.
+
+    Boosts sparse gentle-terrain zooms (e.g., flat benches with few lines) so
+    contours never fade into bright rock, while gently easing back over dense
+    steep canyon walls so satellite textures remain readable.
+    """
+    base = max(0.0, min(1.0, base_opacity))
+    if base <= 0.0:
+        return 0.0
+
+    sparse_hi = min(0.94, base * 1.15)
+    dense_lo = max(0.30, base * 0.75)
+
+    if density <= 0.04:
+        return sparse_hi
+    if density <= 0.10:
+        frac = (density - 0.04) / 0.06
+        return sparse_hi + frac * (base - sparse_hi)
+    if density < 0.22:
+        frac = (density - 0.10) / 0.12
+        return base + frac * (dense_lo - base)
+    return dense_lo
+
+
+def _style_contour_overlay(
+    rgba_img: Image.Image,
+    contour_color: str = "#BAE6FD",
+    opacity: float = 0.78,
+    casing: bool = True,
+    casing_opacity: float = 0.45,
+    casing_color: str = "#0F172A",
+) -> Image.Image:
+    """Recolor USGS brown contour ink, convert white label halos to dark charcoal,
+    optionally add a 1-px exterior dark casing, and apply target opacity.
+
+    Passing ``contour_color="original"`` keeps native USGS brown colors intact.
+    """
+    import numpy as np
+
+    arr = np.asarray(rgba_img.convert("RGBA"), dtype=np.float32)
+    r, g, b, a = arr[..., 0], arr[..., 1], arr[..., 2], arr[..., 3]
+
+    # Identify bright USGS white elevation-label halos via min(R, G, B)
+    # (USGS warm brown ink has low B <= ~125; white label halos have min >= ~235).
+    min_rgb = np.minimum(np.minimum(r, g), b)
+    halo_w = np.clip((min_rgb - 165.0) / 70.0, 0.0, 1.0)
+
+    recolor = bool(contour_color and contour_color.strip().lower() not in {"original", "none"})
+    if recolor:
+        tr, tg, tb = _parse_hex_rgb(contour_color)
+        hr, hg, hb = _parse_hex_rgb(casing_color)
+        new_r = tr * (1.0 - halo_w) + hr * halo_w
+        new_g = tg * (1.0 - halo_w) + hg * halo_w
+        new_b = tb * (1.0 - halo_w) + hb * halo_w
+    else:
+        new_r, new_g, new_b = r, g, b
+
+    eff_op = max(0.0, min(1.0, opacity))
+    halo_op = min(0.88, max(eff_op, 0.74)) if recolor else eff_op
+    px_op = eff_op * (1.0 - halo_w) + halo_op * halo_w
+    new_a = np.clip(a * px_op, 0.0, 255.0)
+
+    styled = Image.fromarray(
+        np.stack([new_r, new_g, new_b, new_a], axis=-1).astype(np.uint8),
+        mode="RGBA",
+    )
+
+    if not casing or casing_opacity <= 0.0:
+        return styled
+
+    # Build a crisp 1-px exterior dark casing strictly outside the contour ink so
+    # light contour lines stay pure and bright while popping over sunlit rock & shadow.
+    ink_alpha = np.clip(a * (1.0 - halo_w), 0.0, 255.0)
+    dilated = np.asarray(
+        Image.fromarray(ink_alpha.astype(np.uint8), mode="L").filter(ImageFilter.MaxFilter(3)),
+        dtype=np.float32,
+    )
+    ring_alpha = np.maximum(0.0, dilated - ink_alpha)
+    c_op = max(0.0, min(1.0, casing_opacity)) * min(1.0, eff_op / 0.75)
+    ring_u8 = np.clip(ring_alpha * c_op, 0.0, 255.0).astype(np.uint8)
+
+    cr, cg, cb = _parse_hex_rgb(casing_color)
+    casing_img = Image.new("RGBA", rgba_img.size, (cr, cg, cb, 255))
+    casing_img.putalpha(Image.fromarray(ring_u8, mode="L"))
+    return Image.alpha_composite(casing_img, styled)
+
+
 def _fetch_cached_arcgis_export_overlay(
     export_url: str,
     layer_slug: str,
@@ -564,14 +662,18 @@ def fetch_basemap_image(
     offline: bool = False,
     is_overview: bool = False,
     contour_mode: str = "auto",
-    contour_opacity: float = 0.65,
+    contour_color: str = "#BAE6FD",
+    contour_casing: bool = True,
+    contour_casing_opacity: float = 0.45,
+    contour_opacity: float = 0.78,
     contour_max_density: float = 0.12,
 ) -> tuple[Image.Image, bool]:
     """Fetch, composite, and crop a basemap image exactly aligned to ``bounds``.
 
     For USGS contour overlays, honors ``contour_mode`` (``auto``, ``index``,
-    ``full``, ``off``) and ``contour_opacity`` so steep canyon walls never
-    obscure the underlying satellite imagery.
+    ``full``, ``off``), client-side ``contour_color`` recoloring, 1-px dark
+    casing, and density-aware ``contour_opacity`` so contours stay legible over
+    both sunlit desert benches and steep canyon walls.
 
     Returns:
         Tuple ``(rgb_image, had_tiles)`` where ``rgb_image`` is cropped and
@@ -634,6 +736,7 @@ def fetch_basemap_image(
                     contour_mode == "index"
                     or (contour_mode == "auto" and (is_overview or ground_width_mi >= 1.25))
                 )
+                fell_back_offline = False
                 if use_index_only:
                     ov_img = _fetch_cached_arcgis_export_overlay(
                         ov_url,
@@ -645,7 +748,6 @@ def fetch_basemap_image(
                         offline=offline,
                         layers_param=USGS_CONTOUR_INDEX_LAYERS,
                     )
-                    eff_opacity = contour_opacity
                 else:
                     ov_img = _fetch_cached_arcgis_export_overlay(
                         ov_url,
@@ -656,7 +758,6 @@ def fetch_basemap_image(
                         cache_dir,
                         offline=offline,
                     )
-                    eff_opacity = contour_opacity * 0.85
                     if (
                         contour_mode == "auto"
                         and ov_img is not None
@@ -674,9 +775,24 @@ def fetch_basemap_image(
                         )
                         if idx_img is not None:
                             ov_img = idx_img
-                            eff_opacity = contour_opacity
                         else:
-                            eff_opacity = min(eff_opacity, 0.38)
+                            fell_back_offline = True
+
+                if ov_img is not None:
+                    if ov_img.size != cropped.size:
+                        ov_img = ov_img.resize(cropped.size, Image.Resampling.LANCZOS)
+                    density = _measure_overlay_density(ov_img)
+                    eff_opacity = _compute_density_aware_contour_opacity(contour_opacity, density)
+                    if fell_back_offline:
+                        eff_opacity = min(eff_opacity, 0.45)
+                    ov_img = _style_contour_overlay(
+                        ov_img,
+                        contour_color=contour_color,
+                        opacity=eff_opacity,
+                        casing=contour_casing,
+                        casing_opacity=contour_casing_opacity,
+                    )
+                    cropped = Image.alpha_composite(cropped, ov_img)
             else:
                 ov_img = _fetch_cached_arcgis_export_overlay(
                     ov_url,
@@ -687,13 +803,12 @@ def fetch_basemap_image(
                     cache_dir,
                     offline=offline,
                 )
-
-            if ov_img is not None:
-                if ov_img.size != cropped.size:
-                    ov_img = ov_img.resize(cropped.size, Image.Resampling.LANCZOS)
-                if eff_opacity < 0.999:
-                    ov_img = _scale_rgba_alpha(ov_img, eff_opacity)
-                cropped = Image.alpha_composite(cropped, ov_img)
+                if ov_img is not None:
+                    if ov_img.size != cropped.size:
+                        ov_img = ov_img.resize(cropped.size, Image.Resampling.LANCZOS)
+                    if eff_opacity < 0.999:
+                        ov_img = _scale_rgba_alpha(ov_img, eff_opacity)
+                    cropped = Image.alpha_composite(cropped, ov_img)
 
     return cropped.convert("RGB"), (loaded > 0)
 
@@ -1637,6 +1752,9 @@ def render_day_overview_map(
         offline=offline,
         is_overview=True,
         contour_mode=mp.contour_mode,
+        contour_color=mp.contour_color,
+        contour_casing=mp.contour_casing,
+        contour_casing_opacity=mp.contour_casing_opacity,
         contour_opacity=mp.contour_opacity,
         contour_max_density=mp.contour_max_density,
     )
@@ -2039,6 +2157,9 @@ def render_unit_map(
         offline=offline,
         is_overview=False,
         contour_mode=mp.contour_mode,
+        contour_color=mp.contour_color,
+        contour_casing=mp.contour_casing,
+        contour_casing_opacity=mp.contour_casing_opacity,
         contour_opacity=mp.contour_opacity,
         contour_max_density=mp.contour_max_density,
     )
@@ -2459,6 +2580,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Override maps.contour_mode for USGS.Hybrid (auto, index, full, off).",
     )
+    parser.add_argument(
+        "--contour-color",
+        type=str,
+        default=None,
+        help="Override maps.contour_color (e.g., '#BAE6FD', '#F1F5F9', or 'original').",
+    )
 
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument(
@@ -2521,7 +2648,7 @@ def main() -> int:
     do_combine_gpx = False if args.maps_only else (args.combine_gpx or (do_gpx and cfg.annotated_gpx.combine_trip_file))
     do_overview = False if (args.no_overview or args.unit) else cfg.maps.include_day_overview
 
-    if args.no_elevation or args.no_directions or args.contours is not None:
+    if args.no_elevation or args.no_directions or args.contours is not None or args.contour_color is not None:
         # Build a lightweight copy of cfg.maps with CLI toggles applied
         from dataclasses import replace
 
@@ -2530,6 +2657,7 @@ def main() -> int:
             maps=replace(
                 cfg.maps,
                 contour_mode=args.contours if args.contours is not None else cfg.maps.contour_mode,
+                contour_color=args.contour_color if args.contour_color is not None else cfg.maps.contour_color,
                 include_elevation_profile=False if args.no_elevation else cfg.maps.include_elevation_profile,
                 parse_caption_directions=False if args.no_directions else cfg.maps.parse_caption_directions,
             ),
