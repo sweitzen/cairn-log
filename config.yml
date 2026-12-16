@@ -157,15 +157,23 @@ maps:
   output_subdir: "_maps"
 
   # Basemap preset for 2D map cards (all free, no API keys required):
-  #   - "USGS.Hybrid"    : USGS Satellite (USGSImageryOnly) + live USGS 3DEP
-  #                        Contours & GNIS Geonames overlays (default; replaces
-  #                        USGSImageryTopo retired by USGS on Nov 16, 2026)
-  #   - "USGS.USTopo"    : Classic USGS US Topo quad maps (contours & labels)
-  #   - "USGS.USImagery" : Pure USGS satellite orthoimagery
-  #   - "Esri.Hybrid"    : Esri World Imagery + Boundaries & Places labels
-  #   - "OpenTopoMap"    : Worldwide topographic tiles (best for non-US trips)
+  #   - "Esri.TopoHybrid" : High-res Esri World Imagery (up to z18) + pale ice cyan
+  #                         USGS 3DEP Contours + Esri reference labels + vector
+  #                         USGS GNIS feature names (default; sharpest zoomed views)
+  #   - "USGS.Hybrid"     : USGS Satellite (USGSImageryOnly, up to z16) + live
+  #                         USGS 3DEP Contours + vector GNIS feature names
+  #   - "USGS.USTopo"     : Classic USGS US Topo quad maps (contours & labels)
+  #   - "USGS.USImagery"  : Pure USGS satellite orthoimagery
+  #   - "Esri.Hybrid"     : Esri World Imagery + Boundaries & Places labels (no contours)
+  #   - "OpenTopoMap"     : Worldwide topographic tiles (best for non-US trips)
   # Note: Legacy "USGS.USImageryTopo" is automatically aliased to "USGS.Hybrid".
-  basemap: "USGS.Hybrid"
+  basemap: "Esri.TopoHybrid"
+
+  # Query USGS GNIS vector feature names (buttes, points, temples, springs,
+  # rapids, basins, creeks, historic camps) and render them with crisp dark-haloed
+  # typography deconflicted against photo badges and HUD elements (US trips;
+  # cached locally in .cache/map_tiles/gnis/; disable per run with --no-features)
+  show_gnis_features: true
 
   # USGS 3DEP contour detail mode (applies to USGS.Hybrid; override via --contours):
   #   - "auto"  : Index contours only on Day Overview maps, wide frames (>= 1.25 mi),

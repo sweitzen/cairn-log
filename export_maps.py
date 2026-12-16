@@ -96,6 +96,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import io
+import json
 import math
 import re
 import sys
@@ -156,7 +157,33 @@ class BasemapPreset:
     overlay_export_urls: tuple[tuple[str, str], ...] = ()
 
 
+# USGS GNIS ArcGIS REST query endpoint for prominent vector feature names
+USGS_GNIS_QUERY_BASE = "https://carto.nationalmap.gov/arcgis/rest/services/geonames/MapServer"
+# GNIS layers: 5=Landforms, 7=Other Hydrographic (Springs/Rapids/Falls), 6=Streams (Mouth), 12=Historical Cultural
+USGS_GNIS_QUERY_LAYERS: tuple[tuple[int, str], ...] = (
+    (5, "landforms"),
+    (7, "hydro"),
+    (6, "streams"),
+    (12, "historical"),
+)
+
 BASEMAP_PRESETS: dict[str, BasemapPreset] = {
+    "Esri.TopoHybrid": BasemapPreset(
+        name="Esri.TopoHybrid",
+        slug="esri_world_imagery",
+        base_url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+        max_zoom=18,
+        attribution="Basemap: Esri World Imagery + USGS 3DEP Contours & GNIS",
+        overlay_xyz_urls=(
+            (
+                "esri_ref_labels",
+                "https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
+            ),
+        ),
+        overlay_export_urls=(
+            ("usgs_contours", "https://carto.nationalmap.gov/arcgis/rest/services/contours/MapServer/export"),
+        ),
+    ),
     "USGS.Hybrid": BasemapPreset(
         name="USGS.Hybrid",
         slug="usgs_imagery_only",
@@ -165,7 +192,6 @@ BASEMAP_PRESETS: dict[str, BasemapPreset] = {
         attribution="Basemap: USGS National Map (Imagery + 3DEP Contours & GNIS)",
         overlay_export_urls=(
             ("usgs_contours", "https://carto.nationalmap.gov/arcgis/rest/services/contours/MapServer/export"),
-            ("usgs_geonames", "https://carto.nationalmap.gov/arcgis/rest/services/geonames/MapServer/export"),
         ),
     ),
     "USGS.USTopo": BasemapPreset(
@@ -206,6 +232,8 @@ BASEMAP_PRESETS: dict[str, BasemapPreset] = {
 
 # Friendly aliases (including retired USGS.USImageryTopo -> live USGS.Hybrid)
 BASEMAP_ALIASES: dict[str, str] = {
+    "esri.topohybrid": "Esri.TopoHybrid",
+    "esri.topo": "Esri.TopoHybrid",
     "usgs.usimagerytopo": "USGS.Hybrid",
     "usgs.imagerytopo": "USGS.Hybrid",
     "usgs.hybrid": "USGS.Hybrid",
@@ -811,6 +839,178 @@ def fetch_basemap_image(
                     cropped = Image.alpha_composite(cropped, ov_img)
 
     return cropped.convert("RGB"), (loaded > 0)
+
+
+
+
+# =============================================================================
+# Prominent Geographic Feature Labels (USGS GNIS Vector Query + Caching)
+# =============================================================================
+
+# Prominence rank (lower = higher priority) and visual category by GNIS feature class
+GNIS_CLASS_PRIORITY: dict[str, tuple[int, str]] = {
+    # Peaks, buttes, temples, points, cliffs, arches, saddles
+    "summit": (1, "peak"),
+    "pillar": (1, "peak"),
+    "arch": (1, "peak"),
+    "cape": (1, "peak"),
+    "cliff": (1, "peak"),
+    "gap": (1, "peak"),
+    "crater": (1, "peak"),
+    # Springs, rapids, falls, water landmarks
+    "spring": (2, "water"),
+    "rapids": (2, "water"),
+    "falls": (2, "water"),
+    "lake": (2, "water"),
+    "reservoir": (2, "water"),
+    "bend": (2, "water"),
+    "bar": (3, "water"),
+    "stream": (3, "stream"),
+    # Valleys, canyons, basins, ridges, benches
+    "ridge": (2, "landform"),
+    "bench": (2, "landform"),
+    "basin": (2, "landform"),
+    "valley": (3, "landform"),
+    "range": (3, "landform"),
+    "flat": (3, "landform"),
+    "slope": (3, "landform"),
+    "area": (3, "landform"),
+    # Trails, camps, historic cultural sites
+    "trail": (2, "cultural"),
+    "locale": (3, "cultural"),
+    "park": (3, "cultural"),
+    "mine": (4, "cultural"),
+    "building": (4, "cultural"),
+    "populated place": (4, "cultural"),
+}
+
+# Skip noisy non-backcountry GNIS classes (e.g., cemeteries, churches, gauges)
+GNIS_IGNORED_CLASSES: frozenset[str] = frozenset({
+    "cemetery", "church", "school", "post office", "hospital", "tower", "well", "oilfield", "civil",
+})
+
+
+def _clean_gnis_feature_name(raw_name: str) -> str:
+    """Shorten verbose GNIS suffixes like ``'(historical)'`` for compact map labels."""
+    name = raw_name.strip()
+    name = re.sub(r"\s*\(historical\)\s*$", " (Hist.)", name, flags=re.IGNORECASE)
+    return name
+
+
+def _query_cached_gnis_layer(
+    layer_id: int,
+    layer_tag: str,
+    bounds: tuple[float, float, float, float],
+    cache_dir: Path,
+    offline: bool = False,
+) -> list[dict]:
+    """Query one USGS GNIS MapServer layer inside ``bounds`` (cached as JSON on disk)."""
+    xmin, xmax, ymin, ymax = bounds
+    # Quantize bounds to 50 m so slight layout tweaks reuse the same JSON cache
+    q_box = (
+        math.floor(xmin / 50.0) * 50.0,
+        math.floor(ymin / 50.0) * 50.0,
+        math.ceil(xmax / 50.0) * 50.0,
+        math.ceil(ymax / 50.0) * 50.0,
+    )
+    key_str = f"gnis_{layer_id}|{q_box[0]:.0f},{q_box[1]:.0f},{q_box[2]:.0f},{q_box[3]:.0f}"
+    digest = hashlib.sha1(key_str.encode("utf-8")).hexdigest()[:16]
+    cache_path = cache_dir / "gnis" / f"L{layer_id}_{layer_tag}" / f"{digest}.json"
+
+    data: dict[str, Any] | None = None
+    if cache_path.is_file():
+        try:
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+        except Exception:
+            data = None
+
+    if data is None:
+        if offline:
+            return []
+        params = urllib.parse.urlencode(
+            {
+                "where": "1=1",
+                "geometry": f"{q_box[0]:.1f},{q_box[1]:.1f},{q_box[2]:.1f},{q_box[3]:.1f}",
+                "geometryType": "esriGeometryEnvelope",
+                "inSR": "3857",
+                "spatialRel": "esriSpatialRelIntersects",
+                "outFields": "gaz_name,gaz_featureclass",
+                "returnGeometry": "true",
+                "outSR": "4326",
+                "resultRecordCount": "100",
+                "f": "json",
+            }
+        )
+        raw = _download_bytes(f"{USGS_GNIS_QUERY_BASE}/{layer_id}/query?{params}", timeout_sec=12.0, retries=1)
+        if not raw:
+            return []
+        try:
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+            if isinstance(data, dict) and "features" in data:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                cache_path.write_text(json.dumps(data), encoding="utf-8")
+            else:
+                return []
+        except Exception:
+            return []
+
+    out: list[dict] = []
+    for feat in data.get("features") or []:
+        attrs = feat.get("attributes") or {}
+        geom = feat.get("geometry") or {}
+        raw_name = str(attrs.get("gaz_name") or "").strip()
+        fclass = str(attrs.get("gaz_featureclass") or "").strip().lower()
+        lon = geom.get("x")
+        lat = geom.get("y")
+        if not raw_name or lon is None or lat is None:
+            continue
+        if fclass in GNIS_IGNORED_CLASSES:
+            continue
+        prio, category = GNIS_CLASS_PRIORITY.get(fclass, (3, "landform"))
+        if layer_id == 12:
+            prio = max(prio, 3)
+            category = "cultural"
+        out.append(
+            {
+                "name": _clean_gnis_feature_name(raw_name),
+                "lat": float(lat),
+                "lon": float(lon),
+                "feature_class": fclass,
+                "category": category,
+                "priority": prio,
+                "source": "gnis",
+            }
+        )
+    return out
+
+
+def fetch_gnis_features(
+    bounds: tuple[float, float, float, float],
+    cache_dir: Path,
+    offline: bool = False,
+) -> list[dict]:
+    """Fetch and deduplicate prominent USGS GNIS geographic features within ``bounds``."""
+    all_feats: list[dict] = []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [
+            pool.submit(_query_cached_gnis_layer, lid, ltag, bounds, cache_dir, offline)
+            for lid, ltag in USGS_GNIS_QUERY_LAYERS
+        ]
+        for fut in as_completed(futs):
+            try:
+                all_feats.extend(fut.result())
+            except Exception:
+                continue
+
+    # Deduplicate by lowercased feature name, keeping highest priority (lowest rank)
+    best_by_name: dict[str, dict] = {}
+    for f in all_feats:
+        key = f["name"].lower()
+        prev = best_by_name.get(key)
+        if prev is None or f["priority"] < prev["priority"]:
+            best_by_name[key] = f
+
+    return sorted(best_by_name.values(), key=lambda x: (x["priority"], x["name"].lower()))
 
 
 # =============================================================================
@@ -1490,49 +1690,169 @@ def _draw_named_waypoints(
     ax: Any,
     waypoints: list[dict],
     bounds: tuple[float, float, float, float],
+    panel_w_px: int = 1450,
+    panel_h_px: int = 800,
+    gnis_features: list[dict] | None = None,
+    avoid_boxes_px: list[tuple[float, float, float, float]] | None = None,
+    max_labels: int = 14,
 ) -> None:
-    """Plot subtle named landmark triangles inside the visible map extent."""
+    """Plot prominent user waypoints and USGS GNIS geographic feature names with collision avoidance.
+
+    User waypoints (``data/waypoints.csv`` and GPX ``<wpt>``) always take top
+    priority, followed by GNIS summits/buttes/points, springs/rapids/falls,
+    valleys/basins/ridges, and historic camps. Every label avoids overlapping
+    HUD corners, Start/Stop dots, placed photo pin badges, and other labels.
+    """
     import matplotlib.patheffects as pe
 
     xmin, xmax, ymin, ymax = bounds
-    pad_x = (xmax - xmin) * 0.04
-    pad_y = (ymax - ymin) * 0.05
-    seen: set[str] = set()
-    plotted_px: list[tuple[float, float]] = []
+    span_x = max(1e-6, xmax - xmin)
+    span_y = max(1e-6, ymax - ymin)
 
+    # Combine user waypoints (priority 0) with GNIS features (priority 1..4)
+    candidates: list[dict] = []
     for w in waypoints:
-        name = w.get("name", "").strip()
-        if not name or name.lower() in seen:
-            continue
-        mx, my = lonlat_to_mercator(w["lon"], w["lat"])
-        if not (xmin + pad_x <= mx <= xmax - pad_x and ymin + pad_y <= my <= ymax - pad_y):
-            continue
-        # Avoid stacking overlapping waypoint labels
-        if any(abs(mx - ox) < (xmax - xmin) * 0.08 and abs(my - oy) < (ymax - ymin) * 0.045 for ox, oy in plotted_px):
-            continue
-        seen.add(name.lower())
-        plotted_px.append((mx, my))
+        name = str(w.get("name") or "").strip()
+        if name:
+            candidates.append(
+                {
+                    "name": name,
+                    "lat": w["lat"],
+                    "lon": w["lon"],
+                    "category": "waypoint",
+                    "priority": 0,
+                }
+            )
+    for gf in (gnis_features or []):
+        candidates.append(gf)
 
-        ax.scatter(
-            [mx],
-            [my],
-            marker="^",
-            s=36,
-            facecolor="#F8FAFC",
-            edgecolor="#0F172A",
-            linewidth=1.0,
-            zorder=11,
-        )
+    candidates.sort(key=lambda item: (item["priority"], item["name"].lower()))
+
+    # Protect HUD corners + any caller-supplied photo-badge/endpoint boxes
+    occupied: list[tuple[float, float, float, float]] = [
+        (0.0, panel_h_px - 92.0, min(panel_w_px * 0.30, 350.0), float(panel_h_px)),
+        (panel_w_px - 102.0, 0.0, float(panel_w_px), 112.0),
+        (panel_w_px - 440.0, panel_h_px - 36.0, float(panel_w_px), float(panel_h_px)),
+    ]
+    if avoid_boxes_px:
+        occupied.extend(avoid_boxes_px)
+
+    margin_x = 18.0
+    margin_y = 14.0
+    seen: set[str] = set()
+    placed_count = 0
+
+    for feat in candidates:
+        if placed_count >= max_labels:
+            break
+        name = feat["name"]
+        key = name.lower()
+        if key in seen:
+            continue
+
+        mx, my = lonlat_to_mercator(feat["lon"], feat["lat"])
+        if not (xmin <= mx <= xmax and ymin <= my <= ymax):
+            continue
+
+        px = (mx - xmin) / span_x * panel_w_px
+        py = (ymax - my) / span_y * panel_h_px
+        if not (margin_x <= px <= panel_w_px - margin_x and margin_y <= py <= panel_h_px - margin_y):
+            continue
+
+        cat = feat.get("category", "landform")
+        is_water = cat in {"water", "stream"}
+        has_marker = cat in {"waypoint", "peak", "water", "cultural"}
+        font_sz = 8.4 if cat in {"waypoint", "peak"} else 7.8
+        est_hw = max(24.0, len(name) * (font_sz * 0.40) + 6.0)
+        est_hh = font_sz * 0.85 + 3.0
+
+        # Candidate label anchor offsets in screen pixels (dx, dy, ha, va)
+        if has_marker:
+            offsets = [
+                (0.0, -(est_hh + 7.0), "center", "bottom"),
+                (0.0, +(est_hh + 7.0), "center", "top"),
+                (+(est_hw + 9.0), 0.0, "left", "center"),
+                (-(est_hw + 9.0), 0.0, "right", "center"),
+            ]
+        else:
+            offsets = [
+                (0.0, 0.0, "center", "center"),
+                (0.0, -(est_hh + 6.0), "center", "bottom"),
+                (0.0, +(est_hh + 6.0), "center", "top"),
+            ]
+
+        chosen = None
+        for dx, dy, ha, va in offsets:
+            lx = px + dx
+            ly = py + dy
+            if ha == "left":
+                bx0, bx1 = lx, lx + 2.0 * est_hw
+            elif ha == "right":
+                bx0, bx1 = lx - 2.0 * est_hw, lx
+            else:
+                bx0, bx1 = lx - est_hw, lx + est_hw
+
+            if va == "bottom":
+                by0, by1 = ly - 2.0 * est_hh, ly
+            elif va == "top":
+                by0, by1 = ly, ly + 2.0 * est_hh
+            else:
+                by0, by1 = ly - est_hh, ly + est_hh
+
+            box = (bx0, by0, bx1, by1)
+            if bx0 < margin_x or bx1 > panel_w_px - margin_x or by0 < margin_y or by1 > panel_h_px - margin_y:
+                continue
+            if any(_boxes_overlap(box, ob, pad=4.0) for ob in occupied):
+                continue
+            chosen = (lx, ly, ha, va, box)
+            break
+
+        if chosen is None:
+            continue
+
+        lx, ly, ha, va, box = chosen
+        seen.add(key)
+        occupied.append(box)
+        if has_marker:
+            occupied.append((px - 7.0, py - 7.0, px + 7.0, py + 7.0))
+        placed_count += 1
+
+        # Project text pixel position back into Web Mercator data coordinates
+        text_mx = xmin + (lx / panel_w_px) * span_x
+        text_my = ymax - (ly / panel_h_px) * span_y
+
+        if cat == "waypoint":
+            ax.scatter([mx], [my], marker="^", s=44, facecolor="#F8FAFC", edgecolor="#0F172A", linewidth=1.1, zorder=11)
+            txt_color = "#FFFFFF"
+            font_style = "normal"
+        elif cat == "peak":
+            ax.scatter([mx], [my], marker="^", s=38, facecolor="#FEF08A", edgecolor="#0F172A", linewidth=1.1, zorder=11)
+            txt_color = "#F8FAFC"
+            font_style = "normal"
+        elif is_water:
+            if cat == "water":
+                ax.scatter([mx], [my], marker="o", s=26, facecolor="#38BDF8", edgecolor="#0F172A", linewidth=1.0, zorder=11)
+            txt_color = "#7DD3FC"
+            font_style = "italic"
+        elif cat == "cultural":
+            ax.scatter([mx], [my], marker="D", s=26, facecolor="#FDE68A", edgecolor="#0F172A", linewidth=1.0, zorder=11)
+            txt_color = "#FEF3C7"
+            font_style = "normal"
+        else:
+            txt_color = "#F1F5F9"
+            font_style = "italic"
+
         ax.text(
-            mx,
-            my + (ymax - ymin) * 0.013,
+            text_mx,
+            text_my,
             name,
-            color="#F8FAFC",
-            fontsize=7.2,
+            color=txt_color,
+            fontsize=font_sz,
             fontweight="bold",
-            ha="center",
-            va="bottom",
-            path_effects=[pe.withStroke(linewidth=2.4, foreground="#0F172A")],
+            fontstyle=font_style,
+            ha=ha,
+            va=va,
+            path_effects=[pe.withStroke(linewidth=3.0, foreground="#0F172A")],
             zorder=12,
         )
 
@@ -1832,7 +2152,22 @@ def render_day_overview_map(
     ax_map.scatter([tx[0]], [ty[0]], s=90, facecolor=START_PIN_HEX, edgecolor="#FFFFFF", linewidth=1.8, zorder=19)
     ax_map.scatter([tx[-1]], [ty[-1]], s=90, facecolor=END_PIN_HEX, edgecolor="#FFFFFF", linewidth=1.8, zorder=19)
 
-    _draw_named_waypoints(ax_map, waypoints, bounds)
+    gnis_feats = fetch_gnis_features(bounds, mp.tile_cache_dir, offline=offline) if mp.show_gnis_features else []
+    ov_avoid: list[tuple[float, float, float, float]] = [
+        ((ax0 - xmin) / span_x * panel_w_px - 18.0, (ymax - ay0) / span_y * panel_h_px - 18.0,
+         (ax0 - xmin) / span_x * panel_w_px + 18.0, (ymax - ay0) / span_y * panel_h_px + 18.0)
+        for ax0, ay0 in label_anchors
+    ]
+    _draw_named_waypoints(
+        ax_map,
+        waypoints,
+        bounds,
+        panel_w_px=panel_w_px,
+        panel_h_px=panel_h_px,
+        gnis_features=gnis_feats,
+        avoid_boxes_px=ov_avoid,
+        max_labels=16,
+    )
     _draw_scale_bar_and_north_arrow(ax_map, bounds, preset.attribution)
 
     ax_map.set_xlim(xmin, xmax)
@@ -2300,7 +2635,29 @@ def render_unit_map(
             zorder=20,
         )
 
-    _draw_named_waypoints(ax_map, waypoints, bounds)
+    gnis_feats = fetch_gnis_features(bounds, mp.tile_cache_dir, offline=offline) if mp.show_gnis_features else []
+    unit_avoid: list[tuple[float, float, float, float]] = []
+    if start_px is not None:
+        unit_avoid.append((start_px[0] - 15.0, start_px[1] - 15.0, start_px[0] + 15.0, start_px[1] + 15.0))
+    if end_px is not None:
+        unit_avoid.append((end_px[0] - 15.0, end_px[1] - 15.0, end_px[0] + 15.0, end_px[1] + 15.0))
+    for cl, (bx, by, _disp, _on_ep) in zip(clusters, badge_placements):
+        unit_avoid.append((cl.px - 12.0, cl.py - 12.0, cl.px + 12.0, cl.py + 12.0))
+        bpx = (bx - xmin) / span_x * panel_w_px
+        bpy = (ymax - by) / span_y * panel_h_px
+        lbl_i = cl.label
+        hw_i, hh_i = _estimate_badge_half_size_px(lbl_i, len(cl.indices) == 1 and len(lbl_i) <= 2)
+        unit_avoid.append((bpx - hw_i - 4.0, bpy - hh_i - 4.0, bpx + hw_i + 4.0, bpy + hh_i + 4.0))
+    _draw_named_waypoints(
+        ax_map,
+        waypoints,
+        bounds,
+        panel_w_px=panel_w_px,
+        panel_h_px=panel_h_px,
+        gnis_features=gnis_feats,
+        avoid_boxes_px=unit_avoid,
+        max_labels=10,
+    )
     _draw_scale_bar_and_north_arrow(ax_map, bounds, preset.attribution)
 
     ax_map.set_xlim(xmin, xmax)
@@ -2625,6 +2982,11 @@ def parse_args() -> argparse.Namespace:
         help="Disable Tier 2 caption-parsed camera directions (keep Tier 1 EXIF only).",
     )
     parser.add_argument(
+        "--no-features",
+        action="store_true",
+        help="Disable USGS GNIS geographic feature name labels (keep data/waypoints.csv only).",
+    )
+    parser.add_argument(
         "--offline",
         action="store_true",
         help="Use cached tiles only (never attempt network tile/overlay downloads).",
@@ -2648,7 +3010,7 @@ def main() -> int:
     do_combine_gpx = False if args.maps_only else (args.combine_gpx or (do_gpx and cfg.annotated_gpx.combine_trip_file))
     do_overview = False if (args.no_overview or args.unit) else cfg.maps.include_day_overview
 
-    if args.no_elevation or args.no_directions or args.contours is not None or args.contour_color is not None:
+    if args.no_elevation or args.no_directions or args.no_features or args.contours is not None or args.contour_color is not None:
         # Build a lightweight copy of cfg.maps with CLI toggles applied
         from dataclasses import replace
 
@@ -2656,6 +3018,7 @@ def main() -> int:
             cfg,
             maps=replace(
                 cfg.maps,
+                show_gnis_features=False if args.no_features else cfg.maps.show_gnis_features,
                 contour_mode=args.contours if args.contours is not None else cfg.maps.contour_mode,
                 contour_color=args.contour_color if args.contour_color is not None else cfg.maps.contour_color,
                 include_elevation_profile=False if args.no_elevation else cfg.maps.include_elevation_profile,

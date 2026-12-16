@@ -155,7 +155,7 @@ If `config.yml` is omitted or only defines the keys you want to override, `confi
 | **`telemetry`** | `ele_smooth_window`, `ele_deadband_ft`, `off_site_threshold_mi`, `moving_min_speed_mph`, `max_moving_gap_sec`, `min_grade_step_ft`, `max_abs_grade_pct` | `5`, `12.0`, `1.0`, `0.25`, `300.0`, `15.0`, `100.0` | `export_units.py`, `export_maps.py`, `gpx_to_excel.py` |
 | **`story_units`** | `max_items_per_unit`, `min_unit_size`, `large_gap_min_unit_size`, `large_gap_min`, `large_gap_mi`, `unit_base_cost`, `phase_change_bonus`, `large_gap_bonus` | `24`, `6`, `3`, `90.0`, `5.0`, `10.5`, `6.0`, `14.0` | `export_units.py`, `export_maps.py` |
 | **`contact_sheet`** | `enabled`, `cols`, `cell_img_w`, `cell_img_h`, `jpeg_quality` | `false`, `4`, `560`, `420`, `88` | `export_units.py` |
-| **`maps`** | `output_subdir`, `basemap`, `contour_mode`, `contour_color`, `contour_casing`, `contour_casing_opacity`, `contour_opacity`, `contour_max_density`, `tile_cache_dir`, `include_day_overview`, `include_elevation_profile`, `use_descriptions`, `parse_caption_directions`, `include_gps_status_pins`, `min_unit_span_mi`, `pin_cluster_px`, `width_px`, `height_px`, `dpi`, `jpeg_quality`, colors | `"_maps"`, `"USGS.Hybrid"`, `"auto"`, `"#BAE6FD"`, `true`, `0.45`, `0.78`, `0.12`, `".cache/map_tiles"`, `true`, `true`, `true`, `true`, `false`, `0.35`, `28`, `1600x1200`, `150`, `90` | `export_maps.py` |
+| **`maps`** | `output_subdir`, `basemap`, `show_gnis_features`, `contour_mode`, `contour_color`, `contour_casing`, `contour_casing_opacity`, `contour_opacity`, `contour_max_density`, `tile_cache_dir`, `include_day_overview`, `include_elevation_profile`, `use_descriptions`, `parse_caption_directions`, `include_gps_status_pins`, `min_unit_span_mi`, `pin_cluster_px`, `width_px`, `height_px`, `dpi`, `jpeg_quality`, colors | `"_maps"`, `"Esri.TopoHybrid"`, `true`, `"auto"`, `"#BAE6FD"`, `true`, `0.45`, `0.78`, `0.12`, `".cache/map_tiles"`, `true`, `true`, `true`, `true`, `false`, `0.35`, `28`, `1600x1200`, `150`, `90` | `export_maps.py` |
 | **`annotated_gpx`** | `enabled`, `include_full_day_track`, `include_unit_tracks`, `include_unit_waypoints`, `combine_trip_file` | `false`, `true`, `true`, `true`, `false` | `export_maps.py` |
 | **`google_drive`** | `default_sheet_title`, `default_drive_folder` | `null`, `null` | `gpx_to_excel.py` |
 | **`tagging`** | `sync_to_review`, `google_photos_warn_chars`, `iptc_max_bytes`, `instagram_story_max_chars` | `true`, `1000`, `2000`, `2200` | `media_metadata_tagger.py` |
@@ -265,7 +265,7 @@ Additional CLI flags: `--config`, `--descriptions-dir`, `--output-dir`, and `--e
 # Preview planned overview maps, zoomed unit maps, pin counts, and GPX exports
 python export_maps.py --day 1 --gpx --dry-run
 
-# Render Day 1 overview map + zoomed story-unit map cards (USGS Satellite + Topo Hybrid)
+# Render Day 1 overview map + zoomed story-unit map cards (Esri Satellite + USGS Contours & GNIS)
 python export_maps.py --day 1
 
 # Render map cards AND per-day annotated GPX files for Days 1–4
@@ -284,7 +284,7 @@ python export_maps.py --unit Day01_01 Day01_03 --basemap USGS.USTopo
 python export_maps.py --day 1 --offline
 ```
 
-Additional CLI flags: `--config`, `--contours {auto,index,full,off}`, `--contour-color <hex|original>`, `--maps-only`, `--no-overview`, `--no-elevation`, and `--no-directions`.
+Additional CLI flags: `--config`, `--contours {auto,index,full,off}`, `--contour-color <hex|original>`, `--no-features`, `--maps-only`, `--no-overview`, `--no-elevation`, and `--no-directions`.
 
 ---
 
@@ -355,8 +355,9 @@ All review artifacts for a day are collected in `output/<YYYY-MM-DD>/_review/`:
 Reuses `export_units.build_trip_plan()` and `media_metadata_tagger.parse_description_file()` to render social-ready 2D maps and onX Backcountry GPX files into `output/<YYYY-MM-DD>/_maps/`—safely isolated from `_review/` and `DayXX_YY/`.
 
 #### 1. Live Basemap Presets & Disk Caching (No API Keys, No GDAL)
-- **`USGS.Hybrid` *(default; also aliased as `USGS.USImageryTopo`)*:** Because USGS retired its pre-flattened `USGSImageryTopo` endpoint on November 16, 2026, `USGS.Hybrid` composites USGS's active `USGSImageryOnly` satellite tiles with transparent PNG32 overlays from USGS 3DEP `contours` and GNIS `geonames` MapServers—recreating the classic USGS Satellite + Topo Hybrid look automatically. Under `maps.contour_mode: "auto"` (default), Day Overview maps, wide frames (`≥ 1.25 mi`), and steep canyon zoomed maps whose full contours exceed `contour_max_density` automatically switch to USGS **Index Contours + Index Labels only** so dense cliff-band lines never obscure the satellite imagery underneath. Client-side contour styling recolors USGS's earth-brown lines to pale ice cyan (`maps.contour_color: "#BAE6FD"`), converts white elevation-label halos to dark charcoal (`#0F172A`), adds a subtle 1-pixel exterior dark casing (`maps.contour_casing: true`), and applies density-aware opacity (`maps.contour_opacity: 0.78`) so sparse desert benches stay crisp while steep cliffs stay uncluttered (override per run with `--contours auto|index|full|off` and `--contour-color`).
-- **Additional Built-In Presets:** `USGS.USTopo` (classic US Topo quads), `USGS.USImagery` (satellite only), `Esri.Hybrid` (Esri World Imagery + Boundaries & Places), and `OpenTopoMap` (worldwide topographic maps for non-US trips).
+- **`Esri.TopoHybrid` *(default)*:** Combines high-resolution **Esri World Imagery** (up to zoom 18—dramatically sharper on tightly zoomed story-unit maps than USGS's z16 imagery cap) with **Esri Reference Labels** (curved creek/park names) and **USGS 3DEP Contours** styled client-side in pale ice cyan (`maps.contour_color: "#BAE6FD"`) with a 1-pixel exterior dark casing (`#0F172A`) and density-aware opacity (`maps.contour_opacity: 0.78`). Under `maps.contour_mode: "auto"`, Day Overview maps, wide frames (`≥ 1.25 mi`), and steep canyon zoomed maps automatically switch to USGS **Index Contours + Index Labels only** so dense cliff lines never obscure the satellite imagery.
+- **Prominent Vector Feature Names (`maps.show_gnis_features: true`):** Queries USGS GNIS vector layers (`Landforms`, `Springs/Rapids/Falls`, `Streams`, and `Historical Cultural Points`) for each map's extent (cached as JSON in `.cache/map_tiles/gnis/`) and renders dark-haloed, category-styled labels (summits/buttes/points in bold white + peak triangle, springs/rapids/creeks in sky-blue italic, historic camps in warm cream) alongside `data/waypoints.csv`, strictly deconflicted against photo pin badges and HUD elements (disable per run with `--no-features`).
+- **Additional Built-In Presets:** `USGS.Hybrid` (USGS `USGSImageryOnly` z16 + styled USGS 3DEP Contours; also aliased as `USGS.USImageryTopo`), `USGS.USTopo` (classic US Topo quads), `USGS.USImagery` (satellite only), `Esri.Hybrid` (Esri World Imagery + Boundaries & Places, no contours), and `OpenTopoMap` (worldwide topographic maps for non-US trips).
 - **Local Tile Cache (`.cache/map_tiles/`):** Caches every downloaded tile and overlay on disk so re-rendering maps after color or layout tweaks takes seconds (and supports `--offline` re-renders).
 
 #### 2. Full-Day Overview Map (`DayXX_overview_map.jpg`)
