@@ -108,7 +108,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "output_subdir": "_maps",
         "basemap": "Esri.TopoHybrid",
         "show_gnis_features": True,
+        "contour_source": "3dep_dem",
         "contour_mode": "auto",
+        "contour_label_spacing_px": 56,
+        "contour_max_labels": 36,
         "contour_color": "#BAE6FD",
         "contour_casing": True,
         "contour_casing_opacity": 0.45,
@@ -258,7 +261,10 @@ class MapsConfig:
     output_subdir: str
     basemap: str
     show_gnis_features: bool
+    contour_source: str
     contour_mode: str
+    contour_label_spacing_px: int
+    contour_max_labels: int
     contour_color: str
     contour_casing: bool
     contour_casing_opacity: float
@@ -712,7 +718,10 @@ def load_config(config_path: Path | str | None = None) -> CairnConfig:
     map_q = int(mp_sec["jpeg_quality"])
     min_span = float(mp_sec["min_unit_span_mi"])
     cluster_px = int(mp_sec["pin_cluster_px"])
+    contour_source = str(mp_sec["contour_source"]).strip().lower()
     contour_mode = str(mp_sec["contour_mode"]).strip().lower()
+    contour_label_spacing_px = int(mp_sec["contour_label_spacing_px"])
+    contour_max_labels = int(mp_sec["contour_max_labels"])
     contour_color = str(mp_sec["contour_color"] or "original").strip()
     contour_casing = bool(mp_sec["contour_casing"])
     contour_casing_opacity = float(mp_sec["contour_casing_opacity"])
@@ -728,8 +737,14 @@ def load_config(config_path: Path | str | None = None) -> CairnConfig:
         raise ValueError("maps.min_unit_span_mi must be > 0.")
     if cluster_px < 0:
         raise ValueError("maps.pin_cluster_px must be >= 0.")
+    if contour_source not in {"3dep_dem", "usgs_raster"}:
+        raise ValueError("maps.contour_source must be one of: '3dep_dem', 'usgs_raster'.")
     if contour_mode not in {"auto", "index", "full", "off"}:
         raise ValueError("maps.contour_mode must be one of: 'auto', 'index', 'full', 'off'.")
+    if contour_label_spacing_px < 20:
+        raise ValueError("maps.contour_label_spacing_px must be >= 20.")
+    if contour_max_labels < 0:
+        raise ValueError("maps.contour_max_labels must be >= 0.")
     if not (0.0 <= contour_casing_opacity <= 1.0):
         raise ValueError("maps.contour_casing_opacity must be between 0.0 and 1.0.")
     if not (0.0 <= contour_opacity <= 1.0):
@@ -740,7 +755,10 @@ def load_config(config_path: Path | str | None = None) -> CairnConfig:
         output_subdir=str(mp_sec["output_subdir"] or "").strip(),
         basemap=str(mp_sec["basemap"]).strip() or "Esri.TopoHybrid",
         show_gnis_features=bool(mp_sec["show_gnis_features"]),
+        contour_source=contour_source,
         contour_mode=contour_mode,
+        contour_label_spacing_px=contour_label_spacing_px,
+        contour_max_labels=contour_max_labels,
         contour_color=contour_color,
         contour_casing=contour_casing,
         contour_casing_opacity=contour_casing_opacity,

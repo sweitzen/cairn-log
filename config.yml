@@ -175,14 +175,30 @@ maps:
   # cached locally in .cache/map_tiles/gnis/; disable per run with --no-features)
   show_gnis_features: true
 
-  # USGS 3DEP contour detail mode (applies to USGS.Hybrid; override via --contours):
+  # Contour rendering engine (applies to Esri.TopoHybrid & USGS.Hybrid):
+  #   - "3dep_dem"    : Fetches USGS 3DEP 32-bit float elevation grids (cached in
+  #                     .cache/map_tiles/dem/) and renders crisp vector contours
+  #                     with adaptive intervals and dynamic collision-free elevation
+  #                     labels across both index and intermediate contours (default;
+  #                     automatically falls back to usgs_raster if unavailable)
+  #   - "usgs_raster" : Uses USGS contours/MapServer PNG32 raster overlay directly
+  contour_source: "3dep_dem"
+
+  # USGS 3DEP contour detail mode (override via --contours):
   #   - "auto"  : Index contours only on Day Overview maps, wide frames (>= 1.25 mi),
   #               and any zoomed steep-canyon map where full contours exceed
   #               contour_max_density; full contours on gentle/tight zooms
-  #   - "index" : Index contours + index labels only on every map (cleanest over cliffs)
-  #   - "full"  : All USGS contours (index + intermediate) on every map
-  #   - "off"   : No contour overlay (keeps satellite imagery + GNIS place labels)
+  #   - "index" : Index contours only on every map (cleanest over cliffs)
+  #   - "full"  : All contours (index + intermediate) on every map
+  #   - "off"   : No contour overlay (keeps satellite imagery + feature labels)
   contour_mode: "auto"
+
+  # Dynamic contour label density controls (used by contour_source: "3dep_dem"):
+  # Minimum screen-pixel separation between neighboring contour labels and max
+  # total labels per card (prevents crowding while ensuring every open contour
+  # and both sides of wide maps get labeled cleanly).
+  contour_label_spacing_px: 56
+  contour_max_labels: 36
 
   # Recolor USGS earth-brown contour ink client-side for crisp contrast against
   # red-rock/desert satellite imagery (override per run via --contour-color):

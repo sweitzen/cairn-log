@@ -159,6 +159,8 @@ class BasemapPreset:
 
 # USGS GNIS ArcGIS REST query endpoint for prominent vector feature names
 USGS_GNIS_QUERY_BASE = "https://carto.nationalmap.gov/arcgis/rest/services/geonames/MapServer"
+# USGS 3DEP Elevation ImageServer endpoint for 32-bit float GeoTIFF DEM grids (zero GDAL)
+USGS_3DEP_DEM_EXPORT_URL = "https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage"
 # GNIS layers: 5=Landforms, 7=Other Hydrographic (Springs/Rapids/Falls), 6=Streams (Mouth), 12=Historical Cultural
 USGS_GNIS_QUERY_LAYERS: tuple[tuple[int, str], ...] = (
     (5, "landforms"),
@@ -695,6 +697,7 @@ def fetch_basemap_image(
     contour_casing_opacity: float = 0.45,
     contour_opacity: float = 0.78,
     contour_max_density: float = 0.12,
+    skip_raster_contours: bool = False,
 ) -> tuple[Image.Image, bool]:
     """Fetch, composite, and crop a basemap image exactly aligned to ``bounds``.
 
@@ -757,7 +760,7 @@ def fetch_basemap_image(
             eff_opacity = 1.0
 
             if ov_slug == "usgs_contours":
-                if contour_mode == "off" or contour_opacity <= 0.0:
+                if skip_raster_contours or contour_mode == "off" or contour_opacity <= 0.0:
                     continue
 
                 use_index_only = (
@@ -841,6 +844,589 @@ def fetch_basemap_image(
     return cropped.convert("RGB"), (loaded > 0)
 
 
+
+
+
+
+# =============================================================================
+# 3DEP Vector Contours & Dynamic Collision-Free Contour Labeling
+# =============================================================================
+
+def _preset_supports_usgs_contours(preset: BasemapPreset) -> bool:
+    """Return ``True`` if ``preset`` uses USGS contour overlays."""
+    return any(slug == "usgs_contours" for slug, _ in preset.overlay_export_urls)
+
+
+def _smooth_dem_grid(grid: Any, passes: int = 2) -> Any:
+    """Apply a gentle separable 5-tap Gaussian filter to suppress 10m DEM stair-stepping."""
+    import numpy as np
+
+    z = np.asarray(grid, dtype=np.float32)
+    if z.shape[0] < 5 or z.shape[1] < 5:
+        return z
+    if np.isnan(z).any():
+        valid = z[np.isfinite(z)]
+        if valid.size == 0:
+            return z
+        z = np.where(np.isfinite(z), z, float(np.median(valid)))
+
+    weights = np.array([1.0, 4.0, 6.0, 4.0, 1.0], dtype=np.float32) / 16.0
+    out = z.copy()
+    for _ in range(max(0, passes)):
+        pad_x = np.pad(out, ((0, 0), (2, 2)), mode="edge")
+        out = (
+            weights[0] * pad_x[:, :-4]
+            + weights[1] * pad_x[:, 1:-3]
+            + weights[2] * pad_x[:, 2:-2]
+            + weights[3] * pad_x[:, 3:-1]
+            + weights[4] * pad_x[:, 4:]
+        )
+        pad_y = np.pad(out, ((2, 2), (0, 0)), mode="edge")
+        out = (
+            weights[0] * pad_y[:-4, :]
+            + weights[1] * pad_y[1:-3, :]
+            + weights[2] * pad_y[2:-2, :]
+            + weights[3] * pad_y[3:-1, :]
+            + weights[4] * pad_y[4:, :]
+        )
+    return out
+
+
+def _fetch_cached_dem_grid(
+    bounds: tuple[float, float, float, float],
+    panel_w_px: int,
+    panel_h_px: int,
+    cache_dir: Path,
+    offline: bool = False,
+    max_dim: int = 420,
+) -> Any | None:
+    """Fetch a cached 32-bit float USGS 3DEP DEM grid (in feet) covering ``bounds``.
+
+    Uses pure Pillow + NumPy (zero GDAL). Returns ``None`` if unavailable or
+    outside USGS 3DEP coverage so callers can fall back cleanly to raster contours.
+    """
+    import numpy as np
+
+    xmin, xmax, ymin, ymax = bounds
+    scale = min(1.0, float(max_dim) / max(1, panel_w_px, panel_h_px))
+    dem_w = max(96, int(round(panel_w_px * scale)))
+    dem_h = max(64, int(round(panel_h_px * scale)))
+
+    key_str = f"3dep_f32|{xmin:.1f},{ymin:.1f},{xmax:.1f},{ymax:.1f}|{dem_w}x{dem_h}"
+    digest = hashlib.sha1(key_str.encode("utf-8")).hexdigest()[:16]
+    cache_path = cache_dir / "dem" / f"{digest}.tif"
+
+    raw_bytes: bytes | None = None
+    if cache_path.is_file():
+        try:
+            raw_bytes = cache_path.read_bytes()
+        except Exception:
+            raw_bytes = None
+
+    if raw_bytes is None:
+        if offline:
+            return None
+        params = urllib.parse.urlencode(
+            {
+                "bbox": f"{xmin:.2f},{ymin:.2f},{xmax:.2f},{ymax:.2f}",
+                "bboxSR": "3857",
+                "imageSR": "3857",
+                "size": f"{dem_w},{dem_h}",
+                "format": "tiff",
+                "pixelType": "F32",
+                "noDataInterpretation": "esriNoDataMatchAny",
+                "interpolation": "RSP_BilinearInterpolation",
+                "f": "image",
+            }
+        )
+        raw_bytes = _download_bytes(f"{USGS_3DEP_DEM_EXPORT_URL}?{params}", timeout_sec=20.0, retries=2)
+        if not raw_bytes:
+            return None
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_bytes(raw_bytes)
+        except Exception:
+            pass
+
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            z_m = np.asarray(im, dtype=np.float32)
+        if z_m.ndim != 2 or z_m.size < 100:
+            return None
+        invalid = (~np.isfinite(z_m)) | (z_m < -500.0) | (z_m > 9000.0)
+        if float(np.mean(invalid)) > 0.25:
+            return None
+        z_clean = np.where(invalid, np.nan, z_m)
+        z_ft = z_clean * np.float32(3.28084)
+        relief = float(np.nanmax(z_ft) - np.nanmin(z_ft))
+        if not math.isfinite(relief) or relief < 5.0:
+            return None
+        return _smooth_dem_grid(z_ft, passes=2)
+    except Exception:
+        return None
+
+
+def _extract_contour_polylines(cs: Any) -> list[tuple[float, Any]]:
+    """Extract ``(level_ft, np.ndarray[N, 2])`` polylines across Matplotlib 3.6–3.10+."""
+    import numpy as np
+
+    out: list[tuple[float, Any]] = []
+    if hasattr(cs, "get_paths"):
+        for lvl, path in zip(cs.levels, cs.get_paths()):
+            verts = path.vertices
+            if len(verts) < 2:
+                continue
+            codes = path.codes
+            if codes is None:
+                out.append((float(lvl), np.asarray(verts, dtype=np.float64)))
+            else:
+                starts = np.where(codes == 1)[0]
+                for i, s in enumerate(starts):
+                    e = int(starts[i + 1]) if i + 1 < len(starts) else len(verts)
+                    if e - int(s) >= 2:
+                        out.append((float(lvl), np.asarray(verts[int(s) : e], dtype=np.float64)))
+        return out
+
+    if hasattr(cs, "allsegs"):
+        for lvl, seg_list in zip(cs.levels, cs.allsegs):
+            for seg in seg_list:
+                arr = np.asarray(seg, dtype=np.float64)
+                if len(arr) >= 2:
+                    out.append((float(lvl), arr))
+        return out
+
+    for lvl, coll in zip(cs.levels, getattr(cs, "collections", [])):
+        for path in coll.get_paths():
+            verts = np.asarray(path.vertices, dtype=np.float64)
+            if len(verts) >= 2:
+                out.append((float(lvl), verts))
+    return out
+
+
+def _apply_contour_path_effects(cs: Any, effects: list[Any]) -> None:
+    """Attach Matplotlib ``patheffects`` to a ``QuadContourSet`` across versions."""
+    if hasattr(cs, "get_paths") and hasattr(cs, "set_path_effects"):
+        cs.set_path_effects(effects)
+    else:
+        for coll in getattr(cs, "collections", []):
+            coll.set_path_effects(effects)
+
+
+def _choose_dem_contour_intervals(
+    relief_ft: float,
+    ground_width_mi: float,
+    is_overview: bool,
+    contour_mode: str,
+) -> tuple[float | None, float]:
+    """Select ``(minor_interval_ft, index_interval_ft)`` adapted to terrain relief and framing."""
+    if contour_mode == "index" or (contour_mode == "auto" and (is_overview or ground_width_mi >= 1.25)):
+        if relief_ft <= 400.0:
+            return None, 100.0
+        if relief_ft <= 2600.0:
+            return None, 200.0
+        if relief_ft <= 5200.0:
+            return None, 400.0
+        return None, 500.0
+
+    # Zoomed full/auto maps: pick crisp USGS-standard 5:1 minor/index pairs
+    if relief_ft <= 320.0:
+        return 20.0, 100.0
+    if relief_ft <= 2400.0:
+        return 40.0, 200.0
+    return 80.0, 400.0
+
+
+def _estimate_contour_ink_density(
+    polylines: list[tuple[float, Any]],
+    bounds: tuple[float, float, float, float],
+    panel_w_px: int,
+    panel_h_px: int,
+    stroke_px: float = 1.6,
+) -> float:
+    """Estimate fraction of map pixels covered by vector contour polylines."""
+    import numpy as np
+
+    xmin, xmax, ymin, ymax = bounds
+    sx = panel_w_px / max(1e-6, xmax - xmin)
+    sy = panel_h_px / max(1e-6, ymax - ymin)
+    total_len_px = 0.0
+    for _, xy in polylines:
+        dx = np.diff(xy[:, 0]) * sx
+        dy = np.diff(xy[:, 1]) * sy
+        total_len_px += float(np.sum(np.hypot(dx, dy)))
+    area = max(1.0, float(panel_w_px * panel_h_px))
+    return (total_len_px * stroke_px) / area
+
+
+def _draw_dem_contours(
+    ax: Any,
+    dem_ft: Any,
+    bounds: tuple[float, float, float, float],
+    panel_w_px: int,
+    panel_h_px: int,
+    cfg: CairnConfig,
+    is_overview: bool = False,
+) -> list[tuple[float, bool, Any]]:
+    """Render crisp vector contours from a 3DEP DEM grid and return polylines for labeling.
+
+    Returns:
+        List of ``(level_ft, is_index, xy_mercator)`` tuples.
+    """
+    import matplotlib.patheffects as pe
+    import numpy as np
+
+    mp = cfg.maps
+    if mp.contour_mode == "off" or mp.contour_opacity <= 0.0:
+        return []
+
+    xmin, xmax, ymin, ymax = bounds
+    _, mid_lat = mercator_to_lonlat(0.5 * (xmin + xmax), 0.5 * (ymin + ymax))
+    ground_width_mi = ((xmax - xmin) * max(0.2, math.cos(math.radians(mid_lat)))) / 1609.344
+
+    z_min = float(np.nanmin(dem_ft))
+    z_max = float(np.nanmax(dem_ft))
+    relief_ft = max(1.0, z_max - z_min)
+
+    minor_step, index_step = _choose_dem_contour_intervals(
+        relief_ft, ground_width_mi, is_overview=is_overview, contour_mode=mp.contour_mode
+    )
+
+    h, w = dem_ft.shape
+    xs = np.linspace(xmin, xmax, w)
+    ys = np.linspace(ymax, ymin, h)  # Row 0 is ymax (top), row h-1 is ymin (bottom)
+
+    def _levels_for_step(step: float) -> list[float]:
+        lo = math.ceil(z_min / step) * step
+        hi = math.floor(z_max / step) * step
+        if hi < lo:
+            return []
+        vals = np.arange(lo, hi + step * 0.5, step)
+        return [float(round(v, 2)) for v in vals]
+
+    index_levels = _levels_for_step(index_step)
+    index_set = {int(round(v)) for v in index_levels}
+    minor_levels = (
+        [v for v in _levels_for_step(minor_step) if int(round(v)) not in index_set]
+        if minor_step is not None
+        else []
+    )
+
+    line_color = mp.contour_color
+    if not line_color or line_color.strip().lower() in {"original", "none"}:
+        line_color = "#C88A52"
+
+    rendered_polylines: list[tuple[float, bool, Any]] = []
+
+    cs_minor = None
+    minor_polys: list[tuple[float, Any]] = []
+    if minor_levels:
+        cs_minor = ax.contour(
+            xs, ys, dem_ft,
+            levels=minor_levels,
+            colors=[line_color],
+            linewidths=0.72,
+            alpha=0.0,
+            zorder=2.0,
+        )
+        minor_polys = _extract_contour_polylines(cs_minor)
+
+    cs_index = None
+    index_polys: list[tuple[float, Any]] = []
+    if index_levels:
+        cs_index = ax.contour(
+            xs, ys, dem_ft,
+            levels=index_levels,
+            colors=[line_color],
+            linewidths=1.35,
+            alpha=0.0,
+            zorder=2.5,
+        )
+        index_polys = _extract_contour_polylines(cs_index)
+
+    combined_density = _estimate_contour_ink_density(
+        minor_polys + index_polys, bounds, panel_w_px, panel_h_px, stroke_px=1.6
+    )
+    if mp.contour_mode == "auto" and cs_minor is not None and combined_density > mp.contour_max_density and index_polys:
+        if hasattr(cs_minor, "remove"):
+            cs_minor.remove()
+        else:
+            for coll in getattr(cs_minor, "collections", []):
+                coll.remove()
+        cs_minor = None
+        minor_polys = []
+        active_density = _estimate_contour_ink_density(
+            index_polys, bounds, panel_w_px, panel_h_px, stroke_px=2.0
+        )
+    else:
+        active_density = combined_density
+
+    eff_index_alpha = _compute_density_aware_contour_opacity(mp.contour_opacity, active_density)
+    eff_minor_alpha = max(0.28, eff_index_alpha * 0.72)
+    casing_alpha = mp.contour_casing_opacity * min(1.0, eff_index_alpha / 0.75) if mp.contour_casing else 0.0
+
+    def _style_cs(cs_obj: Any, alpha_val: float, casing_lw: float) -> None:
+        if cs_obj is None:
+            return
+        if hasattr(cs_obj, "get_paths") and hasattr(cs_obj, "set_alpha"):
+            cs_obj.set_alpha(alpha_val)
+        else:
+            for coll in getattr(cs_obj, "collections", []):
+                coll.set_alpha(alpha_val)
+        if mp.contour_casing and casing_alpha > 0.0:
+            _apply_contour_path_effects(
+                cs_obj,
+                [
+                    pe.withStroke(linewidth=casing_lw, foreground="#0F172A", alpha=min(0.85, casing_alpha * 1.15)),
+                    pe.Normal(),
+                ],
+            )
+
+    _style_cs(cs_minor, eff_minor_alpha, 1.85)
+    _style_cs(cs_index, eff_index_alpha, 2.75)
+
+    for lvl, xy in index_polys:
+        rendered_polylines.append((lvl, True, xy))
+    for lvl, xy in minor_polys:
+        rendered_polylines.append((lvl, False, xy))
+
+    return rendered_polylines
+
+
+def _draw_dynamic_contour_labels(
+    ax: Any,
+    contour_polylines: list[tuple[float, bool, Any]],
+    bounds: tuple[float, float, float, float],
+    panel_w_px: int,
+    panel_h_px: int,
+    avoid_boxes_px: list[tuple[float, float, float, float]],
+    track_pts_px: list[tuple[float, float]],
+    cfg: CairnConfig,
+    is_overview: bool = False,
+) -> int:
+    """Dynamically place tangent-aligned, crowding-free elevation labels along vector contours.
+
+    Pass 1 labels all **index contours** (with automatic repeat labels every
+    ~310 px along long contours spanning wide maps). Pass 2 fills in
+    **intermediate contours** wherever open space clears ``contour_label_spacing_px``
+    without colliding with photo badges, Start/Stop dots, GNIS/waypoint names,
+    the active trail track, or HUD corners.
+    """
+    import matplotlib.patheffects as pe
+    import numpy as np
+
+    mp = cfg.maps
+    max_labels = min(mp.contour_max_labels, 26) if is_overview else mp.contour_max_labels
+    if not contour_polylines or max_labels <= 0:
+        return 0
+
+    xmin, xmax, ymin, ymax = bounds
+    span_x = max(1e-6, xmax - xmin)
+    span_y = max(1e-6, ymax - ymin)
+
+    occupied_boxes: list[tuple[float, float, float, float]] = [
+        (0.0, panel_h_px - 92.0, min(panel_w_px * 0.30, 350.0), float(panel_h_px)),
+        (panel_w_px - 102.0, 0.0, float(panel_w_px), 112.0),
+        (panel_w_px - 440.0, panel_h_px - 36.0, float(panel_w_px), float(panel_h_px)),
+    ]
+    occupied_boxes.extend(avoid_boxes_px)
+
+    if len(track_pts_px) > 120:
+        step = max(1, len(track_pts_px) // 120)
+        sampled_track = track_pts_px[::step]
+    else:
+        sampled_track = track_pts_px
+
+    prepared: list[tuple[bool, float, float, Any, Any]] = []
+    for lvl, is_idx, xy_merc in contour_polylines:
+        px = (xy_merc[:, 0] - xmin) / span_x * panel_w_px
+        py = (ymax - xy_merc[:, 1]) / span_y * panel_h_px
+        pts = np.column_stack([px, py])
+        seg_lens = np.hypot(np.diff(px), np.diff(py))
+        cum_s = np.concatenate([[0.0], np.cumsum(seg_lens)])
+        total_s = float(cum_s[-1])
+        if total_s < 46.0:
+            continue
+        prepared.append((is_idx, total_s, lvl, pts, cum_s))
+
+    prepared.sort(key=lambda item: (0 if item[0] else 1, -item[1]))
+
+    min_sep = float(mp.contour_label_spacing_px)
+    repeat_arc_px = 310.0 if not is_overview else 350.0
+    repeat_euclid_px = 215.0 if not is_overview else 250.0
+    margin_x = 24.0
+    margin_y = 18.0
+
+    if not mp.contour_color or mp.contour_color.strip().lower() in {"original", "none"}:
+        idx_lbl_color = "#F5D0A9"
+        min_lbl_color = "#E2B486"
+    elif mp.contour_color.strip().upper() == "#BAE6FD":
+        idx_lbl_color = "#E0F2FE"
+        min_lbl_color = "#BAE6FD"
+    else:
+        idx_lbl_color = mp.contour_color
+        min_lbl_color = mp.contour_color
+
+    placed_centers: list[tuple[float, float]] = []
+    placed_count = 0
+
+    for is_idx, total_s, lvl, pts, cum_s in prepared:
+        if placed_count >= max_labels:
+            break
+
+        text_str = f"{int(round(lvl))}"
+        font_sz = 7.4 if is_idx else 6.6
+        txt_w_px = max(22.0, len(text_str) * (font_sz * 0.78) + 5.0)
+        txt_h_px = font_sz * 1.45 + 2.0
+
+        end_pad = min(26.0, total_s * 0.22)
+        if total_s - 2.0 * end_pad < 8.0:
+            sample_s = [total_s * 0.5]
+        else:
+            n_cand = max(2, int((total_s - 2.0 * end_pad) / 16.0) + 1)
+            sample_s = np.linspace(end_pad, total_s - end_pad, n_cand).tolist()
+
+        poly_cands: list[dict[str, Any]] = []
+        for s_val in sample_s:
+            idx_pt = max(0, min(len(pts) - 1, int(np.searchsorted(cum_s, s_val))))
+            cx, cy = float(pts[idx_pt, 0]), float(pts[idx_pt, 1])
+
+            if not (margin_x <= cx <= panel_w_px - margin_x and margin_y <= cy <= panel_h_px - margin_y):
+                continue
+
+            lo_s = max(0.0, s_val - 18.0)
+            hi_s = min(total_s, s_val + 18.0)
+            lo_i = max(0, min(len(pts) - 1, int(np.searchsorted(cum_s, lo_s))))
+            hi_i = max(0, min(len(pts) - 1, int(np.searchsorted(cum_s, hi_s))))
+            if hi_i == lo_i:
+                lo_i = max(0, idx_pt - 1)
+                hi_i = min(len(pts) - 1, idx_pt + 1)
+            dx = float(pts[hi_i, 0] - pts[lo_i, 0])
+            dy = float(pts[hi_i, 1] - pts[lo_i, 1])
+            chord = math.hypot(dx, dy)
+            arc = max(1e-6, float(cum_s[hi_i] - cum_s[lo_i]))
+            if chord < 6.0:
+                continue
+            straightness = min(1.0, chord / arc)
+            if straightness < 0.88:
+                continue
+
+            angle_deg = math.degrees(math.atan2(-dy, dx))
+            if angle_deg > 90.0:
+                angle_deg -= 180.0
+            elif angle_deg < -90.0:
+                angle_deg += 180.0
+
+            rad = math.radians(angle_deg)
+            hw = 0.5 * (txt_w_px * abs(math.cos(rad)) + txt_h_px * abs(math.sin(rad))) + 3.0
+            hh = 0.5 * (txt_w_px * abs(math.sin(rad)) + txt_h_px * abs(math.cos(rad))) + 2.5
+            box = (cx - hw, cy - hh, cx + hw, cy + hh)
+
+            if (
+                box[0] < margin_x - 4.0
+                or box[2] > panel_w_px - margin_x + 4.0
+                or box[1] < margin_y - 4.0
+                or box[3] > panel_h_px - margin_y + 4.0
+            ):
+                continue
+
+            if sampled_track:
+                if min(_point_to_box_dist_px(tx0, ty0, box) for tx0, ty0 in sampled_track) < 13.0:
+                    continue
+
+            poly_cands.append(
+                {
+                    "s": s_val,
+                    "cx": cx,
+                    "cy": cy,
+                    "angle": angle_deg,
+                    "straight": straightness,
+                    "box": box,
+                }
+            )
+
+        if not poly_cands:
+            continue
+
+        max_on_this_poly = (
+            min(3, max(1, int(total_s // repeat_arc_px) + 1))
+            if is_idx
+            else min(2, max(1, int(total_s // (repeat_arc_px * 1.25)) + 1))
+        )
+        placed_on_poly: list[tuple[float, float, float]] = []
+
+        for _ in range(max_on_this_poly):
+            if placed_count >= max_labels:
+                break
+
+            best_cand = None
+            best_score = -1e9
+
+            for cand in poly_cands:
+                cx, cy, s_val, box = cand["cx"], cand["cy"], cand["s"], cand["box"]
+
+                if any(
+                    abs(s_val - ps) < repeat_arc_px or math.hypot(cx - pcx, cy - pcy) < repeat_euclid_px
+                    for ps, pcx, pcy in placed_on_poly
+                ):
+                    continue
+
+                if placed_centers:
+                    min_other_d = min(math.hypot(cx - ox, cy - oy) for ox, oy in placed_centers)
+                    req_sep = min_sep * (0.86 if is_idx else 1.0)
+                    if min_other_d < req_sep:
+                        continue
+                else:
+                    min_other_d = 240.0
+
+                if any(_boxes_overlap(box, ob, pad=3.0) for ob in occupied_boxes):
+                    continue
+
+                edge_dist = min(cx, panel_w_px - cx, cy, panel_h_px - cy)
+                score = (
+                    min(min_other_d, 220.0) * 1.35
+                    + cand["straight"] * 90.0
+                    + min(edge_dist, 90.0) * 0.45
+                    - abs(cand["angle"]) * 0.25
+                )
+                if score > best_score:
+                    best_score = score
+                    best_cand = cand
+
+            if best_cand is None:
+                break
+
+            cx, cy = best_cand["cx"], best_cand["cy"]
+            mx = xmin + (cx / panel_w_px) * span_x
+            my = ymax - (cy / panel_h_px) * span_y
+
+            ax.text(
+                mx,
+                my,
+                text_str,
+                color=idx_lbl_color if is_idx else min_lbl_color,
+                fontsize=font_sz,
+                fontweight="bold" if is_idx else "normal",
+                alpha=0.95 if is_idx else 0.88,
+                rotation=best_cand["angle"],
+                rotation_mode="anchor",
+                ha="center",
+                va="center",
+                bbox={
+                    "boxstyle": "round,pad=0.08",
+                    "facecolor": "#0F172A",
+                    "edgecolor": "none",
+                    "alpha": 0.58 if is_idx else 0.48,
+                },
+                path_effects=[pe.withStroke(linewidth=2.2 if is_idx else 1.8, foreground="#0F172A")],
+                zorder=9.0 if is_idx else 8.8,
+            )
+
+            occupied_boxes.append(best_cand["box"])
+            placed_centers.append((cx, cy))
+            placed_on_poly.append((best_cand["s"], cx, cy))
+            placed_count += 1
+
+    return placed_count
 
 
 # =============================================================================
@@ -1695,7 +2281,7 @@ def _draw_named_waypoints(
     gnis_features: list[dict] | None = None,
     avoid_boxes_px: list[tuple[float, float, float, float]] | None = None,
     max_labels: int = 14,
-) -> None:
+) -> list[tuple[float, float, float, float]]:
     """Plot prominent user waypoints and USGS GNIS geographic feature names with collision avoidance.
 
     User waypoints (``data/waypoints.csv`` and GPX ``<wpt>``) always take top
@@ -1740,6 +2326,7 @@ def _draw_named_waypoints(
     margin_x = 18.0
     margin_y = 14.0
     seen: set[str] = set()
+    placed_boxes: list[tuple[float, float, float, float]] = []
     placed_count = 0
 
     for feat in candidates:
@@ -1813,8 +2400,11 @@ def _draw_named_waypoints(
         lx, ly, ha, va, box = chosen
         seen.add(key)
         occupied.append(box)
+        placed_boxes.append(box)
         if has_marker:
-            occupied.append((px - 7.0, py - 7.0, px + 7.0, py + 7.0))
+            m_box = (px - 7.0, py - 7.0, px + 7.0, py + 7.0)
+            occupied.append(m_box)
+            placed_boxes.append(m_box)
         placed_count += 1
 
         # Project text pixel position back into Web Mercator data coordinates
@@ -1855,6 +2445,8 @@ def _draw_named_waypoints(
             path_effects=[pe.withStroke(linewidth=3.0, foreground="#0F172A")],
             zorder=12,
         )
+
+    return placed_boxes
 
 
 def _draw_offline_grid_fallback(ax: Any, bounds: tuple[float, float, float, float]) -> None:
@@ -2063,6 +2655,18 @@ def render_day_overview_map(
         min_span_mi=max(0.5, mp.min_unit_span_mi),
     )
 
+    use_dem_contours = (
+        _preset_supports_usgs_contours(preset)
+        and mp.contour_source == "3dep_dem"
+        and mp.contour_mode != "off"
+        and mp.contour_opacity > 0.0
+    )
+    dem_ft = (
+        _fetch_cached_dem_grid(bounds, panel_w_px, panel_h_px, mp.tile_cache_dir, offline=offline)
+        if use_dem_contours
+        else None
+    )
+
     basemap_img, had_tiles = fetch_basemap_image(
         preset,
         bounds,
@@ -2077,6 +2681,7 @@ def render_day_overview_map(
         contour_casing_opacity=mp.contour_casing_opacity,
         contour_opacity=mp.contour_opacity,
         contour_max_density=mp.contour_max_density,
+        skip_raster_contours=(dem_ft is not None),
     )
     xmin, xmax, ymin, ymax = bounds
 
@@ -2084,6 +2689,12 @@ def render_day_overview_map(
         ax_map.imshow(basemap_img, extent=(xmin, xmax, ymin, ymax), origin="upper", interpolation="bilinear", zorder=0)
     else:
         _draw_offline_grid_fallback(ax_map, bounds)
+
+    contour_polylines = (
+        _draw_dem_contours(ax_map, dem_ft, bounds, panel_w_px, panel_h_px, cfg, is_overview=True)
+        if dem_ft is not None
+        else []
+    )
 
     # Full-day context track (dark casing + bright muted line)
     tx, ty = zip(*(lonlat_to_mercator(p["lon"], p["lat"]) for p in pts))
@@ -2158,7 +2769,7 @@ def render_day_overview_map(
          (ax0 - xmin) / span_x * panel_w_px + 18.0, (ymax - ay0) / span_y * panel_h_px + 18.0)
         for ax0, ay0 in label_anchors
     ]
-    _draw_named_waypoints(
+    wpt_boxes = _draw_named_waypoints(
         ax_map,
         waypoints,
         bounds,
@@ -2168,6 +2779,22 @@ def render_day_overview_map(
         avoid_boxes_px=ov_avoid,
         max_labels=16,
     )
+    if contour_polylines:
+        ov_track_px = [
+            ((mx0 - xmin) / span_x * panel_w_px, (ymax - my0) / span_y * panel_h_px)
+            for mx0, my0 in zip(tx, ty)
+        ]
+        _draw_dynamic_contour_labels(
+            ax_map,
+            contour_polylines,
+            bounds,
+            panel_w_px=panel_w_px,
+            panel_h_px=panel_h_px,
+            avoid_boxes_px=ov_avoid + wpt_boxes,
+            track_pts_px=ov_track_px,
+            cfg=cfg,
+            is_overview=True,
+        )
     _draw_scale_bar_and_north_arrow(ax_map, bounds, preset.attribution)
 
     ax_map.set_xlim(xmin, xmax)
@@ -2483,6 +3110,18 @@ def render_unit_map(
         min_span_mi=mp.min_unit_span_mi,
     )
 
+    use_dem_contours = (
+        _preset_supports_usgs_contours(preset)
+        and mp.contour_source == "3dep_dem"
+        and mp.contour_mode != "off"
+        and mp.contour_opacity > 0.0
+    )
+    dem_ft = (
+        _fetch_cached_dem_grid(bounds, panel_w_px, panel_h_px, mp.tile_cache_dir, offline=offline)
+        if use_dem_contours
+        else None
+    )
+
     basemap_img, had_tiles = fetch_basemap_image(
         preset,
         bounds,
@@ -2497,6 +3136,7 @@ def render_unit_map(
         contour_casing_opacity=mp.contour_casing_opacity,
         contour_opacity=mp.contour_opacity,
         contour_max_density=mp.contour_max_density,
+        skip_raster_contours=(dem_ft is not None),
     )
     xmin, xmax, ymin, ymax = bounds
     span_x = xmax - xmin
@@ -2506,6 +3146,12 @@ def render_unit_map(
         ax_map.imshow(basemap_img, extent=(xmin, xmax, ymin, ymax), origin="upper", interpolation="bilinear", zorder=0)
     else:
         _draw_offline_grid_fallback(ax_map, bounds)
+
+    contour_polylines = (
+        _draw_dem_contours(ax_map, dem_ft, bounds, panel_w_px, panel_h_px, cfg, is_overview=False)
+        if dem_ft is not None
+        else []
+    )
 
     # 1. Muted full-day context track beneath the zoomed view
     context_pts_px: list[tuple[float, float]] = []
@@ -2648,7 +3294,7 @@ def render_unit_map(
         lbl_i = cl.label
         hw_i, hh_i = _estimate_badge_half_size_px(lbl_i, len(cl.indices) == 1 and len(lbl_i) <= 2)
         unit_avoid.append((bpx - hw_i - 4.0, bpy - hh_i - 4.0, bpx + hw_i + 4.0, bpy + hh_i + 4.0))
-    _draw_named_waypoints(
+    wpt_boxes = _draw_named_waypoints(
         ax_map,
         waypoints,
         bounds,
@@ -2658,6 +3304,18 @@ def render_unit_map(
         avoid_boxes_px=unit_avoid,
         max_labels=10,
     )
+    if contour_polylines:
+        _draw_dynamic_contour_labels(
+            ax_map,
+            contour_polylines,
+            bounds,
+            panel_w_px=panel_w_px,
+            panel_h_px=panel_h_px,
+            avoid_boxes_px=unit_avoid + wpt_boxes,
+            track_pts_px=track_pts_px,
+            cfg=cfg,
+            is_overview=False,
+        )
     _draw_scale_bar_and_north_arrow(ax_map, bounds, preset.attribution)
 
     ax_map.set_xlim(xmin, xmax)
@@ -2943,6 +3601,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Override maps.contour_color (e.g., '#BAE6FD', '#F1F5F9', or 'original').",
     )
+    parser.add_argument(
+        "--contour-source",
+        choices=("3dep_dem", "usgs_raster"),
+        default=None,
+        help="Override maps.contour_source (3dep_dem vector contours + dynamic labels, or usgs_raster).",
+    )
 
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument(
@@ -3010,7 +3674,14 @@ def main() -> int:
     do_combine_gpx = False if args.maps_only else (args.combine_gpx or (do_gpx and cfg.annotated_gpx.combine_trip_file))
     do_overview = False if (args.no_overview or args.unit) else cfg.maps.include_day_overview
 
-    if args.no_elevation or args.no_directions or args.no_features or args.contours is not None or args.contour_color is not None:
+    if (
+        args.no_elevation
+        or args.no_directions
+        or args.no_features
+        or args.contours is not None
+        or args.contour_color is not None
+        or args.contour_source is not None
+    ):
         # Build a lightweight copy of cfg.maps with CLI toggles applied
         from dataclasses import replace
 
@@ -3019,6 +3690,7 @@ def main() -> int:
             maps=replace(
                 cfg.maps,
                 show_gnis_features=False if args.no_features else cfg.maps.show_gnis_features,
+                contour_source=args.contour_source if args.contour_source is not None else cfg.maps.contour_source,
                 contour_mode=args.contours if args.contours is not None else cfg.maps.contour_mode,
                 contour_color=args.contour_color if args.contour_color is not None else cfg.maps.contour_color,
                 include_elevation_profile=False if args.no_elevation else cfg.maps.include_elevation_profile,
