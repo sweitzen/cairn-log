@@ -119,8 +119,11 @@ from PIL import ExifTags, Image, ImageFilter
 from config import CairnConfig, DEFAULT_CONFIG_PATH, load_config
 from export_units import (
     build_trip_plan,
+    compute_unit_summary,
     effective_coords,
+    extract_media_item,
     format_duration,
+    gap_metrics,
     haversine_m,
     interpolate_gpx,
     load_optional_waypoints,
@@ -2004,6 +2007,102 @@ def load_descriptions_by_unit(cfg: CairnConfig) -> dict[str, StoryUnitDescriptio
     return out
 
 
+UNIT_FOLDER_RE = re.compile(r"^Day(\d+)_(\d+)$", re.IGNORECASE)
+
+
+def sync_day_units_from_output_folders(
+    day_plan: dict,
+    shared_waypoints: list[dict],
+    cfg: CairnConfig,
+) -> tuple[list[dict], bool, bool]:
+    """Rebuild a day's story units from existing ``output/<date>/DayXX_YY/`` folders.
+
+    Reuses every media item's already-interpolated GPX telemetry from
+    ``build_trip_plan(cfg)`` (falling back to on-the-fly extraction if an extra
+    file was placed in a folder manually), then recomputes each unit's full
+    summary via ``compute_unit_summary()``.
+
+    Returns:
+        Tuple ``(units, used_disk_folders, differed_from_plan)``.
+    """
+    date_str = day_plan["date_str"]
+    day_out_dir = cfg.paths.output_dir / date_str
+    if not day_out_dir.is_dir():
+        return day_plan["units"], False, False
+
+    unit_dirs: list[tuple[int, int, Path]] = []
+    for child in day_out_dir.iterdir():
+        if not child.is_dir():
+            continue
+        m = UNIT_FOLDER_RE.match(child.name)
+        if m:
+            unit_dirs.append((int(m.group(1)), int(m.group(2)), child))
+
+    if not unit_dirs:
+        return day_plan["units"], False, False
+
+    unit_dirs.sort(key=lambda t: (t[0], t[1]))
+    gpx = day_plan["gpx"]
+    start_ele = gpx["start_ele_ft"]
+    aligned_by_name = {
+        it["filename"].lower(): it
+        for u in day_plan["units"]
+        for it in u["items"]
+    }
+
+    disk_units: list[dict] = []
+    prev_last: dict | None = None
+
+    for _, _, unit_dir in unit_dirs:
+        u_items: list[dict] = []
+        for p in sorted(unit_dir.iterdir()):
+            if not p.is_file() or p.name.endswith("_original"):
+                continue
+            if p.suffix.lower() not in cfg.media.all_media_exts:
+                continue
+
+            it = aligned_by_name.get(p.name.lower())
+            if it is None:
+                # Handle any media file dropped directly into DayXX_YY/ outside photo_sources
+                it = extract_media_item(p, unit_dir.name, cfg)
+                if it is None or it["time_utc"] is None:
+                    print(f"  [WARN] {unit_dir.name}: Skipping unreadable file '{p.name}'.")
+                    continue
+                it["ts"] = it["time_utc"].timestamp()
+                it["time_local"] = it["time_utc"].astimezone(cfg.trip.tz)
+                it["local_date"] = it["time_local"].strftime("%Y-%m-%d")
+                it.update(interpolate_gpx(gpx, it["ts"]))
+                it["net_ele_ft"] = (
+                    (it["ele_ft"] - start_ele)
+                    if (it["ele_ft"] is not None and start_ele is not None)
+                    else None
+                )
+            u_items.append(it)
+
+        if not u_items:
+            print(f"  [WARN] Skipping empty output folder: {unit_dir}")
+            continue
+
+        u_items.sort(key=lambda x: (x["ts"], x["filename"]))
+        in_gap = gap_metrics(prev_last, u_items[0], cfg) if prev_last is not None else None
+        disk_units.append(
+            compute_unit_summary(unit_dir.name, u_items, in_gap, gpx, shared_waypoints, cfg)
+        )
+        prev_last = u_items[-1]
+
+    if not disk_units:
+        return day_plan["units"], False, False
+
+    def _sig(units: list[dict]) -> list[tuple[str, tuple[str, ...]]]:
+        return [
+            (u["unit_id"].lower(), tuple(sorted(it["filename"].lower() for it in u["items"])))
+            for u in units
+        ]
+
+    differed = _sig(disk_units) != _sig(day_plan["units"])
+    return disk_units, True, differed
+
+
 def prepare_unit_for_mapping(
     unit: dict,
     date_str: str,
@@ -3716,6 +3815,11 @@ def parse_args() -> argparse.Namespace:
         help="Skip archiving each day's source .gpx file into output/<date>/_maps/.",
     )
     parser.add_argument(
+        "--no-sync-output",
+        action="store_true",
+        help="Ignore existing output/<date>/DayXX_YY/ folders and use config/DP unit splits directly.",
+    )
+    parser.add_argument(
         "--offline",
         action="store_true",
         help="Use cached tiles only (never attempt network tile/overlay downloads).",
@@ -3739,6 +3843,7 @@ def main() -> int:
     do_combine_gpx = False if args.maps_only else (args.combine_gpx or (do_gpx and cfg.annotated_gpx.combine_trip_file))
     do_overview = False if (args.no_overview or args.unit) else cfg.maps.include_day_overview
     do_archive_gpx = False if args.no_archive_gpx else cfg.maps.archive_source_gpx
+    do_sync_output = False if args.no_sync_output else cfg.maps.sync_units_from_output
 
     if (
         args.no_elevation
@@ -3786,6 +3891,24 @@ def main() -> int:
 
     day_plans, _ = build_trip_plan(cfg)
 
+    # Load shared waypoints first so disk-synced unit summaries get nearest-waypoint data
+    shared_waypoints = load_optional_waypoints(cfg.paths.waypoints_csv)
+    for dp in day_plans:
+        shared_waypoints.extend(dp["gpx"]["waypoints"])
+
+    # Sync units from existing output/<date>/DayXX_YY/ folders BEFORE --unit filtering
+    if do_sync_output:
+        for dp in day_plans:
+            planned_count = len(dp["units"])
+            synced_units, used_disk, differed = sync_day_units_from_output_folders(
+                dp, shared_waypoints, cfg
+            )
+            if used_disk:
+                dp["planned_unit_count"] = planned_count
+                dp["units"] = synced_units
+                dp["synced_from_output"] = True
+                dp["synced_differs_from_plan"] = differed
+
     # Resolve target days (--unit overrides day selection by locating matching days)
     want_units = {u.strip().lower() for u in (args.unit or [])}
     if want_units:
@@ -3800,11 +3923,8 @@ def main() -> int:
         print("No matching days or story units found.")
         return 1
 
-    # Load descriptions (for polished titles + Tier 2 viewing directions) and shared waypoints
+    # Load descriptions (for polished titles + Tier 2 viewing directions)
     descriptions = load_descriptions_by_unit(cfg)
-    shared_waypoints = load_optional_waypoints(cfg.paths.waypoints_csv)
-    for dp in day_plans:
-        shared_waypoints.extend(dp["gpx"]["waypoints"])
 
     combined_tracks: list[gpxpy.gpx.GPXTrack] = []
     combined_waypoints: list[gpxpy.gpx.GPXWaypoint] = []
@@ -3828,9 +3948,19 @@ def main() -> int:
             else prepared_all
         )
 
+        unit_src_note = ""
+        if dp.get("synced_differs_from_plan"):
+            plan_kind = "manual" if dp.get("split_source") == "manual" else "DP"
+            unit_src_note = (
+                f"; synced from output\\{date_str} "
+                f"(planned: {dp['planned_unit_count']} {plan_kind})"
+            )
+        elif dp.get("split_source") == "manual":
+            unit_src_note = "; manual splits"
+
         print(
             f"\nDAY {day_num:02d} ({date_str}) — {dp['gpx']['route_title']}\n"
-            f"  Units      : {len(prepared_selected)} selected (of {len(prepared_all)})\n"
+            f"  Units      : {len(prepared_selected)} selected (of {len(prepared_all)}{unit_src_note})\n"
             f"  Output dir : {out_dir}"
         )
 

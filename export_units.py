@@ -805,11 +805,94 @@ def partition_story_units_dp(
     return [(items[st:en], gaps[st] if st > 0 else None) for st, en in bounds]
 
 
+def resolve_manual_splits_for_day(
+    day_num: int,
+    date_str: str,
+    cfg: CairnConfig,
+) -> list[str] | None:
+    """Return configured manual unit-start filenames for ``(day_num, date_str)``, or ``None``."""
+    splits = cfg.story_units.manual_splits
+    if not splits:
+        return None
+    if date_str in splits:
+        return splits[date_str]
+
+    by_lower = {k.strip().lower(): v for k, v in splits.items()}
+    for candidate in (
+        date_str.lower(),
+        str(day_num),
+        f"{day_num:02d}",
+        f"day{day_num}",
+        f"day{day_num:02d}",
+    ):
+        if candidate in by_lower:
+            return by_lower[candidate]
+    return None
+
+
+def partition_story_units_manual(
+    items: list[dict],
+    start_filenames: list[str],
+    cfg: CairnConfig,
+    day_label: str = "",
+) -> list[tuple[list[dict], dict | None]]:
+    """Partition a day's chronological items at explicit unit-start filenames.
+
+    Unit 01 always begins at index 0 (whether or not the day's first filename
+    is listed). Missing filenames raise a clear ``ValueError`` so typos are
+    caught immediately rather than silently shifting splits.
+    """
+    if not items:
+        return []
+
+    idx_by_name = {it["filename"].lower(): idx for idx, it in enumerate(items)}
+    cut_indices: set[int] = {0}
+    missing: list[str] = []
+
+    for fn in start_filenames:
+        clean = Path(str(fn).strip()).name
+        idx = idx_by_name.get(clean.lower())
+        if idx is None:
+            missing.append(clean)
+        else:
+            cut_indices.add(idx)
+
+    if missing:
+        prefix = f"{day_label}: " if day_label else ""
+        raise ValueError(
+            f"{prefix}story_units.manual_splits filename(s) not found in day's media: "
+            f"{', '.join(missing)}"
+        )
+
+    cuts = sorted(cut_indices)
+    units: list[tuple[list[dict], dict | None]] = []
+    max_items = cfg.story_units.max_items_per_unit
+
+    for i, st in enumerate(cuts):
+        en = cuts[i + 1] if i + 1 < len(cuts) else len(items)
+        u_items = items[st:en]
+        if len(u_items) > max_items:
+            prefix = f"{day_label} " if day_label else ""
+            print(
+                f"  [WARN] {prefix}manual unit #{i + 1:02d} has {len(u_items)} items "
+                f"(exceeds max_items_per_unit={max_items}; honoring manual override)."
+            )
+        if st == 0:
+            in_gap = None
+        else:
+            in_gap = {**gap_metrics(items[st - 1], items[st], cfg), "is_manual": True}
+        units.append((u_items, in_gap))
+
+    return units
+
+
 def format_gap_reason(gap: dict | None) -> str:
     """Format an incoming split gap into a compact human-readable label."""
     if gap is None:
         return "start of day"
     parts = []
+    if gap.get("is_manual"):
+        parts.append("[MANUAL]")
     if gap["is_large_gap"]:
         parts.append("[LARGE]")
     if gap["phase_change"]:
@@ -1391,7 +1474,19 @@ def build_trip_plan(cfg: CairnConfig | None = None) -> tuple[list[dict], list[di
                 else None
             )
 
-        raw_units = partition_story_units_dp(items, cfg)
+        manual_starts = resolve_manual_splits_for_day(day_num, date_str, cfg)
+        if manual_starts is not None:
+            raw_units = partition_story_units_manual(
+                items,
+                manual_starts,
+                cfg,
+                day_label=f"Day {day_num:02d} ({date_str})",
+            )
+            split_source = "manual"
+        else:
+            raw_units = partition_story_units_dp(items, cfg)
+            split_source = "dp"
+
         unit_summaries = []
         for u_idx, (u_items, in_gap) in enumerate(raw_units, start=1):
             unit_id = f"Day{day_num:02d}_{u_idx:02d}"
@@ -1406,6 +1501,7 @@ def build_trip_plan(cfg: CairnConfig | None = None) -> tuple[list[dict], list[di
                 "gpx": gpx,
                 "units": unit_summaries,
                 "reassigned": reassigned_by_date.get(date_str, []),
+                "split_source": split_source,
             }
         )
 
@@ -1464,9 +1560,10 @@ def export_day(
     manifest_path = review_dir / "manifest.md"
 
     total_items = sum(u["count"] for u in units)
+    split_note = " — manual splits" if day_plan.get("split_source") == "manual" else ""
     print(
         f"\nDAY {day_num} ({date_str}) — {day_plan['gpx']['route_title']}\n"
-        f"  Units      : {len(units)} story units ({total_items} items)\n"
+        f"  Units      : {len(units)} story units ({total_items} items{split_note})\n"
         f"  Output dir : {day_out_dir}\n"
         f"  Review dir : {review_dir} (contact sheets: {'ON' if do_sheets else 'OFF'})"
     )

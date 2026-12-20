@@ -99,6 +99,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "unit_base_cost": 10.5,
         "phase_change_bonus": 6.0,
         "large_gap_bonus": 14.0,
+        "manual_splits": {},
     },
     "contact_sheet": {
         "enabled": False,
@@ -110,6 +111,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "maps": {
         "output_subdir": "_maps",
         "archive_source_gpx": True,
+        "sync_units_from_output": True,
         "basemap": "Esri.TopoHybrid",
         "show_gnis_features": True,
         "contour_source": "3dep_dem",
@@ -270,6 +272,7 @@ class StoryUnitsConfig:
     unit_base_cost: float
     phase_change_bonus: float
     large_gap_bonus: float
+    manual_splits: dict[str, list[str]]
 
 
 @dataclass(frozen=True)
@@ -289,6 +292,7 @@ class MapsConfig:
 
     output_subdir: str
     archive_source_gpx: bool
+    sync_units_from_output: bool
     basemap: str
     show_gnis_features: bool
     contour_source: str
@@ -487,6 +491,9 @@ def resolve_timezone(
         return raw, timezone(delta), (explicit_label or f"UTC{off_str}")
 
 
+FREEFORM_DICT_KEYS: frozenset[str] = frozenset({"story_units.manual_splits"})
+
+
 def _deep_merge_config(
     defaults: dict[str, Any],
     overrides: dict[str, Any],
@@ -499,7 +506,9 @@ def _deep_merge_config(
         if key not in merged:
             print(f"[CONFIG WARN] Unknown configuration key ignored: '{full_key}'", file=sys.stderr)
             continue
-        if isinstance(merged[key], dict) and isinstance(val, dict):
+        if full_key in FREEFORM_DICT_KEYS:
+            merged[key] = copy.deepcopy(val) if isinstance(val, dict) else ({} if val is None else val)
+        elif isinstance(merged[key], dict) and isinstance(val, dict):
             merged[key] = _deep_merge_config(merged[key], val, prefix=full_key)
         else:
             merged[key] = val
@@ -567,6 +576,8 @@ def _parse_yaml_scalar(raw: str) -> Any:
         if val[0] == '"':
             return inner.replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\")
         return inner.replace("''", "'")
+    if val == "{}":
+        return {}
     if val.startswith("[") and val.endswith("]"):
         inner = val[1:-1].strip()
         if not inner:
@@ -587,56 +598,98 @@ def _parse_yaml_scalar(raw: str) -> Any:
 def _parse_yaml_fallback(yaml_text: str) -> dict[str, Any]:
     """Pure-Python fallback parser for cairn-log's section-based ``config.yml``.
 
-    Supports top-level mappings, nested section mappings, block lists, inline
-    lists, comments, quoted strings, booleans, ints, floats, and ``null`` so
-    ``config.py`` still works cleanly even before ``pip install PyYAML``.
+    Supports nested mappings, block lists, inline lists, empty ``{}`` dicts,
+    comments, quoted strings, booleans, ints, floats, and ``null`` so
+    ``config.py`` works cleanly even before ``pip install PyYAML``.
     """
-    root: dict[str, Any] = {}
-    current_section: dict[str, Any] | None = None
-    current_list_target: list[Any] | None = None
-
+    lines: list[tuple[int, str]] = []
     for raw_line in yaml_text.splitlines():
         if not raw_line.strip() or raw_line.lstrip().startswith("#"):
             continue
         indent = len(raw_line) - len(raw_line.lstrip(" "))
-        stripped = raw_line.strip()
+        lines.append((indent, raw_line.strip()))
 
-        # List item under an active list key
-        if stripped.startswith("- ") or stripped == "-":
-            if current_list_target is None:
-                raise ValueError(f"Unexpected YAML list item without parent key: {raw_line}")
+    root: dict[str, Any] = {}
+    stack: list[tuple[int, Any]] = [(-1, root)]
+
+    for idx, (indent, stripped) in enumerate(lines):
+        is_list_item = stripped.startswith("- ") or stripped == "-"
+        while len(stack) > 1:
+            top_indent, top_obj = stack[-1]
+            if isinstance(top_obj, list) and is_list_item and indent >= top_indent:
+                break
+            if indent <= top_indent:
+                stack.pop()
+            else:
+                break
+
+        parent = stack[-1][1]
+
+        if is_list_item:
+            if not isinstance(parent, list):
+                raise ValueError(f"Unexpected YAML list item without parent key: {stripped}")
             item_raw = stripped[2:] if stripped.startswith("- ") else ""
-            current_list_target.append(_parse_yaml_scalar(item_raw))
+            parent.append(_parse_yaml_scalar(item_raw))
             continue
 
         if ":" not in stripped:
-            raise ValueError(f"Invalid YAML line in config file: {raw_line}")
+            raise ValueError(f"Invalid YAML line in config file: {stripped}")
 
         key_part, _, val_part = stripped.partition(":")
-        key = key_part.strip()
-        val_clean = _strip_inline_yaml_comment(val_part).strip()
-
-        if indent == 0:
-            current_list_target = None
-            if not val_clean:
-                sec: dict[str, Any] = {}
-                root[key] = sec
-                current_section = sec
-            else:
-                root[key] = _parse_yaml_scalar(val_clean)
-                current_section = None
+        raw_key = key_part.strip()
+        if len(raw_key) >= 2 and (
+            (raw_key[0] == '"' and raw_key[-1] == '"')
+            or (raw_key[0] == "'" and raw_key[-1] == "'")
+        ):
+            key = raw_key[1:-1]
         else:
-            if current_section is None:
-                raise ValueError(f"Indented YAML key '{key}' has no parent section.")
-            if not val_clean:
-                new_list: list[Any] = []
-                current_section[key] = new_list
-                current_list_target = new_list
+            key = raw_key
+
+        val_clean = _strip_inline_yaml_comment(val_part).strip()
+        if not isinstance(parent, dict):
+            raise ValueError(f"YAML key '{key}' cannot appear directly inside a list.")
+
+        if not val_clean:
+            if idx + 1 < len(lines):
+                next_indent, next_stripped = lines[idx + 1]
+                next_is_list = next_stripped.startswith("- ") or next_stripped == "-"
+                if next_is_list and next_indent >= indent:
+                    new_list: list[Any] = []
+                    parent[key] = new_list
+                    stack.append((indent, new_list))
+                elif next_indent > indent:
+                    new_dict: dict[str, Any] = {}
+                    parent[key] = new_dict
+                    stack.append((indent, new_dict))
+                else:
+                    parent[key] = None
             else:
-                current_section[key] = _parse_yaml_scalar(val_clean)
-                current_list_target = None
+                parent[key] = None
+        else:
+            parent[key] = _parse_yaml_scalar(val_clean)
 
     return root
+
+
+def _normalize_manual_splits(raw: Any) -> dict[str, list[str]]:
+    """Validate and normalize ``story_units.manual_splits`` into ``{day_key: [filenames]}``."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(
+            "story_units.manual_splits must be a mapping of day/date -> list of unit-start filenames."
+        )
+    out: dict[str, list[str]] = {}
+    for k, v in raw.items():
+        day_key = str(k).strip()
+        if not day_key or v is None:
+            continue
+        if not isinstance(v, (list, tuple)):
+            raise ValueError(
+                f"story_units.manual_splits['{day_key}'] must be a list of unit-start filenames."
+            )
+        out[day_key] = [Path(str(fn).strip()).name for fn in v if str(fn).strip()]
+    return out
 
 
 # =============================================================================
@@ -754,6 +807,7 @@ def load_config(config_path: Path | str | None = None) -> CairnConfig:
         unit_base_cost=float(u_sec["unit_base_cost"]),
         phase_change_bonus=float(u_sec["phase_change_bonus"]),
         large_gap_bonus=float(u_sec["large_gap_bonus"]),
+        manual_splits=_normalize_manual_splits(u_sec.get("manual_splits")),
     )
 
     cs_sec = merged["contact_sheet"]
@@ -814,6 +868,7 @@ def load_config(config_path: Path | str | None = None) -> CairnConfig:
     maps_cfg = MapsConfig(
         output_subdir=str(mp_sec["output_subdir"] or "").strip(),
         archive_source_gpx=bool(mp_sec["archive_source_gpx"]),
+        sync_units_from_output=bool(mp_sec["sync_units_from_output"]),
         basemap=str(mp_sec["basemap"]).strip() or "Esri.TopoHybrid",
         show_gnis_features=bool(mp_sec["show_gnis_features"]),
         contour_source=contour_source,

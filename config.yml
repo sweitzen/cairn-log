@@ -143,6 +143,19 @@ story_units:
   phase_change_bonus: 6.0        # Split reward on PRE->TRAIL or TRAIL->POST boundary
   large_gap_bonus: 14.0          # Split reward across a >= large_gap_min / large_gap_mi gap
 
+  # Optional per-day manual split overrides (replaces DP partitioning for that day).
+  # Key by ISO date ("YYYY-MM-DD", recommended) or 1-based day number ("1").
+  # List the first filename of each story unit after Unit 01 (Unit 01 always starts
+  # at the day's first item; including it is optional and harmless).
+  # Leave as {} to use automatic DP partitioning on every day.
+  manual_splits:
+    "2026-11-21":
+      - "20261121_132910.jpg"    # Day01_02: Chiricahua National Park & Organ Pipe
+      - "20261121_141323.jpg"    # Day01_03: Organ Pipe Close-Ups to China Boy
+      - "20261121_143159.jpg"    # Day01_04: Ancient Stream Beds & Massai Point
+      - "20261121_145241.jpg"    # Day01_05: Massai Point Picnic Lunch & Mexican Jays
+      - "20261121_151810.jpg"    # Day01_06: Bonita Canyon Descent & Sea Captain
+
 
 # -----------------------------------------------------------------------------
 # Contact Sheet Rendering (export_units.py)
@@ -172,6 +185,12 @@ maps:
   # matching how media_metadata_tagger.py syncs descriptions into _review/).
   # Override per run with --no-archive-gpx.
   archive_source_gpx: true
+
+  # Automatically regroup a day's GPX-aligned media to match existing
+  # output/<YYYY-MM-DD>/DayXX_YY/ folders on disk (captures manual folder splits
+  # and photo moves/culls even before updating story_units.manual_splits).
+  # Override per run with --no-sync-output.
+  sync_units_from_output: true
 
   # Basemap preset for 2D map cards (all free, no API keys required):
   #   - "Esri.TopoHybrid" : High-res Esri World Imagery (up to z18) + pale ice cyan
