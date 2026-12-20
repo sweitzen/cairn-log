@@ -53,6 +53,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "photos_dir": "data/photos",
         "descriptions_dir": "data/descriptions",
         "waypoints_csv": "data/waypoints.csv",
+        "field_notes": "data/field_notes.md",
         "timeline_json": None,
         "output_dir": "output",
         "review_subdir": "_review",
@@ -211,6 +212,7 @@ class PathsConfig:
     photos_dir: Path
     descriptions_dir: Path
     waypoints_csv: Path
+    field_notes: Path
     timeline_json: Path | None
     output_dir: Path
     review_subdir: str
@@ -722,6 +724,7 @@ def config_to_serializable_dict(cfg: CairnConfig) -> dict[str, Any]:
             "photos_dir": _p(cfg.paths.photos_dir),
             "descriptions_dir": _p(cfg.paths.descriptions_dir),
             "waypoints_csv": _p(cfg.paths.waypoints_csv),
+            "field_notes": _p(cfg.paths.field_notes),
             "timeline_json": _p(cfg.paths.timeline_json),
             "output_dir": _p(cfg.paths.output_dir),
             "review_subdir": cfg.paths.review_subdir,
@@ -952,6 +955,9 @@ def load_config(
         waypoints_csv = _resolve_trip_relative_path(
             trip_path_overrides.get("waypoints_csv"), trip_root, trip_root / "waypoints.csv"
         )
+        field_notes = _resolve_trip_relative_path(
+            trip_path_overrides.get("field_notes"), trip_root, trip_root / "field_notes.md"
+        )
         output_dir = _resolve_trip_relative_path(
             trip_path_overrides.get("output_dir"), trip_root, trip_root / "output"
         )
@@ -969,6 +975,7 @@ def load_config(
         photos_dir = Path(str(p_sec["photos_dir"]))
         descriptions_dir = Path(str(p_sec["descriptions_dir"]))
         waypoints_csv = Path(str(p_sec["waypoints_csv"]))
+        field_notes = Path(str(p_sec["field_notes"]))
         output_dir = Path(str(p_sec["output_dir"]))
         output_xlsx = Path(str(p_sec["output_xlsx"]))
         timeline_json = _resolve_effective_timeline_path(
@@ -982,6 +989,7 @@ def load_config(
         photos_dir=photos_dir,
         descriptions_dir=descriptions_dir,
         waypoints_csv=waypoints_csv,
+        field_notes=field_notes,
         timeline_json=timeline_json,
         output_dir=output_dir,
         review_subdir=str(p_sec["review_subdir"] or "").strip(),

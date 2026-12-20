@@ -80,6 +80,7 @@ cairn-log/
         ├── trip.yml                 # Only this trip's overrides (timezone, manual_splits, clip window)
         ├── sources.yml              # Read-only pointers to your external master photo folders
         ├── waypoints.csv            # Optional named route landmarks
+        ├── field_notes.md           # Optional timestamped/GPS/frame-anchored trail notes log
         ├── gpx/                     # Recorded (.gpx) or synthesized (photo-*.gpx) tracks
         ├── descriptions/            # Master human-edited DayXX_YY_descriptions.md files
         └── output/                  # 100% disposable & regenerable outputs for this trip
@@ -112,7 +113,7 @@ cairn-log/
 
 | Command | Purpose | Common Examples |
 | :--- | :--- | :--- |
-| **`init`** | Scaffold a new trip workspace under `trips/<slug>/` | `python cairn.py init 2026-11-21_chiricahua --tz America/Phoenix --tz-label MST` |
+| **`init`** | Scaffold a new trip workspace under `trips/<slug>/` (add `--with-notes` for starter `field_notes.md`) | `python cairn.py init 2026-11-21_chiricahua --tz America/Phoenix --tz-label MST` |
 | **`status`** | Show per-day pipeline progress & file inventory | `python cairn.py status` |
 | **`synth`** | Synthesize daily GPX 1.1 tracks from geotagged photos + optional Google Timeline (`api.heigit.org` ORS v2 + USGS 3DEP DEM) | `python cairn.py synth --all --mode routed --clip-to-photos 15 --title "chiricahua"` |
 | **`check`** | Read-only EXIF vs. GPX timestamp, timezone & spatial alignment diagnostic | `python cairn.py check` |
@@ -141,7 +142,8 @@ src/cairn_log/
 │   ├── gpx_io.py           # Unified GPX parser, elevation smoothing, interpolation, track slicing, waypoints
 │   ├── media_io.py         # Unified EXIF + MP4 mvhd metadata extraction & HEIC registration
 │   ├── photo_sources.py    # Non-destructive sources.yml / local folder discovery & collision checks
-│   └── descriptions.py     # Decoupled DayXX_YY_descriptions.md parser, filter & bundle/unbundle
+│   ├── descriptions.py     # Decoupled DayXX_YY_descriptions.md parser, filter & bundle/unbundle
+│   └── field_notes.py      # Optional field_notes.md parser, privacy filter & GPX/unit matcher
 ├── terrain/                # Shared geospatial web services & disk caches
 │   ├── tiles.py            # Basemap presets (Esri.TopoHybrid, USGS.Hybrid, USTopo, OpenTopoMap) & XYZ stitcher
 │   ├── dem.py              # USGS 3DEP 10m F32 DEM fetcher, bilinear sampler, vector contours & dynamic labels
@@ -212,6 +214,35 @@ On Android: **Settings → Location → Location services → Timeline → Expor
 Once `cairn units` exports a day's `DayXX_YY/` subfolders and `_review/manifest.md`, the workflow shifts from Python to authoring one `DayXX_YY_descriptions.md` file per story unit under `trips/<slug>/descriptions/<YYYY-MM-DD>/`.
 
 These files can be **written purely by hand**, **edited by AI**, or **generated with an LLM from your photos and trail notes**. Because crafting accurate, voice-consistent stories and per-frame annotations across dozens of units is the most time-consuming part of any trip, the two-phase LLM workflow below is designed to keep visual accuracy high during initial drafting and then polish cross-day consistency and human voice in a separate audit pass.
+
+### Persistent Field Notes (`field_notes.md`)
+
+Instead of leaving raw recollections, pacing notes, or private thoughts buried inside ephemeral LLM chats, you can keep an optional **`trips/<slug>/field_notes.md`** file inside your trip folder (scaffold a starter template anytime with `python cairn.py init <slug> --with-notes`). When present, `cairn units` automatically ingests it into each day's `manifest.md` without affecting story-unit splits or the 24-item cap; when absent, it is silently ignored.
+
+```markdown
+# Trip Field Notes
+
+## Trip
+- Nutrition: 1 RecPak per lunch + trail dough; legs felt much fresher than last year.
+- [private] Personal reminder archived on the NAS only (omitted from manifest.md).
+
+## 2026-11-22
+- Morning note: cool and clear at Hermit's Rest, light pack check before stepping off.
+- [14:45] Loose cobbles on the upper switchbacks; trekking poles helped on the steep steps.
+- [15:20 | 36.0598, -112.2219 | audio] Voice memo from GPS Logger: first good look down into Hermit Gorge.
+- [20261122_144715.jpg] That darkened bare dirt patch looked almost cleared for a bivy site.
+- [16:10 | private] Private observation about another hiker—kept in archive, omitted from manifest.md.
+```
+
+* **Optional `[...]` prefix tokens** (pipe-delimited, any order):
+  * `HH:MM` / `HH:MM:SS` / `H:MM AM/PM` — interpreted in `trip.timezone`; `cairn units` interpolates exact trail mile and elevation from the day's GPX and attaches the note to the enclosing (or nearest) story unit.
+  * `lat, lon` — optional explicit GPS coordinates (e.g., from GPS Logger or off-track stops).
+  * `filename.jpg` / `.mp4` — pins the note directly to that frame and resolves its `#NN` row inside the unit's `### Field Notes` block.
+  * `private` — stays permanently archived in `field_notes.md` while omitted from `manifest.md` by default (pass `--include-private-notes` on `cairn units` to include).
+  * Source/category tags (`audio`, `retro`, etc.) — preserved as lightweight badges in `manifest.md`.
+* **Two ways to use it:** Populate notes *before* drafting (so `manifest.md` delivers them to the LLM automatically in chronological order), **or** harvest recollections *after* a day's chat using the harvest prompt below so thoughts trimmed from public stories are still preserved with your trip archive.
+
+---
 
 ### Phase 1: Unit-by-Unit Initial Drafting
 
@@ -325,6 +356,26 @@ structure:
 ### Day [X] Trail Notes & Commentary
 - [Paste any morning wakeup/condensation notes from the previous night, pacing/nutrition/hydration/gear notes, wildlife
   or ranger/hiker encounters, split-day Part 1 carryover notes, or special context for specific frames here.]
+````
+
+---
+
+#### Suggested Post-Chat Field Notes Harvest Prompt *(Optional — End of Each Day's Chat)*
+
+After finishing a day's `DayXX_YY_descriptions.md` files, paste this quick follow-up before closing the chat so every recollection you shared (including details cut for length or privacy) is preserved in `trips/<slug>/field_notes.md`:
+
+````text
+Before we close Day [X], compile a clean `## [YYYY-MM-DD]` section ready to append to my trip's `field_notes.md`
+capturing **every** trail note, recollection, personal aside, gear/nutrition/pacing comment, wildlife or hiker
+encounter, and frame-specific observation I shared during this chat—including thoughts that did not make it into the
+final `## Story` or `## Media` text.
+
+Format each bullet using `cairn-log`'s `field_notes.md` syntax:
+- Put general day-level recollections as plain bullets (`- ...`).
+- Prefix frame-specific notes with ``[`filename.jpg` | retro]`` and timestamped route observations with
+  `[HH:MM | retro]` using timestamps from `manifest.md`.
+- Mark any sensitive or personal-only remarks with `private` (e.g., `[16:10 | private | retro]`).
+- Keep my voice and facts accurate without inventing new details. Output as a single Markdown code block.
 ````
 
 ---

@@ -59,6 +59,7 @@ paths:
   photos_dir: "data/photos"
   descriptions_dir: "data/descriptions"
   waypoints_csv: "data/waypoints.csv"
+  field_notes: "data/field_notes.md"     # Optional trail notes log (trip workspace uses trips/<slug>/field_notes.md)
   timeline_json: null
   output_dir: "output"
   output_xlsx: "output/gpx_tracks.xlsx"

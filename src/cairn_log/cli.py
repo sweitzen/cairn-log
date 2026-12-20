@@ -99,6 +99,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--photos", nargs="+", default=None, help="Optional master photo directory path(s) to prefill in sources.yml.")
     p_init.add_argument("--sheet-title", type=str, default=None, help="Optional default Google Sheet title.")
     p_init.add_argument("--clip-to-photos", type=float, default=None, metavar="MIN", help="Optional default Timeline clip padding (minutes).")
+    p_init.add_argument("--with-notes", action="store_true", help="Also create a starter field_notes.md template inside the trip folder.")
     p_init.add_argument("--force", action="store_true", help="Write missing template files inside an existing directory.")
     p_init.set_defaults(handler=workspace.run_init)
 

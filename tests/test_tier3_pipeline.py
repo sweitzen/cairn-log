@@ -514,5 +514,113 @@ class TestTier3EndToEndWorkflow(unittest.TestCase):
                 os.chdir(orig_cwd)
 
 
+    def test_field_notes_ingestion_and_privacy(self) -> None:
+        """Verify field_notes.md silent absence, init --with-notes, GPX/frame/unit placement, and [private] filtering."""
+        from cairn_log.cli import main as cli_main
+        from cairn_log.core.yaml_io import load_yaml_file
+
+        orig_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ws = t / "repo_ws"
+            ws.mkdir()
+            shutil.copy2(REPO_ROOT / "config.yml", ws / "config.yml")
+
+            raw_dir = t / "raw_photos/2026-11-22"
+            shots = [
+                ("20261122_140000.jpg", "2026:11:22 14:00:00", 36.0607, -112.2121),
+                ("20261122_140500.jpg", "2026:11:22 14:05:00", 36.0604, -112.2140),
+                ("20261122_141000.jpg", "2026:11:22 14:10:00", 36.0602, -112.2160),
+                ("20261122_141500.jpg", "2026:11:22 14:15:00", 36.0600, -112.2190),
+                ("20261122_160000.jpg", "2026:11:22 16:00:00", 36.0598, -112.2210),
+                ("20261122_160500.jpg", "2026:11:22 16:05:00", 36.0597, -112.2218),
+                ("20261122_161000.jpg", "2026:11:22 16:10:00", 36.0596, -112.2225),
+                ("20261122_161500.jpg", "2026:11:22 16:15:00", 36.0595, -112.2230),
+            ]
+            for fn, dt_s, lat, lon in shots:
+                _make_geotagged_jpg(raw_dir / fn, dt_s, lat, lon, 1800.0)
+
+            try:
+                os.chdir(ws)
+
+                # 1. `init` WITHOUT --with-notes does not create field_notes.md; pipeline ignores its absence silently
+                self.assertEqual(
+                    cli_main(["init", "2026-11-22-fn-test", "--tz", "America/Phoenix", "--tz-label", "MST", "--photos", str(raw_dir)]),
+                    0,
+                )
+                trip_dir = ws / "trips/2026-11-22-fn-test"
+                self.assertFalse((trip_dir / "field_notes.md").exists())
+
+                self.assertEqual(cli_main(["synth", "--all", "--mode", "breadcrumb", "--elevation", "exif", "--title", "hermit-trail"]), 0)
+                self.assertEqual(cli_main(["units", "--all"]), 0)
+                manifest_path = trip_dir / "output/2026-11-22/_review/manifest.md"
+                m_no_notes = manifest_path.read_text(encoding="utf-8")
+                self.assertNotIn("## Field Notes", m_no_notes)
+                self.assertNotIn("### Field Notes", m_no_notes)
+
+                # 2. `init --with-notes --force` creates the starter template cleanly
+                self.assertEqual(
+                    cli_main(["init", "2026-11-22-fn-test", "--tz", "America/Phoenix", "--tz-label", "MST", "--photos", str(raw_dir), "--with-notes", "--force"]),
+                    0,
+                )
+                self.assertTrue((trip_dir / "field_notes.md").is_file())
+
+                # Set explicit 2-unit manual split (4 items each) so we test in-unit, frame, en-route, and after-unit placement
+                trip_yml = trip_dir / "trip.yml"
+                trip_yml.write_text(
+                    'trip:\n  timezone: "America/Phoenix"\n  timezone_label: "MST"\n  default_days: null\n\n'
+                    'story_units:\n  manual_splits:\n    "2026-11-22":\n      - "20261122_160000.jpg"\n',
+                    encoding="utf-8",
+                )
+
+                # Populate field_notes.md with every supported feature
+                (trip_dir / "field_notes.md").write_text(
+                    "# Trip Field Notes\n\n"
+                    "## Trip\n"
+                    "- RecPaks kept our legs noticeably fresher than last year.\n"
+                    "- [private] Private trip-level reminder never shown by default.\n\n"
+                    "## 2026-11-22\n"
+                    "- Cool, crystal-clear morning at Hermit's Rest.\n"
+                    "- [14:07] Loose cobbles on the upper switchbacks.\n"
+                    "- [15:10 | 36.0599, -112.2200 | audio] Voice memo mid-gap en route down Hermit Gorge.\n"
+                    "- [20261122_160500.jpg | retro] Darkened bare dirt patch looked almost cleared for a bivy.\n"
+                    "- [16:12 | private] Private remark about another hiker on the bench.\n"
+                    "- [20261122_missing.jpg] Typo test falls back cleanly to day notes.\n",
+                    encoding="utf-8",
+                )
+
+                # 3. Default `units` omits [private] notes, maps visible notes, preserves exact 4+4 item counts
+                self.assertEqual(cli_main(["units", "--all"]), 0)
+                self.assertEqual(len(list((trip_dir / "output/2026-11-22/Day01_01").glob("*.jpg"))), 4)
+                self.assertEqual(len(list((trip_dir / "output/2026-11-22/Day01_02").glob("*.jpg"))), 4)
+
+                m_default = manifest_path.read_text(encoding="utf-8")
+                self.assertIn("## Field Notes", m_default)
+                self.assertIn("RecPaks kept our legs noticeably fresher", m_default)
+                self.assertIn("Cool, crystal-clear morning at Hermit's Rest.", m_default)
+                self.assertIn("Loose cobbles on the upper switchbacks.", m_default)
+                self.assertIn("Voice memo mid-gap en route down Hermit Gorge.", m_default)
+                self.assertIn("audio", m_default)
+                self.assertIn("en route", m_default)
+                self.assertIn("#02 (`20261122_160500.jpg`)", m_default)
+                self.assertIn("Darkened bare dirt patch", m_default)
+                self.assertIn("2 `[private]` note(s) omitted", m_default)
+                self.assertNotIn("Private trip-level reminder", m_default)
+                self.assertNotIn("Private remark about another hiker", m_default)
+
+                # 4. `--include-private-notes` includes private entries explicitly
+                self.assertEqual(cli_main(["units", "--all", "--no-copy", "--include-private-notes"]), 0)
+                m_priv = manifest_path.read_text(encoding="utf-8")
+                self.assertIn("Private trip-level reminder", m_priv)
+                self.assertIn("Private remark about another hiker", m_priv)
+
+                # 5. `status` and `_resolved_config.yml` both reflect field_notes.md cleanly
+                self.assertEqual(cli_main(["status"]), 0)
+                snap = load_yaml_file(trip_dir / "output/_resolved_config.yml")
+                self.assertTrue(snap["paths"]["field_notes"].endswith("field_notes.md"))
+            finally:
+                os.chdir(orig_cwd)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

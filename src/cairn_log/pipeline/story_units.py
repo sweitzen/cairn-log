@@ -16,6 +16,12 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from cairn_log.config import CairnConfig, DEFAULT_CONFIG_PATH, load_config, save_resolved_config
+from cairn_log.core.field_notes import (
+    DayFieldNotesPlan,
+    assign_day_notes_to_units,
+    format_field_note_markdown,
+    load_field_notes,
+)
 from cairn_log.core.geo import format_duration, haversine_m, m_to_mi
 from cairn_log.core.gpx_io import (
     interpolate_gpx,
@@ -589,6 +595,7 @@ def write_day_manifest(
     manifest_path: Path,
     cfg: CairnConfig,
     include_sheets: bool = False,
+    notes_plan: DayFieldNotesPlan | None = None,
 ) -> None:
     """Write ``manifest.md`` summarizing the day and every story unit for LLM review."""
     tz_lbl = cfg.trip.tz_label
@@ -634,6 +641,29 @@ def write_day_manifest(
             f"- **Midnight Rollover Reassignments:** {len(reassigned_for_day)} late-night item(s) pulled back "
             f"from the next calendar folder based on {tz_lbl} timestamp"
         )
+
+    if notes_plan is not None and notes_plan.has_any:
+        priv_part = (
+            f" ({notes_plan.hidden_private_count} `[private]` note(s) omitted)"
+            if notes_plan.hidden_private_count
+            else ""
+        )
+        lines.append(
+            f"- **Field Notes:** {notes_plan.visible_count} note(s) ingested from "
+            f"`{notes_plan.source_path.name if notes_plan.source_path else 'field_notes.md'}`{priv_part}"
+        )
+
+    if notes_plan is not None and (notes_plan.trip_notes or notes_plan.day_notes):
+        lines.extend(["", "## Field Notes"])
+        if notes_plan.trip_notes:
+            lines.append("### Trip-Wide Notes")
+            for entry in notes_plan.trip_notes:
+                lines.append(format_field_note_markdown(entry, tz_lbl))
+        if notes_plan.day_notes:
+            if notes_plan.trip_notes:
+                lines.extend(["", f"### Day {day_num} ({date_str}) Notes"])
+            for entry in notes_plan.day_notes:
+                lines.append(format_field_note_markdown(entry, tz_lbl))
 
     # Compact day-level overview table across all story units
     if include_sheets:
@@ -728,6 +758,12 @@ def write_day_manifest(
                 w_parts.append(f"end {u['nearest_wpt_end'][1]:.2f} mi from {u['nearest_wpt_end'][0]}")
             lines.append(f"- **Nearest Named Waypoint:** {' ; '.join(w_parts)}")
 
+        u_notes = notes_plan.unit_notes.get(u["unit_id"], []) if notes_plan is not None else []
+        if u_notes:
+            lines.extend(["", "### Field Notes"])
+            for entry in u_notes:
+                lines.append(format_field_note_markdown(entry, tz_lbl))
+
         # Numbered item list matching #01..#NN on the contact sheet
         lines.extend(
             [
@@ -774,8 +810,15 @@ def build_trip_plan(cfg: CairnConfig | None = None) -> tuple[list[dict], list[di
     if not gpx_dir.exists():
         raise FileNotFoundError(f"GPX directory not found: {gpx_dir.resolve()}")
 
-    # 1. Load optional external waypoints + GPX tracks keyed by local date
+    # 1. Load optional external waypoints, field notes & GPX tracks keyed by local date
     shared_waypoints = load_optional_waypoints(cfg.paths.waypoints_csv)
+    field_notes_doc = load_field_notes(cfg.paths.field_notes, local_tz)
+    if field_notes_doc is not None and field_notes_doc.total_count > 0:
+        priv_s = f", {field_notes_doc.private_count} private" if field_notes_doc.private_count else ""
+        print(
+            f"Field notes  : {field_notes_doc.source_path} "
+            f"({field_notes_doc.total_count} note(s) across {len(field_notes_doc.dates)} day(s){priv_s})"
+        )
     gpx_by_date: dict[str, dict] = {}
     for gf in sorted(gpx_dir.glob("*.gpx")):
         g = load_gpx_file(gf, cfg)
@@ -882,6 +925,7 @@ def build_trip_plan(cfg: CairnConfig | None = None) -> tuple[list[dict], list[di
                 "units": unit_summaries,
                 "reassigned": reassigned_by_date.get(date_str, []),
                 "split_source": split_source,
+                "field_notes_doc": field_notes_doc,
             }
         )
 
@@ -926,6 +970,7 @@ def export_day(
     dry_run: bool = False,
     skip_copy: bool = False,
     render_sheets: bool | None = None,
+    include_private_notes: bool = False,
 ) -> None:
     """Export one day's story-unit subfolders, manifest.md, and optional contact sheets."""
     cfg = cfg or load_config()
@@ -939,6 +984,15 @@ def export_day(
     review_dir = day_out_dir / review_subdir if review_subdir else day_out_dir
     manifest_path = review_dir / "manifest.md"
 
+    notes_plan = assign_day_notes_to_units(
+        day_plan.get("field_notes_doc"),
+        date_str=date_str,
+        gpx=day_plan["gpx"],
+        unit_summaries=units,
+        cfg=cfg,
+        include_private=include_private_notes,
+    )
+
     total_items = sum(u["count"] for u in units)
     split_note = " — manual splits" if day_plan.get("split_source") == "manual" else ""
     print(
@@ -947,6 +1001,14 @@ def export_day(
         f"  Output dir : {day_out_dir}\n"
         f"  Review dir : {review_dir} (contact sheets: {'ON' if do_sheets else 'OFF'})"
     )
+    if notes_plan.has_any:
+        priv_s = f", {notes_plan.hidden_private_count} private omitted" if notes_plan.hidden_private_count else ""
+        print(f"  Field notes: {notes_plan.visible_count} note(s) mapped into manifest.md{priv_s}")
+    if notes_plan.unmatched_filenames:
+        print(
+            f"  [WARN] field_notes.md filename(s) not found in Day {day_num} media: "
+            f"{', '.join(notes_plan.unmatched_filenames)}"
+        )
 
     if dry_run:
         for u in units:
@@ -1003,6 +1065,7 @@ def export_day(
         manifest_path=manifest_path,
         cfg=cfg,
         include_sheets=do_sheets,
+        notes_plan=notes_plan,
     )
     print(f"  [OK] manifest written -> {manifest_path}")
 
@@ -1017,6 +1080,11 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
     sheets_group = parser.add_mutually_exclusive_group()
     sheets_group.add_argument("--sheets", dest="sheets", action="store_true", default=None, help="Generate contact sheets.")
     sheets_group.add_argument("--no-sheets", dest="sheets", action="store_false", help="Skip generating contact sheets.")
+    parser.add_argument(
+        "--include-private-notes",
+        action="store_true",
+        help="Include [private] entries from field_notes.md inside generated manifest.md (omitted by default).",
+    )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1064,6 +1132,7 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
             dry_run=args.dry_run,
             skip_copy=args.no_copy,
             render_sheets=do_sheets,
+            include_private_notes=bool(getattr(args, "include_private_notes", False)),
         )
 
     if not args.dry_run:

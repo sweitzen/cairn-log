@@ -19,6 +19,7 @@ from typing import Any
 
 from cairn_log.config import CairnConfig, load_config
 from cairn_log.core.descriptions import discover_description_files, parse_description_file
+from cairn_log.core.field_notes import FIELD_NOTES_TEMPLATE, load_field_notes
 from cairn_log.core.media_io import extract_media_item
 from cairn_log.core.photo_sources import format_source_summary, in_date_range, match_exclude_pattern, scan_media_files
 from cairn_log.core.yaml_io import dump_yaml_text, load_yaml_file
@@ -61,6 +62,7 @@ def init_trip_workspace(
     photo_dirs: list[str] | None = None,
     sheet_title: str | None = None,
     clip_min: float | None = None,
+    with_notes: bool = False,
     force: bool = False,
 ) -> Path:
     """Create a new self-contained trip directory under ``trips/<slug>/`` (or an explicit path)."""
@@ -135,11 +137,17 @@ def init_trip_workspace(
         src_lines.append("")
         sources_yml.write_text("\n".join(src_lines), encoding="utf-8")
 
+    field_notes_path = trip_root / "field_notes.md"
+    if with_notes and (not field_notes_path.exists() or force):
+        field_notes_path.write_text(FIELD_NOTES_TEMPLATE, encoding="utf-8")
+
     print("=" * 92)
     print(f"CAIRN-LOG :: INITIALIZED TRIP WORKSPACE -> {trip_root}")
     print("=" * 92)
     print(f"  trip.yml      : {trip_yml}")
     print(f"  sources.yml   : {sources_yml}")
+    if with_notes:
+        print(f"  field_notes   : {field_notes_path}")
     print(f"  gpx/          : {trip_root / 'gpx'}")
     print(f"  descriptions/ : {trip_root / 'descriptions'}")
     print(f"  output/       : {trip_root / 'output'}")
@@ -162,6 +170,7 @@ def run_init(args: argparse.Namespace) -> int:
         photo_dirs=args.photos,
         sheet_title=args.sheet_title,
         clip_min=args.clip_to_photos,
+        with_notes=bool(getattr(args, "with_notes", False)),
         force=args.force,
     )
     return 0
@@ -218,6 +227,16 @@ def run_status(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
                 pass
     total_desc = sum(len(v) for v in desc_units_by_date.values())
     print(f"  Descriptions : {total_desc} unit file(s) in {cfg.paths.descriptions_dir}")
+
+    fn_doc = load_field_notes(cfg.paths.field_notes, cfg.trip.tz)
+    if fn_doc is not None:
+        priv_s = f", {fn_doc.private_count} private" if fn_doc.private_count else ""
+        print(
+            f"  Field notes  : {fn_doc.source_path} "
+            f"({fn_doc.total_count} note(s) across {len(fn_doc.dates)} day(s){priv_s})"
+        )
+    else:
+        print("  Field notes  : <none> (optional)")
 
     xlsx_p = cfg.paths.output_xlsx
     xlsx_s = f"{xlsx_p} ({_format_bytes(xlsx_p.stat().st_size)})" if xlsx_p.is_file() else "<not generated>"
