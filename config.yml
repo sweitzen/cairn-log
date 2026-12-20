@@ -67,6 +67,7 @@ paths:
   photos_dir: "data/photos"
   descriptions_dir: "data/descriptions"
   waypoints_csv: "data/waypoints.csv"            # Optional named landmarks CSV
+  timeline_json: "data/Timeline.json"            # Optional Google Timeline JSON export (Android/iOS/Takeout)
 
   # Generated output destinations (100% disposable and regenerable)
   output_dir: "output"
@@ -351,6 +352,14 @@ photo_gpx:
   # Optional photo inclusion & waypoint embedding
   include_gps_status_photos: false  # Skip *_GPS Status.jpg screenshots by default
   include_stop_waypoints: false     # Embed Stop 01..NN <wpt> pins inside generated GPX
+
+  # Optional Google Maps Timeline JSON fusion (auto-used when paths.timeline_json
+  # exists, or pass --timeline <path> / --no-timeline on photos_to_gpx.py)
+  timeline_max_accuracy_m: 100.0      # Drop rawSignals / Records fixes coarser than this (m)
+  timeline_include_raw_signals: true  # Include accuracy-filtered Android rawSignals pings
+  timeline_photo_priority_sec: 120.0  # Suppress Timeline points within +/- this window of a photo
+  timeline_use_activity_profiles: true # Use Timeline walking/driving modes in routed auto profile
+  timeline_allow_photo_free_days: false # Only build photo-free Timeline days if explicitly requested via --day
 
 
 # -----------------------------------------------------------------------------

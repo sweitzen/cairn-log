@@ -68,6 +68,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "photos_dir": "data/photos",
         "descriptions_dir": "data/descriptions",
         "waypoints_csv": "data/waypoints.csv",
+        "timeline_json": "data/Timeline.json",
         "output_dir": "output",
         "review_subdir": "_review",
         "output_xlsx": "output/gpx_tracks.xlsx",
@@ -161,6 +162,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "snap_radius_drive_m": 500,
         "include_gps_status_photos": False,
         "include_stop_waypoints": False,
+        "timeline_max_accuracy_m": 100.0,
+        "timeline_include_raw_signals": True,
+        "timeline_photo_priority_sec": 120.0,
+        "timeline_use_activity_profiles": True,
+        "timeline_allow_photo_free_days": False,
     },
     "google_drive": {
         "default_sheet_title": None,
@@ -215,6 +221,7 @@ class PathsConfig:
     photos_dir: Path
     descriptions_dir: Path
     waypoints_csv: Path
+    timeline_json: Path | None
     output_dir: Path
     review_subdir: str
     output_xlsx: Path
@@ -341,6 +348,11 @@ class PhotoGpxConfig:
     snap_radius_drive_m: int
     include_gps_status_photos: bool
     include_stop_waypoints: bool
+    timeline_max_accuracy_m: float
+    timeline_include_raw_signals: bool
+    timeline_photo_priority_sec: float
+    timeline_use_activity_profiles: bool
+    timeline_allow_photo_free_days: bool
 
 
 @dataclass(frozen=True)
@@ -693,6 +705,7 @@ def load_config(config_path: Path | str | None = None) -> CairnConfig:
         photos_dir=Path(str(p_sec["photos_dir"])),
         descriptions_dir=Path(str(p_sec["descriptions_dir"])),
         waypoints_csv=Path(str(p_sec["waypoints_csv"])),
+        timeline_json=_optional_path(p_sec.get("timeline_json")),
         output_dir=Path(str(p_sec["output_dir"])),
         review_subdir=str(p_sec["review_subdir"] or "").strip(),
         output_xlsx=Path(str(p_sec["output_xlsx"])),
@@ -850,6 +863,8 @@ def load_config(config_path: Path | str | None = None) -> CairnConfig:
     pg_detour = float(pg_sec["max_detour_ratio"])
     pg_snap_h = int(pg_sec["snap_radius_hike_m"])
     pg_snap_d = int(pg_sec["snap_radius_drive_m"])
+    pg_tl_acc = float(pg_sec["timeline_max_accuracy_m"])
+    pg_tl_prio = float(pg_sec["timeline_photo_priority_sec"])
     if pg_mode not in {"breadcrumb", "routed"}:
         raise ValueError("photo_gpx.mode must be one of: 'breadcrumb', 'routed'.")
     if pg_profile not in {"auto", "hike", "drive"}:
@@ -868,6 +883,10 @@ def load_config(config_path: Path | str | None = None) -> CairnConfig:
         raise ValueError("photo_gpx.max_detour_ratio must be >= 1.0.")
     if pg_snap_h < 10 or pg_snap_d < 10:
         raise ValueError("photo_gpx snap radii must be >= 10 meters.")
+    if pg_tl_acc <= 0.0:
+        raise ValueError("photo_gpx.timeline_max_accuracy_m must be > 0.")
+    if pg_tl_prio < 0.0:
+        raise ValueError("photo_gpx.timeline_photo_priority_sec must be >= 0.")
     photo_gpx_cfg = PhotoGpxConfig(
         mode=pg_mode,
         profile=pg_profile,
@@ -884,6 +903,11 @@ def load_config(config_path: Path | str | None = None) -> CairnConfig:
         snap_radius_drive_m=pg_snap_d,
         include_gps_status_photos=bool(pg_sec["include_gps_status_photos"]),
         include_stop_waypoints=bool(pg_sec["include_stop_waypoints"]),
+        timeline_max_accuracy_m=pg_tl_acc,
+        timeline_include_raw_signals=bool(pg_sec["timeline_include_raw_signals"]),
+        timeline_photo_priority_sec=pg_tl_prio,
+        timeline_use_activity_profiles=bool(pg_sec["timeline_use_activity_profiles"]),
+        timeline_allow_photo_free_days=bool(pg_sec["timeline_allow_photo_free_days"]),
     )
 
     gd_sec = merged["google_drive"]

@@ -31,7 +31,8 @@ cairn-log/
 ├── config.yml                                       # Central trip & pipeline configuration
 ├── config.py                                        # Typed YAML loader & validator (shared)
 ├── photo_sources.py                                 # Unified non-destructive photo source discovery (sources.yml)
-├── photos_to_gpx.py                                 # Reverse photo-to-GPX synthesizer (breadcrumb & ORS routed)
+├── google_timeline.py                               # Google Maps Timeline JSON parser & photo-fusion helpers
+├── photos_to_gpx.py                                 # Reverse photo-to-GPX synthesizer (breadcrumb, Timeline & ORS routed)
 ├── check_alignment.py                               # Read-only EXIF vs. GPX diagnostic
 ├── export_units.py                                  # Story-unit exporter, manifest & optional sheets
 ├── export_maps.py                                   # Annotated topo map cards & onX GPX exporter
@@ -46,6 +47,7 @@ cairn-log/
 │   └── ors_api_key.txt                              # Optional free OpenRouteService key (routed mode)
 └── data/
     ├── waypoints.csv                                # Optional: named route landmarks
+    ├── Timeline.json                                # Optional: exported Google Maps Timeline JSON (Android/iOS/Takeout)
     ├── descriptions/                                # Master human-edited story-unit Markdown files
     │   ├── 2026-11-22/                              # Per-day subfolders (recommended; flat also works)
     │   │   ├── Day01_01_descriptions.md
@@ -161,14 +163,14 @@ If `config.yml` is omitted or only defines the keys you want to override, `confi
 | Section | Key Settings | Defaults | Used By |
 | :--- | :--- | :--- | :--- |
 | **`trip`** | `timezone`, `timezone_fallback_offset_hours`, `timezone_label`, `default_days` | `"America/Phoenix"`, `-7`, `"MST"`, `["1"]` | All scripts (`default_days`: `export_units.py`, `export_maps.py`) |
-| **`paths`** | `gpx_dir`, `photos_dir`, `descriptions_dir`, `waypoints_csv`, `output_dir`, `review_subdir`, `output_xlsx`, `credentials_path`, `token_path`, `ors_api_key_path`, `exiftool_path` | `data/*`, `output`, `_review`, `output/gpx_tracks.xlsx`, `credentials/*`, `null` | All scripts |
+| **`paths`** | `gpx_dir`, `photos_dir`, `descriptions_dir`, `waypoints_csv`, `timeline_json`, `output_dir`, `review_subdir`, `output_xlsx`, `credentials_path`, `token_path`, `ors_api_key_path`, `exiftool_path` | `data/*`, `output`, `_review`, `output/gpx_tracks.xlsx`, `credentials/*`, `null` | All scripts |
 | **`media`** | `image_exts`, `video_exts` | `.jpg`/`.jpeg`/`.heic`/`.tif`/`.webp`/`.png`, `.mp4`/`.mov`/`.m4v` | `check_alignment.py`, `export_units.py`, `export_maps.py`, `media_metadata_tagger.py` |
 | **`telemetry`** | `ele_smooth_window`, `ele_deadband_ft`, `off_site_threshold_mi`, `moving_min_speed_mph`, `max_moving_gap_sec`, `min_grade_step_ft`, `max_abs_grade_pct` | `5`, `12.0`, `1.0`, `0.25`, `300.0`, `15.0`, `100.0` | `export_units.py`, `export_maps.py`, `gpx_to_excel.py` |
 | **`story_units`** | `max_items_per_unit`, `min_unit_size`, `large_gap_min_unit_size`, `large_gap_min`, `large_gap_mi`, `unit_base_cost`, `phase_change_bonus`, `large_gap_bonus` | `24`, `6`, `3`, `90.0`, `5.0`, `10.5`, `6.0`, `14.0` | `export_units.py`, `export_maps.py` |
 | **`contact_sheet`** | `enabled`, `cols`, `cell_img_w`, `cell_img_h`, `jpeg_quality` | `false`, `4`, `560`, `420`, `88` | `export_units.py` |
 | **`maps`** | `output_subdir`, `archive_source_gpx`, `basemap`, `show_gnis_features`, `contour_source`, `contour_mode`, `contour_label_spacing_px`, `contour_max_labels`, `contour_color`, `contour_casing`, `contour_casing_opacity`, `contour_opacity`, `contour_max_density`, `tile_cache_dir`, `include_day_overview`, `include_elevation_profile`, `use_descriptions`, `parse_caption_directions`, `include_gps_status_pins`, `min_unit_span_mi`, `pin_cluster_px`, `width_px`, `height_px`, `dpi`, `jpeg_quality`, colors | `"_maps"`, `true`, `"Esri.TopoHybrid"`, `true`, `"3dep_dem"`, `"auto"`, `56`, `36`, `"#BAE6FD"`, `true`, `0.45`, `0.78`, `0.12`, `".cache/map_tiles"`, `true`, `true`, `true`, `true`, `false`, `0.35`, `28`, `1600x1200`, `150`, `90` | `export_maps.py` |
 | **`annotated_gpx`** | `enabled`, `include_full_day_track`, `include_unit_tracks`, `include_unit_waypoints`, `combine_trip_file` | `false`, `true`, `true`, `true`, `false` | `export_maps.py` |
-| **`photo_gpx`** | `mode`, `profile`, `elevation_source`, `output_dir`, `cache_dir`, `stop_radius_ft`, `min_dwell_sec`, `teleport_speed_mph`, `drive_speed_threshold_mph`, `drive_dist_threshold_mi`, `max_detour_ratio`, `snap_radius_hike_m`, `snap_radius_drive_m`, `include_gps_status_photos`, `include_stop_waypoints` | `"breadcrumb"`, `"auto"`, `"auto"`, `"data/gpx"`, `".cache/ors_routes"`, `50.0`, `30.0`, `150.0`, `8.0`, `10.0`, `3.5`, `350`, `500`, `false`, `false` | `photos_to_gpx.py` |
+| **`photo_gpx`** | `mode`, `profile`, `elevation_source`, `output_dir`, `cache_dir`, `stop_radius_ft`, `min_dwell_sec`, `teleport_speed_mph`, `drive_speed_threshold_mph`, `drive_dist_threshold_mi`, `max_detour_ratio`, `snap_radius_hike_m`, `snap_radius_drive_m`, `include_gps_status_photos`, `include_stop_waypoints`, `timeline_max_accuracy_m`, `timeline_include_raw_signals`, `timeline_photo_priority_sec`, `timeline_use_activity_profiles`, `timeline_allow_photo_free_days` | `"breadcrumb"`, `"auto"`, `"auto"`, `"data/gpx"`, `".cache/ors_routes"`, `50.0`, `30.0`, `150.0`, `8.0`, `10.0`, `3.5`, `350`, `500`, `false`, `false` | `photos_to_gpx.py` |
 | **`google_drive`** | `default_sheet_title`, `default_drive_folder` | `null`, `null` | `gpx_to_excel.py` |
 | **`tagging`** | `sync_to_review`, `google_photos_warn_chars`, `iptc_max_bytes`, `instagram_story_max_chars` | `true`, `1000`, `2000`, `2200` | `media_metadata_tagger.py` |
 | **`alignment`** | `outlier_threshold_ft`, `gpx_gap_warn_min`, `max_outliers_per_track` | `100.0`, `15.0`, `10` | `check_alignment.py` |
@@ -195,6 +197,13 @@ python photos_to_gpx.py --day 1 2 --mode routed --profile auto
 
 # Force road-trip driving mode with a custom title slug and embedded Stop 01..NN waypoints
 python photos_to_gpx.py --all --mode routed --profile drive --title "utah-road-trip" --waypoints --force
+
+# Fuse geotagged photos with an exported Google Maps Timeline JSON (auto-loads data/Timeline.json if present)
+python photos_to_gpx.py --all --mode routed --timeline data/Timeline.json
+
+# Run photo-only (ignore data/Timeline.json for a single run) or filter out rawSignals
+python photos_to_gpx.py --all --no-timeline
+python photos_to_gpx.py --all --mode routed --no-raw-signals --timeline-max-accuracy 50
 
 # Re-run offline from locally cached ORS routes & 3DEP DEMs
 python photos_to_gpx.py --all --mode routed --offline --force
@@ -361,6 +370,7 @@ Generates standard GPX 1.1 daily tracks in `data/gpx/` (`photo-YYYYMMDD-<mode>.g
 - **Breadcrumb Mode *(default, 100% offline & zero-key)*:** Emits strictly real photo timestamps (no synthetic intermediate points) and tags GPX metadata with `mode=breadcrumb` so `export_maps.py` renders point-to-point tracks with visually distinct dashed lines, vertex dots, and a `Photo Path (Breadcrumb)` legend label.
 - **OpenRouteService Routed Mode (`--mode routed`):** Batches contiguous same-profile legs (up to 45 waypoints/call), caches every leg as JSON under `.cache/ors_routes/`, auto-selects `foot-hiking` vs. `driving-car` per leg on mixed days (`profile: "auto"`), retries slow scenic drives automatically, and degrades off-trail or wild-detour legs (`> max_detour_ratio`) gracefully to breadcrumb chords.
 - **3-Tier Elevation & Monotonic Timestamps:** Backfills ground elevation via chunked USGS 3DEP 10m DEMs (`3dep`), OpenRouteService 3D elevation (`ors`), or EXIF altitude (`exif`). In routed mode, weights intermediate vertex timestamps by ORS road step durations (driving) or Tobler's Hiking Function slope pace (hiking) and enforces strict `+0.01 s` monotonic sub-second UTC timestamps.
+- **Google Maps Timeline JSON Fusion (`google_timeline.py`):** Automatically loads `data/Timeline.json` (when present, or any path passed via `--timeline`) supporting Android on-device `Timeline.json`, iPhone `location-history.json`, and legacy Google Takeout (`Records.json` and monthly `Semantic Location History`). Filters out coarse/cell `rawSignals` (`> timeline_max_accuracy_m`), skips broad National-Park visits when photos or path breadcrumbs roam > 500 ft away, gives photo EXIF coordinates priority within `±timeline_photo_priority_sec`, and feeds Timeline `activity` travel modes (`WALKING`/`HIKING` vs. `IN_PASSENGER_VEHICLE`) into OpenRouteService's `auto` profile classifier.
 
 ---
 

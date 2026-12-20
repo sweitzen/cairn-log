@@ -100,6 +100,15 @@ import gpxpy
 import gpxpy.gpx
 
 from config import CairnConfig, DEFAULT_CONFIG_PATH, load_config
+from google_timeline import (
+    TimelineActivity,
+    TimelineDayData,
+    TimelineLoadResult,
+    TimelinePoint,
+    infer_leg_profile_from_timeline,
+    load_google_timeline,
+    select_timeline_points_for_fusion,
+)
 from photo_sources import (
     find_filename_collisions,
     format_source_summary,
@@ -137,7 +146,7 @@ _LAST_ORS_CALL_MONO = 0.0
 
 @dataclass
 class PhotoStop:
-    """One or more colocated geotagged photos collapsed into an Arrival/Departure anchor."""
+    """One or more colocated geotagged photos (and/or Timeline points) collapsed into an anchor."""
 
     lat: float
     lon: float
@@ -146,10 +155,13 @@ class PhotoStop:
     ele_exif_m: float | None = None
     photo_count: int = 1
     filenames: list[str] = field(default_factory=list)
+    source: str = "photo"         # "photo", "timeline", or "photo+timeline"
+    timeline_count: int = 0
+    note: str | None = None
 
     @property
     def dwell_sec(self) -> float:
-        """Elapsed dwell time in seconds between first and last photo at this stop."""
+        """Elapsed dwell time in seconds between arrival and departure at this stop."""
         return max(0.0, (self.t_depart_utc - self.t_arrive_utc).total_seconds())
 
 
@@ -352,38 +364,91 @@ def filter_gps_teleports(
 def collapse_photo_stops(
     photos: list[dict],
     stop_radius_ft: float,
+    timeline_points: list[TimelinePoint] | None = None,
 ) -> list[PhotoStop]:
-    """Collapse consecutive colocated photos into Arrival/Departure ``PhotoStop`` anchors.
+    """Collapse consecutive colocated photos and optional Timeline points into ``PhotoStop`` anchors.
 
-    Uses the median coordinate of each burst/overlook cluster to reject single-shot
-    GPS bounce while preserving true dwell time ``(t_arrive_utc -> t_depart_utc)``.
+    When a collapsed stop contains **both** photo EXIF points and Google Timeline
+    points, photo EXIF coordinates take strict priority for the stop's median
+    ``(lat, lon)`` while the combined arrival/departure span preserves true dwell
+    time.
     """
-    if not photos:
+    events: list[dict[str, Any]] = []
+    for p in photos:
+        events.append(
+            {
+                "is_photo": True,
+                "lat": p["exif_lat"],
+                "lon": p["exif_lon"],
+                "time_utc": p["time_utc"],
+                "ts": p["ts"],
+                "ele_m": (p["exif_ele_ft"] / FT_PER_M) if p.get("exif_ele_ft") is not None else None,
+                "filename": p["filename"],
+                "label": None,
+            }
+        )
+    for tp in (timeline_points or []):
+        events.append(
+            {
+                "is_photo": False,
+                "lat": tp.lat,
+                "lon": tp.lon,
+                "time_utc": tp.time_utc,
+                "ts": tp.ts,
+                "ele_m": tp.ele_m,
+                "filename": None,
+                "label": tp.label or tp.source,
+            }
+        )
+
+    if not events:
         return []
 
-    radius_m = max(0.0, stop_radius_ft / FT_PER_M)
-    groups: list[list[dict]] = []
+    events.sort(key=lambda e: (e["ts"], 0 if e["is_photo"] else 1, e["filename"] or ""))
 
-    for p in photos:
+    radius_m = max(0.0, stop_radius_ft / FT_PER_M)
+    groups: list[list[dict[str, Any]]] = []
+
+    for ev in events:
         if not groups or radius_m <= 0.0:
-            groups.append([p])
+            groups.append([ev])
             continue
 
         cur = groups[-1]
-        med_lat = statistics.median(x["exif_lat"] for x in cur)
-        med_lon = statistics.median(x["exif_lon"] for x in cur)
-        dist_m = haversine_m(med_lat, med_lon, p["exif_lat"], p["exif_lon"])
+        photo_members = [x for x in cur if x["is_photo"]]
+        ref_members = photo_members if photo_members else cur
+        med_lat = statistics.median(x["lat"] for x in ref_members)
+        med_lon = statistics.median(x["lon"] for x in ref_members)
+        dist_m = haversine_m(med_lat, med_lon, ev["lat"], ev["lon"])
         if dist_m <= radius_m:
-            cur.append(p)
+            cur.append(ev)
         else:
-            groups.append([p])
+            groups.append([ev])
 
     stops: list[PhotoStop] = []
     for grp in groups:
-        lats = [x["exif_lat"] for x in grp]
-        lons = [x["exif_lon"] for x in grp]
-        eles_ft = [x["exif_ele_ft"] for x in grp if x["exif_ele_ft"] is not None]
-        ele_m = (statistics.median(eles_ft) / FT_PER_M) if eles_ft else None
+        photo_grp = [x for x in grp if x["is_photo"]]
+        tl_grp = [x for x in grp if not x["is_photo"]]
+
+        coord_src = photo_grp if photo_grp else grp
+        lats = [x["lat"] for x in coord_src]
+        lons = [x["lon"] for x in coord_src]
+
+        photo_eles = [x["ele_m"] for x in photo_grp if x["ele_m"] is not None]
+        tl_eles = [x["ele_m"] for x in tl_grp if x["ele_m"] is not None]
+        eles_m = photo_eles if photo_eles else tl_eles
+        ele_m = statistics.median(eles_m) if eles_m else None
+
+        if photo_grp and tl_grp:
+            src_tag = "photo+timeline"
+        elif photo_grp:
+            src_tag = "photo"
+        else:
+            src_tag = "timeline"
+
+        tl_labels = [x["label"] for x in tl_grp if x.get("label")]
+        note = tl_labels[0] if (not photo_grp and tl_labels) else None
+
         stops.append(
             PhotoStop(
                 lat=statistics.median(lats),
@@ -391,8 +456,11 @@ def collapse_photo_stops(
                 t_arrive_utc=grp[0]["time_utc"],
                 t_depart_utc=grp[-1]["time_utc"],
                 ele_exif_m=ele_m,
-                photo_count=len(grp),
-                filenames=[x["filename"] for x in grp],
+                photo_count=len(photo_grp),
+                filenames=[x["filename"] for x in photo_grp if x["filename"]],
+                source=src_tag,
+                timeline_count=len(tl_grp),
+                note=note,
             )
         )
     return stops
@@ -406,8 +474,9 @@ def classify_leg_profile(
     stop_a: PhotoStop,
     stop_b: PhotoStop,
     cfg: CairnConfig,
+    timeline_activities: list[TimelineActivity] | None = None,
 ) -> tuple[str, float, float]:
-    """Choose ``('foot-hiking' | 'driving-car', straight_mi, implied_mph)`` for leg ``A -> B``."""
+    """Choose ``('foot-hiking' | 'driving-car' | 'breadcrumb', straight_mi, implied_mph)`` for leg ``A -> B``."""
     pg = cfg.photo_gpx
     straight_mi = m_to_mi(haversine_m(stop_a.lat, stop_a.lon, stop_b.lat, stop_b.lon))
     dt_sec = max(1.0, (stop_b.t_arrive_utc - stop_a.t_depart_utc).total_seconds())
@@ -417,6 +486,16 @@ def classify_leg_profile(
         return "foot-hiking", straight_mi, implied_mph
     if pg.profile == "drive":
         return "driving-car", straight_mi, implied_mph
+
+    # Optional Google Timeline activity hint under profile == "auto"
+    if pg.timeline_use_activity_profiles and timeline_activities:
+        tl_hint = infer_leg_profile_from_timeline(stop_a.t_depart_utc, stop_b.t_arrive_utc, timeline_activities)
+        if tl_hint == "flying" and straight_mi >= 10.0:
+            return "breadcrumb", straight_mi, implied_mph
+        if tl_hint == "driving-car" and straight_mi >= 0.15:
+            return "driving-car", straight_mi, implied_mph
+        if tl_hint == "foot-hiking" and implied_mph < 12.0 and straight_mi < 15.0:
+            return "foot-hiking", straight_mi, implied_mph
 
     if implied_mph >= pg.drive_speed_threshold_mph or straight_mi >= pg.drive_dist_threshold_mi:
         return "driving-car", straight_mi, implied_mph
@@ -658,6 +737,7 @@ def route_stops_ors(
     cfg: CairnConfig,
     api_key: str | None,
     offline: bool = False,
+    timeline_activities: list[TimelineActivity] | None = None,
 ) -> list[RoutedLeg]:
     """Route consecutive ``PhotoStop`` pairs via OpenRouteService with caching & detour guards."""
     pg = cfg.photo_gpx
@@ -669,9 +749,15 @@ def route_stops_ors(
     results: list[RoutedLeg | None] = [None] * n_legs
 
     for i in range(n_legs):
-        prof, straight_mi, implied_mph = classify_leg_profile(stops[i], stops[i + 1], cfg)
+        prof, straight_mi, implied_mph = classify_leg_profile(
+            stops[i], stops[i + 1], cfg, timeline_activities=timeline_activities
+        )
         snap_r = pg.snap_radius_drive_m if prof == "driving-car" else pg.snap_radius_hike_m
         leg_specs.append((prof, straight_mi, implied_mph, snap_r))
+
+        if prof == "breadcrumb":
+            results[i] = _make_breadcrumb_leg(stops[i], stops[i + 1], reason="Timeline air/non-road leg")
+            continue
 
         cpath = _leg_cache_path(pg.cache_dir, prof, stops[i], stops[i + 1], snap_r)
         cached = _load_cached_ors_leg(cpath, prof)
@@ -740,6 +826,9 @@ def route_stops_ors(
                 failed_or_detour = False
 
         if failed_or_detour or leg is None:
+            if leg is not None and (not leg.routed) and leg.fallback_reason:
+                final_legs.append(leg)
+                continue
             if leg is not None and _is_wild_detour(leg):
                 ratio = m_to_mi(leg.distance_m) / max(1e-6, straight_mi)
                 reason = f"detour {ratio:.1f}x > {pg.max_detour_ratio:.1f}x"
@@ -1196,6 +1285,7 @@ def write_synthesized_gpx(
     fallback_legs: int,
     cfg: CairnConfig,
     custom_title: str | None = None,
+    used_timeline: bool = False,
 ) -> Path:
     """Serialize synthesized trackpoints and provenance metadata into valid GPX 1.1."""
     gpx = gpxpy.gpx.GPX()
@@ -1205,11 +1295,21 @@ def write_synthesized_gpx(
         f"{date_str} Photo Routed Track" if mode == "routed" else f"{date_str} Photo Breadcrumb Track"
     )
     gpx.name = display_title
+    n_photo_stops = sum(1 for s in stops if s.source == "photo")
+    n_fused_stops = sum(1 for s in stops if s.source == "photo+timeline")
+    n_tl_stops = sum(1 for s in stops if s.source == "timeline")
+    if used_timeline:
+        src_phrase = "geotagged photos + Google Timeline" if (n_photo_stops + n_fused_stops) > 0 else "Google Timeline"
+        stop_detail = f"{len(stops)} [photo={n_photo_stops}, fused={n_fused_stops}, timeline={n_tl_stops}]"
+    else:
+        src_phrase = "geotagged photos"
+        stop_detail = str(len(stops))
+
     gpx.description = (
-        f"Synthesized from geotagged photos (mode={mode}; profile={profile_summary}; "
-        f"elevation={ele_summary}; stops={len(stops)}; fallback_legs={fallback_legs})"
+        f"Synthesized from {src_phrase} (mode={mode}; profile={profile_summary}; "
+        f"elevation={ele_summary}; stops={stop_detail}; fallback_legs={fallback_legs})"
     )
-    gpx.keywords = f"cairn-log,photo-gpx,{mode}"
+    gpx.keywords = f"cairn-log,photo-gpx,{mode}" + (",google-timeline" if used_timeline else "")
 
     trk = gpxpy.gpx.GPXTrack(name=display_title, description=gpx.description)
     seg = gpxpy.gpx.GPXTrackSegment()
@@ -1235,13 +1335,21 @@ def write_synthesized_gpx(
                 if s.dwell_sec >= 60.0
                 else f"{t0_loc:%H:%M} {tz_lbl}"
             )
+            if s.filenames:
+                wpt_desc = f"{s.photo_count} photo(s)"
+                if s.timeline_count:
+                    wpt_desc += f" + {s.timeline_count} Timeline pt(s)"
+                wpt_desc += f" | {time_note} | {s.filenames[0]}"
+            else:
+                lbl_note = f" | {s.note}" if s.note else ""
+                wpt_desc = f"Timeline stop ({s.timeline_count} pt(s)) | {time_note}{lbl_note}"
             gpx.waypoints.append(
                 gpxpy.gpx.GPXWaypoint(
                     latitude=round(s.lat, 7),
                     longitude=round(s.lon, 7),
                     elevation=round(s.ele_exif_m, 2) if s.ele_exif_m is not None else None,
                     name=f"Stop {idx:02d}",
-                    description=f"{s.photo_count} photo(s) | {time_note} | {s.filenames[0]}",
+                    description=wpt_desc,
                 )
             )
 
@@ -1305,6 +1413,29 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=None,
         help="Override paths.photos_dir (directory or path to a sources.yml manifest).",
+    )
+    tl_group = parser.add_mutually_exclusive_group()
+    tl_group.add_argument(
+        "--timeline",
+        type=Path,
+        default=None,
+        help="Path to exported Google Timeline JSON (Android Timeline.json, iOS location-history.json, or Takeout).",
+    )
+    tl_group.add_argument(
+        "--no-timeline",
+        action="store_true",
+        help="Disable Google Timeline fusion even if paths.timeline_json (data/Timeline.json) exists.",
+    )
+    parser.add_argument(
+        "--timeline-max-accuracy",
+        type=float,
+        default=None,
+        help="Override photo_gpx.timeline_max_accuracy_m (meters; default 100).",
+    )
+    parser.add_argument(
+        "--no-raw-signals",
+        action="store_true",
+        help="Ignore Android rawSignals pings and use only semanticSegments (visit, timelinePath, activity).",
     )
     parser.add_argument(
         "--day",
@@ -1387,6 +1518,11 @@ def main() -> int:
         paths=replace(
             cfg.paths,
             photos_dir=args.photos_dir if args.photos_dir is not None else cfg.paths.photos_dir,
+            timeline_json=(
+                None
+                if args.no_timeline
+                else (args.timeline if args.timeline is not None else cfg.paths.timeline_json)
+            ),
         ),
         photo_gpx=replace(
             cfg.photo_gpx,
@@ -1395,6 +1531,14 @@ def main() -> int:
             elevation_source=args.elevation if args.elevation is not None else cfg.photo_gpx.elevation_source,
             output_dir=args.out_dir if args.out_dir is not None else cfg.photo_gpx.output_dir,
             include_stop_waypoints=True if args.waypoints else cfg.photo_gpx.include_stop_waypoints,
+            timeline_max_accuracy_m=(
+                args.timeline_max_accuracy
+                if args.timeline_max_accuracy is not None
+                else cfg.photo_gpx.timeline_max_accuracy_m
+            ),
+            timeline_include_raw_signals=(
+                False if args.no_raw_signals else cfg.photo_gpx.timeline_include_raw_signals
+            ),
         ),
     )
 
@@ -1419,17 +1563,70 @@ def main() -> int:
     )
     print("=" * 96)
 
-    photos_by_date, reassigned = discover_geotagged_photos_by_date(cfg)
-    if not photos_by_date:
-        print(f"No geotagged, timestamped photos found under {cfg.paths.photos_dir.resolve()}.")
-        return 1
+    # Resolve optional Google Timeline JSON path (explicit --timeline must exist)
+    timeline_path: Path | None = None
+    if args.timeline is not None:
+        if not args.timeline.exists():
+            raise FileNotFoundError(f"Google Timeline JSON not found: {args.timeline.resolve()}")
+        timeline_path = args.timeline
+    elif (not args.no_timeline) and cfg.paths.timeline_json is not None and cfg.paths.timeline_json.exists():
+        timeline_path = cfg.paths.timeline_json
+
+    try:
+        photos_by_date, reassigned = discover_geotagged_photos_by_date(cfg)
+    except FileNotFoundError:
+        if timeline_path is None:
+            raise
+        photos_by_date, reassigned = {}, 0
 
     if reassigned:
         print(
             f"Global {cfg.trip.tz_label} re-bucketing reassigned {reassigned} midnight-rollover photo(s)."
         )
 
-    all_dates = sorted(photos_by_date.keys())
+    # Determine initial target dates (allow explicit ISO dates from --day even on photo-free Timeline days)
+    explicit_iso_days = {
+        s.strip() for s in (args.day or []) if re.fullmatch(r"20\d{2}-\d{2}-\d{2}", s.strip())
+    }
+    photo_dates = sorted(photos_by_date.keys())
+
+    timeline_res: TimelineLoadResult | None = None
+    if timeline_path is not None:
+        if pg.timeline_allow_photo_free_days and not photo_dates and not explicit_iso_days:
+            pre_filter: set[str] | None = None
+        elif photo_dates or explicit_iso_days:
+            # Filter huge multi-year Timeline.json strictly to candidate trip dates
+            pre_filter = set(photo_dates) | explicit_iso_days
+        else:
+            pre_filter = None
+
+        timeline_res = load_google_timeline(timeline_path, cfg, target_dates=pre_filter)
+        fmt_str = ", ".join(timeline_res.formats_detected) or "unknown"
+        drop_note = (
+            f"; filtered {timeline_res.raw_dropped_accuracy + timeline_res.raw_dropped_source} coarse/cell raw fix(es)"
+            if (timeline_res.raw_dropped_accuracy + timeline_res.raw_dropped_source) > 0
+            else ""
+        )
+        print(
+            f"Timeline     : {timeline_res.source_path} ({fmt_str} | "
+            f"{len(timeline_res.days_by_date)} matched date(s), "
+            f"{timeline_res.total_points_kept} breadcrumb/raw pt(s), "
+            f"{timeline_res.total_visits_kept} visit(s), "
+            f"{timeline_res.total_activities_kept} activit(ies){drop_note})"
+        )
+
+    candidate_dates_set = set(photo_dates)
+    if timeline_res is not None:
+        if pg.timeline_allow_photo_free_days or not photo_dates:
+            candidate_dates_set |= set(timeline_res.days_by_date.keys())
+        elif explicit_iso_days:
+            candidate_dates_set |= (explicit_iso_days & set(timeline_res.days_by_date.keys()))
+
+    all_dates = sorted(candidate_dates_set)
+    if not all_dates:
+        print(f"No geotagged, timestamped photos found under {cfg.paths.photos_dir.resolve()}.")
+        return 1
+
     target_dates = select_photo_dates(all_dates, args.day, args.all, cfg)
     if not target_dates:
         print("No matching photo dates selected.")
@@ -1439,9 +1636,21 @@ def main() -> int:
     skipped_count = 0
 
     for date_str in target_dates:
-        raw_photos = photos_by_date[date_str]
+        raw_photos = photos_by_date.get(date_str, [])
         clean_photos, teleports = filter_gps_teleports(raw_photos, pg.teleport_speed_mph)
-        stops = collapse_photo_stops(clean_photos, pg.stop_radius_ft)
+
+        day_tl: TimelineDayData | None = (
+            timeline_res.days_by_date.get(date_str) if timeline_res is not None else None
+        )
+        tl_pts, tl_stats = select_timeline_points_for_fusion(clean_photos, day_tl, cfg)
+        day_activities = day_tl.activities if day_tl is not None else None
+        used_timeline = bool(tl_pts) or bool(day_activities)
+
+        stops = collapse_photo_stops(clean_photos, pg.stop_radius_ft, timeline_points=tl_pts)
+        if not stops:
+            print(f"\nDATE {date_str}  |  [SKIP] No usable photo or Timeline coordinates found.")
+            skipped_count += 1
+            continue
 
         compact_date = date_str.replace("-", "")
         slug = _slugify(args.title) if args.title else pg.mode
@@ -1450,9 +1659,13 @@ def main() -> int:
         recorded_existing, photo_existing = inspect_existing_gpx_for_date(pg.output_dir, date_str, cfg)
 
         n_legs = max(0, len(stops) - 1)
-        leg_profiles = [classify_leg_profile(stops[i], stops[i + 1], cfg)[0] for i in range(n_legs)]
+        leg_profiles = [
+            classify_leg_profile(stops[i], stops[i + 1], cfg, timeline_activities=day_activities)[0]
+            for i in range(n_legs)
+        ]
         n_hike_legs = sum(1 for p in leg_profiles if p == "foot-hiking")
         n_drive_legs = sum(1 for p in leg_profiles if p == "driving-car")
+        n_air_legs = sum(1 for p in leg_profiles if p == "breadcrumb")
         straight_total_mi = sum(
             m_to_mi(haversine_m(stops[i].lat, stops[i].lon, stops[i + 1].lat, stops[i + 1].lon))
             for i in range(n_legs)
@@ -1462,15 +1675,38 @@ def main() -> int:
         t1_loc = stops[-1].t_depart_utc.astimezone(cfg.trip.tz)
         dur_str = format_duration((stops[-1].t_depart_utc - stops[0].t_arrive_utc).total_seconds())
 
+        n_p_only = sum(1 for s in stops if s.source == "photo")
+        n_fused = sum(1 for s in stops if s.source == "photo+timeline")
+        n_t_only = sum(1 for s in stops if s.source == "timeline")
+        tl_hdr = (
+            f" + {len(tl_pts)} Timeline pt(s) -> {len(stops)} stop(s) "
+            f"[photo={n_p_only}, fused={n_fused}, timeline={n_t_only}]"
+            if used_timeline
+            else f" -> {len(stops)} stop(s)"
+        )
+
         print(
-            f"\nDATE {date_str}  |  {len(raw_photos)} geotagged photo(s) -> {len(stops)} stop(s)  |  "
+            f"\nDATE {date_str}  |  {len(raw_photos)} geotagged photo(s){tl_hdr}  |  "
             f"{t0_loc:%H:%M}–{t1_loc:%H:%M} {cfg.trip.tz_label} ({dur_str})"
         )
         if teleports:
             print(f"  [FILTER] Dropped {len(teleports)} single-frame GPS teleport glitch(es): {[p['filename'] for p in teleports]}")
+        if day_tl is not None:
+            tl_notes = [
+                f"kept={tl_stats['kept_points']} pt(s)",
+                f"suppressed_near_photo={tl_stats['suppressed_near_photo']}",
+                f"visits_used={tl_stats['visits_added']}",
+                f"activities={len(day_tl.activities)}",
+            ]
+            if tl_stats["visits_skipped_roaming"]:
+                tl_notes.append(f"broad_visits_skipped={tl_stats['visits_skipped_roaming']}")
+            if tl_stats["teleports_dropped"]:
+                tl_notes.append(f"tl_spikes_dropped={tl_stats['teleports_dropped']}")
+            print(f"  Timeline : {', '.join(tl_notes)}")
         if pg.mode == "routed" and n_legs > 0:
+            air_s = f", air/chord={n_air_legs}" if n_air_legs else ""
             print(
-                f"  Legs     : {n_legs} total (hike={n_hike_legs}, drive={n_drive_legs}; "
+                f"  Legs     : {n_legs} total (hike={n_hike_legs}, drive={n_drive_legs}{air_s}; "
                 f"straight-line={straight_total_mi:.2f} mi)"
             )
         else:
@@ -1500,7 +1736,13 @@ def main() -> int:
 
         fallback_legs = 0
         if pg.mode == "routed" and len(stops) >= 2:
-            legs = route_stops_ors(stops, cfg, api_key=api_key, offline=args.offline)
+            legs = route_stops_ors(
+                stops,
+                cfg,
+                api_key=api_key,
+                offline=args.offline,
+                timeline_activities=day_activities,
+            )
             fallback_legs = sum(1 for lg in legs if not lg.routed)
             for idx_lg, lg in enumerate(legs, start=1):
                 if not lg.routed and lg.fallback_reason:
@@ -1531,6 +1773,7 @@ def main() -> int:
             fallback_legs=fallback_legs,
             cfg=cfg,
             custom_title=args.title,
+            used_timeline=used_timeline,
         )
 
         gen_mi = sum(
