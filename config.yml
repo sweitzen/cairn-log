@@ -92,6 +92,12 @@ media:
     - ".mov"
     - ".m4v"
 
+  # Filenames or glob patterns to exclude across the entire pipeline (check,
+  # synth, units, maps, status) — treated as though the files do not exist.
+  # Typically configured per trip in `trips/<slug>/trip.yml` as either a flat
+  # list or a date-grouped mapping (e.g., `"2026-11-22": ["20261122_161500.jpg"]`).
+  exclude_files: []
+
 
 # -----------------------------------------------------------------------------
 # Trail Telemetry, Elevation Smoothing & Pace Metrics

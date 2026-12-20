@@ -247,6 +247,11 @@ def discover_geotagged_photos_by_date(cfg: CairnConfig) -> tuple[dict[str, list[
     """
     scan = scan_media_files(cfg.paths.photos_dir, cfg, extensions=cfg.media.image_exts)
     print(f"Photo source : {format_source_summary(scan)}")
+    if scan.unmatched_exclude_patterns:
+        print(
+            f"[WARN] media.exclude_files pattern(s) matched 0 files: "
+            f"{', '.join(scan.unmatched_exclude_patterns)}"
+        )
 
     local_tz = cfg.trip.tz
     include_gps_status = cfg.photo_gpx.include_gps_status_photos

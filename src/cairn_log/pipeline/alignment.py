@@ -190,6 +190,11 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
 
     photo_dates = {d for d in photos_by_date if d != "<NO DATE>"}
     print(f"\nPhoto source : {format_source_summary(scan)}")
+    if scan.unmatched_exclude_patterns:
+        print(
+            f"[WARN] media.exclude_files pattern(s) matched 0 files: "
+            f"{', '.join(scan.unmatched_exclude_patterns)}"
+        )
     print(f"Discovered   : {len(photo_dates)} photo date(s) and {len(gpx_files)} GPX file(s).")
     if skipped_date_range:
         print(f"Date filter  : Skipped {skipped_date_range} photo(s) outside sources.yml date_range.")

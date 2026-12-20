@@ -8,6 +8,7 @@ Provides a single, strictly read-only media discovery layer used across
 
 from __future__ import annotations
 
+import fnmatch
 import os
 import re
 from collections import Counter, defaultdict
@@ -67,10 +68,39 @@ class MediaScanResult:
 
     plan: PhotoSourcePlan
     media_files: list[DiscoveredFile] = field(default_factory=list)
+    excluded_files: list[Path] = field(default_factory=list)
+    unmatched_exclude_patterns: list[str] = field(default_factory=list)
     other_exts: Counter[str] = field(default_factory=Counter)
     other_exts_by_dir: dict[str, Counter[str]] = field(default_factory=dict)
     skipped_subdirs: list[str] = field(default_factory=list)
     duplicate_files_skipped: int = 0
+
+
+def match_exclude_pattern(
+    filename: str,
+    parent_folder_name: str,
+    patterns: tuple[str, ...] | list[str],
+) -> str | None:
+    """Return the first ``media.exclude_files`` pattern matching ``filename``, or ``None``.
+
+    Matching is case-insensitive. Exact filenames are checked first (so literal
+    brackets or parentheses like ``20261123_114954(0).jpg`` always match),
+    falling back to ``fnmatch`` glob patterns (e.g., ``20261123_114954(*).jpg``).
+    Patterns containing ``/`` or ``\\`` match against ``<parent_folder>/<filename>``.
+    """
+    if not patterns:
+        return None
+    low_fn = filename.lower()
+    low_rel = f"{parent_folder_name}/{filename}".lower()
+    for pat in patterns:
+        norm_pat = pat.replace("\\", "/").strip()
+        if not norm_pat:
+            continue
+        low_pat = norm_pat.lower()
+        target = low_rel if "/" in low_pat else low_fn
+        if target == low_pat or fnmatch.fnmatchcase(target, low_pat):
+            return pat
+    return None
 
 
 def _normalize_iso_date(val: Any, field_name: str) -> str | None:
@@ -196,15 +226,16 @@ def format_source_summary(scan: MediaScanResult) -> str:
     """Return a concise single-line summary of the resolved media source plan."""
     plan = scan.plan
     n_files = len(scan.media_files)
+    excl_part = f", {len(scan.excluded_files)} excluded" if scan.excluded_files else ""
     if plan.mode == "sources_yml" and plan.manifest_path is not None:
-        parts = [f"{plan.manifest_path} ({len(plan.directories)} external dir(s), {n_files} media file(s))"]
+        parts = [f"{plan.manifest_path} ({len(plan.directories)} external dir(s), {n_files} media file(s){excl_part})"]
         if plan.date_range:
             s0, s1 = plan.date_range
             parts.append(f"date_range={s0 or '*'}..{s1 or '*'}")
         if plan.duplicate_dirs_skipped:
             parts.append(f"{len(plan.duplicate_dirs_skipped)} dup dir(s) deduplicated")
         return " | ".join(parts)
-    return f"local directory {plan.root_path} ({len(plan.directories)} folder(s), {n_files} media file(s))"
+    return f"local directory {plan.root_path} ({len(plan.directories)} folder(s), {n_files} media file(s){excl_part})"
 
 
 def _load_sources_yaml_data(manifest_path: Path) -> dict[str, Any]:
@@ -336,15 +367,25 @@ def scan_media_files(
     photos_dir: Path,
     cfg: CairnConfig,
     extensions: frozenset[str] | None = None,
+    apply_excludes: bool = True,
 ) -> MediaScanResult:
-    """Scan all resolved photo/video sources non-destructively and return deduplicated files."""
+    """Scan all resolved photo/video sources non-destructively and return deduplicated files.
+
+    When ``apply_excludes`` is ``True`` (default), any media file matching
+    ``cfg.media.exclude_files`` is skipped as though it were not present, while
+    unmatched patterns are recorded on ``result.unmatched_exclude_patterns`` so
+    typos surface clearly.
+    """
     plan = resolve_photo_sources(photos_dir)
     keep_exts = extensions if extensions is not None else cfg.media.all_media_exts
+    all_media_exts = cfg.media.all_media_exts
+    exclude_patterns = cfg.media.exclude_files if apply_excludes else ()
     manifest_key = _canonical_path_key(plan.manifest_path) if plan.manifest_path else None
 
     result = MediaScanResult(plan=plan)
     seen_file_keys: set[str] = set()
     skipped_subdirs_seen: set[str] = set()
+    matched_patterns: set[str] = set()
 
     def _record_file(file_path: Path, source_dir: Path) -> None:
         low_name = file_path.name.lower()
@@ -358,9 +399,17 @@ def scan_media_files(
             return
 
         ext = file_path.suffix.lower()
+        parent_name = file_path.parent.name
+        if exclude_patterns and ext in all_media_exts:
+            matched_pat = match_exclude_pattern(file_path.name, parent_name, exclude_patterns)
+            if matched_pat is not None:
+                seen_file_keys.add(fkey)
+                matched_patterns.add(matched_pat)
+                result.excluded_files.append(file_path)
+                return
+
         if ext in keep_exts:
             seen_file_keys.add(fkey)
-            parent_name = file_path.parent.name
             result.media_files.append(
                 DiscoveredFile(
                     path=file_path,
@@ -372,7 +421,7 @@ def scan_media_files(
         else:
             ext_lbl = ext or "<none>"
             result.other_exts[ext_lbl] += 1
-            dir_key = file_path.parent.name
+            dir_key = parent_name
             if dir_key not in result.other_exts_by_dir:
                 result.other_exts_by_dir[dir_key] = Counter()
             result.other_exts_by_dir[dir_key][ext_lbl] += 1
@@ -413,5 +462,8 @@ def scan_media_files(
     else:
         for spec in plan.directories:
             _scan_dir(spec)
+
+    if exclude_patterns:
+        result.unmatched_exclude_patterns = [p for p in exclude_patterns if p not in matched_patterns]
 
     return result

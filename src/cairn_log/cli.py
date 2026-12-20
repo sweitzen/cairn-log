@@ -144,12 +144,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync = sub.add_parser(
         "sync-splits",
         parents=[global_parent],
-        help="Capture manual output/<date>/DayXX_YY/ folder splits back into trip.yml.",
+        help="Capture manual output/<date>/DayXX_YY/ splits and/or culled exclusions back into trip.yml.",
     )
     p_sync.add_argument("--day", nargs="+", help="Specific day number(s) or ISO date(s) to sync.")
     p_sync.add_argument("--all", action="store_true", help="Sync all exported days under output/ (default).")
+    ex_grp = p_sync.add_mutually_exclusive_group()
+    ex_grp.add_argument(
+        "--with-excludes",
+        action="store_true",
+        help="Also detect files deleted from output/<date>/DayXX_YY/ and record them in media.exclude_files.",
+    )
+    ex_grp.add_argument(
+        "--excludes-only",
+        action="store_true",
+        help="Only capture culled files into media.exclude_files (leave story_units.manual_splits untouched).",
+    )
     p_sync.add_argument("--target-config", type=Path, default=None, help="Explicit YAML file to update (default: trip.yml).")
-    p_sync.add_argument("--dry-run", action="store_true", help="Preview captured splits without writing YAML.")
+    p_sync.add_argument("--dry-run", action="store_true", help="Preview captured splits/exclusions without writing YAML.")
     p_sync.set_defaults(handler=workspace.run_sync_splits)
 
     p_bundle = sub.add_parser(

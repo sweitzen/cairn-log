@@ -95,7 +95,7 @@ cairn-log/
 | **`check`** | Read-only EXIF vs. GPX timestamp, timezone & spatial alignment diagnostic | `python cairn.py check` |
 | **`excel`** | Convert GPX tracks to multi-tab `output/gpx_tracks.xlsx` & optional Google Sheet | `python cairn.py excel --local-only` / `python cairn.py excel --sheet-title "Trip GPX"` |
 | **`units`** | Partition media into ≤ 24-item story units (`DayXX_YY/`), `manifest.md` & optional contact sheets | `python cairn.py units --all` / `python cairn.py units --day 1 --sheets` |
-| **`sync-splits`** | Capture manual `output/<date>/DayXX_YY/` folder adjustments back into `trip.yml` (`story_units.manual_splits`) | `python cairn.py sync-splits --dry-run` / `python cairn.py sync-splits` |
+| **`sync-splits`** | Capture manual `output/<date>/DayXX_YY/` splits (`story_units.manual_splits`) and/or culled photos (`media.exclude_files`) into `trip.yml` | `python cairn.py sync-splits --with-excludes` / `python cairn.py sync-splits --excludes-only --dry-run` |
 | **`bundle`** | Combine daily `DayXX_YY_descriptions.md` files into `output/_bundles/DayXX_all.md` for cross-day LLM editing | `python cairn.py bundle` |
 | **`unbundle`** | Split edited `DayXX_all.md` review bundle(s) back into per-unit description files | `python cairn.py unbundle --dry-run` / `python cairn.py unbundle` |
 | **`tag`** | Validate 1-to-1 filename alignment & embed UTF-8 EXIF/IPTC/XMP/QuickTime tags via ExifTool | `python cairn.py tag --all --dry-run` / `python cairn.py tag --day 1 --verify` |
@@ -163,7 +163,16 @@ On Android: **Settings → Location → Location services → Timeline → Expor
 ## Key Configuration Highlights (`config.yml` & `trip.yml`)
 
 * **`config.yml` (tracked in Git):** Global styling, basemap presets (`Esri.TopoHybrid`), 3DEP vector contour settings, DP story-unit defaults, contact sheet dimensions, ExifTool/credential paths, and metadata length limits.
-* **`trips/<slug>/trip.yml` (gitignored):** Put only per-trip overrides here—`trip.timezone`, `trip.timezone_label`, `story_units.manual_splits`, `photo_gpx.timeline_clip_to_photos_min`, or `google_drive.default_sheet_title`.
+* **`trips/<slug>/trip.yml` (gitignored):** Put only per-trip overrides here—`trip.timezone`, `trip.timezone_label`, `media.exclude_files`, `story_units.manual_splits`, `photo_gpx.timeline_clip_to_photos_min`, or `google_drive.default_sheet_title`.
+* **Excluding culled, burst, or private photos (`media.exclude_files`):** List exact filenames or glob patterns (flat list or grouped by date) in `trip.yml` to skip them across `check`, `synth`, `units`, `maps`, and `status` as though they were not in your raw folders (your original files are never touched). You can also auto-capture files you already deleted from `output/<date>/DayXX_YY/` via `python cairn.py sync-splits --excludes-only`:
+  ```yaml
+  media:
+    exclude_files:
+      "2026-11-22":
+        - "20261122_161500.jpg"       # Culled shot from Day01_02
+      "2026-11-23":
+        - "20261123_114954(*).jpg"    # Skip burst duplicates via glob
+  ```
 * **`trips/<slug>/sources.yml` (gitignored):** Non-destructive pointers to your external master photo folders:
   ```yaml
   # Windows path tip: use unquoted paths, single quotes, or forward slashes (avoid "C:\Users\...")

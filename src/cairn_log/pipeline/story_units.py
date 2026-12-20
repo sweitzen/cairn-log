@@ -787,6 +787,11 @@ def build_trip_plan(cfg: CairnConfig | None = None) -> tuple[list[dict], list[di
     scan = scan_media_files(photos_root, cfg)
     date_range = scan.plan.date_range
     print(f"Photo source : {format_source_summary(scan)}")
+    if scan.unmatched_exclude_patterns:
+        print(
+            f"[WARN] media.exclude_files pattern(s) matched 0 files: "
+            f"{', '.join(scan.unmatched_exclude_patterns)}"
+        )
 
     items_by_date: dict[str, list[dict]] = defaultdict(list)
     reassigned_by_date: dict[str, list[dict]] = defaultdict(list)

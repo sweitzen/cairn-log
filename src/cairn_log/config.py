@@ -66,6 +66,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "media": {
         "image_exts": [".jpg", ".jpeg", ".heic", ".heif", ".tif", ".tiff", ".webp", ".png"],
         "video_exts": [".mp4", ".mov", ".m4v"],
+        "exclude_files": [],
     },
     "telemetry": {
         "ele_smooth_window": 5,
@@ -186,6 +187,7 @@ KNOWN_NO_DST_OFFSETS: dict[str, float] = {
 }
 
 FREEFORM_DICT_KEYS: frozenset[str] = frozenset({"story_units.manual_splits"})
+ADDITIVE_EXCLUDE_KEYS: frozenset[str] = frozenset({"media.exclude_files"})
 
 
 @dataclass(frozen=True)
@@ -222,10 +224,11 @@ class PathsConfig:
 
 @dataclass(frozen=True)
 class MediaConfig:
-    """Supported photo and video extensions shared across scripts."""
+    """Supported photo/video extensions and per-trip excluded filename patterns."""
 
     image_exts: frozenset[str]
     video_exts: frozenset[str]
+    exclude_files: tuple[str, ...] = ()
 
     @property
     def all_media_exts(self) -> frozenset[str]:
@@ -477,6 +480,15 @@ def _deep_merge_config(
             continue
         if full_key in FREEFORM_DICT_KEYS:
             merged[key] = copy.deepcopy(val) if isinstance(val, dict) else ({} if val is None else val)
+        elif full_key in ADDITIVE_EXCLUDE_KEYS:
+            base_list = list(_normalize_exclude_files(merged.get(key)))
+            extra_list = list(_normalize_exclude_files(val))
+            seen_low = {s.lower() for s in base_list}
+            for item in extra_list:
+                if item.lower() not in seen_low:
+                    base_list.append(item)
+                    seen_low.add(item.lower())
+            merged[key] = base_list
         elif isinstance(merged[key], dict) and isinstance(val, dict):
             merged[key] = _deep_merge_config(merged[key], val, prefix=full_key)
         else:
@@ -511,6 +523,57 @@ def _optional_path(val: Any) -> Path | None:
     """Convert an optional config path string to a ``Path`` or ``None``."""
     s = _optional_str(val)
     return Path(s) if s is not None else None
+
+
+def _normalize_exclude_files(raw: Any) -> tuple[str, ...]:
+    """Normalize ``media.exclude_files`` (flat list or date-grouped mapping) into a deduplicated tuple."""
+    if raw is None:
+        return ()
+
+    items: list[str] = []
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s:
+            items.append(s)
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        for x in raw:
+            if x is None:
+                continue
+            s = str(x).strip()
+            if s:
+                items.append(s)
+    elif isinstance(raw, dict):
+        for group_key, group_val in raw.items():
+            if group_val is None:
+                continue
+            if isinstance(group_val, str):
+                s = group_val.strip()
+                if s:
+                    items.append(s)
+            elif isinstance(group_val, (list, tuple, set, frozenset)):
+                for x in group_val:
+                    if x is None:
+                        continue
+                    s = str(x).strip()
+                    if s:
+                        items.append(s)
+            else:
+                raise ValueError(
+                    f"media.exclude_files['{group_key}'] must be a filename/pattern string or list."
+                )
+    else:
+        raise ValueError(
+            "media.exclude_files must be a list of filenames/glob patterns or a date-grouped mapping."
+        )
+
+    out: list[str] = []
+    seen_low: set[str] = set()
+    for pat in items:
+        low = pat.lower()
+        if low not in seen_low:
+            seen_low.add(low)
+            out.append(pat)
+    return tuple(out)
 
 
 def _normalize_manual_splits(raw: Any) -> dict[str, list[str]]:
@@ -672,6 +735,7 @@ def config_to_serializable_dict(cfg: CairnConfig) -> dict[str, Any]:
         "media": {
             "image_exts": sorted(cfg.media.image_exts),
             "video_exts": sorted(cfg.media.video_exts),
+            "exclude_files": list(cfg.media.exclude_files),
         },
         "telemetry": {
             "ele_smooth_window": cfg.telemetry.ele_smooth_window,
@@ -933,6 +997,7 @@ def load_config(
     media_cfg = MediaConfig(
         image_exts=_normalize_exts(m_sec["image_exts"], "media.image_exts"),
         video_exts=_normalize_exts(m_sec["video_exts"], "media.video_exts"),
+        exclude_files=_normalize_exclude_files(m_sec.get("exclude_files")),
     )
 
     tel_sec = merged["telemetry"]

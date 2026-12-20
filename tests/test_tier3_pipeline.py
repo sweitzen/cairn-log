@@ -405,5 +405,114 @@ class TestTier3EndToEndWorkflow(unittest.TestCase):
                 os.chdir(orig_cwd)
 
 
+    def test_media_exclude_files_and_capture_culled(self) -> None:
+        """Verify media.exclude_files (exact, glob, date-grouped), typo warnings, stale-file guard, and sync-splits --excludes-only."""
+        from cairn_log.cli import main as cli_main
+        from cairn_log.config import load_config
+        from cairn_log.core.gpx_io import pretty_route_title
+        from cairn_log.core.photo_sources import scan_media_files
+        from cairn_log.core.yaml_io import dump_yaml_text, load_yaml_file
+
+        self.assertEqual(pretty_route_title("photo-20261121-chiricahua-np.gpx"), "Chiricahua NP")
+        self.assertEqual(pretty_route_title("photo-20261121-chiricahua-nm.gpx"), "Chiricahua NM")
+
+        orig_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ws = t / "repo_ws"
+            ws.mkdir()
+            shutil.copy2(REPO_ROOT / "config.yml", ws / "config.yml")
+
+            raw_dir = t / "raw_photos/2026-11-22"
+            shots = [
+                ("20261122_140000.jpg", "2026:11:22 14:00:00", 36.0607, -112.2121),
+                ("20261122_140500.jpg", "2026:11:22 14:05:00", 36.0604, -112.2140),
+                ("20261122_140600.jpg", "2026:11:22 14:06:00", 36.0603, -112.2145),
+                ("20261122_141000.jpg", "2026:11:22 14:10:00", 36.0602, -112.2160),
+                ("20261122_141000(0).jpg", "2026:11:22 14:10:01", 36.0602, -112.2160),
+                ("20261122_141000(1).jpg", "2026:11:22 14:10:02", 36.0602, -112.2160),
+                ("20261122_141500.jpg", "2026:11:22 14:15:00", 36.0600, -112.2190),
+                ("20261122_142000.jpg", "2026:11:22 14:20:00", 36.0599, -112.2220),
+            ]
+            for fn, dt_s, lat, lon in shots:
+                _make_geotagged_jpg(raw_dir / fn, dt_s, lat, lon, 1800.0)
+
+            try:
+                os.chdir(ws)
+                self.assertEqual(
+                    cli_main(["init", "2026-11-22-gc-test", "--tz", "America/Phoenix", "--tz-label", "MST", "--photos", str(raw_dir)]),
+                    0,
+                )
+                trip_dir = ws / "trips/2026-11-22-gc-test"
+
+                self.assertEqual(cli_main(["synth", "--all", "--mode", "breadcrumb", "--elevation", "exif", "--title", "hermit-trail"]), 0)
+                self.assertEqual(cli_main(["units", "--all"]), 0)
+                u1 = trip_dir / "output/2026-11-22/Day01_01"
+                self.assertEqual(len(list(u1.glob("*.jpg"))), 8)
+
+                # Delete 1 culled shot in output/ and capture it via `sync-splits --excludes-only`
+                (u1 / "20261122_140600.jpg").unlink()
+                self.assertEqual(cli_main(["sync-splits", "--excludes-only"]), 0)
+
+                trip_data = load_yaml_file(trip_dir / "trip.yml")
+                self.assertEqual(trip_data["media"]["exclude_files"]["2026-11-22"], ["20261122_140600.jpg"])
+
+                # Add a burst glob + typo pattern to verify glob matching & unmatched warning
+                trip_data["media"]["exclude_files"]["2026-11-22"].extend([
+                    "20261122_141000(*).jpg",
+                    "20261122_typo_missing.jpg",
+                ])
+                (trip_dir / "trip.yml").write_text(dump_yaml_text(trip_data), encoding="utf-8")
+
+                cfg = load_config()
+                scan = scan_media_files(cfg.paths.photos_dir, cfg)
+                kept_names = [f.path.name for f in scan.media_files]
+                self.assertEqual(len(kept_names), 5)
+                self.assertNotIn("20261122_140600.jpg", kept_names)
+                self.assertNotIn("20261122_141000(0).jpg", kept_names)
+                self.assertNotIn("20261122_141000(1).jpg", kept_names)
+                self.assertIn("20261122_141000.jpg", kept_names)
+                self.assertEqual(len(scan.excluded_files), 3)
+                self.assertEqual(scan.unmatched_exclude_patterns, ["20261122_typo_missing.jpg"])
+
+                # Verify tagger catches stale excluded files still lingering in output/ BEFORE re-running units
+                desc_dir = trip_dir / "descriptions/2026-11-22"
+                desc_dir.mkdir(parents=True, exist_ok=True)
+                (desc_dir / "Day01_01_descriptions.md").write_text(
+                    '---\nunit: Day01_01\ndate: 2026-11-22\ntitle: "Hermit Trail Start"\n'
+                    'expected_count: 5\ntags:\n  - Grand Canyon\n---\n\n'
+                    '## Story\n\nStepped off the rim.\n\n## Media\n\n'
+                    '- **#01** (`20261122_140000.jpg`): Trailhead.\n'
+                    '- **#02** (`20261122_140500.jpg`): Upper switchbacks.\n'
+                    '- **#03** (`20261122_141000.jpg`): Best pose from burst.\n'
+                    '- **#04** (`20261122_141500.jpg`): Coconino bench.\n'
+                    '- **#05** (`20261122_142000.jpg`): Santa Maria Spring.\n',
+                    encoding="utf-8",
+                )
+                # Stale burst files still exist in u1 -> tag --dry-run fails!
+                self.assertEqual(cli_main(["tag", "--all", "--dry-run"]), 1)
+
+                # Re-running units copies ONLY the 5 non-excluded photos -> tag --dry-run now passes!
+                self.assertEqual(cli_main(["units", "--all"]), 0)
+                self.assertEqual(len(list(u1.glob("*.jpg"))), 5)
+                manifest_txt = (trip_dir / "output/2026-11-22/_review/manifest.md").read_text(encoding="utf-8")
+                self.assertNotIn("20261122_140600.jpg", manifest_txt)
+                self.assertNotIn("20261122_141000(0).jpg", manifest_txt)
+                self.assertEqual(cli_main(["tag", "--all", "--dry-run"]), 0)
+
+                # Check, status, maps, and _resolved_config.yml all honor media.exclude_files
+                self.assertEqual(cli_main(["check"]), 0)
+                self.assertEqual(cli_main(["status"]), 0)
+                self.assertEqual(cli_main(["maps", "--all", "--gpx-only"]), 0)
+                snap = load_yaml_file(trip_dir / "output/_resolved_config.yml")
+                self.assertIn("20261122_140600.jpg", snap["media"]["exclude_files"])
+                self.assertIn("20261122_141000(*).jpg", snap["media"]["exclude_files"])
+
+                # Original raw photos remain completely untouched on disk (all 8 still present!)
+                self.assertEqual(len(list(raw_dir.glob("*.jpg"))), 8)
+            finally:
+                os.chdir(orig_cwd)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

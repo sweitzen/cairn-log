@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from cairn_log.config import CairnConfig, DEFAULT_CONFIG_PATH, load_config, save_resolved_config
+from cairn_log.core.photo_sources import match_exclude_pattern
 from cairn_log.core.descriptions import (
     MediaEntry,
     StoryUnitDescription,
@@ -262,6 +263,18 @@ def validate_unit(
             matched_by_filename[low_fn] = (entry, actual_path)
 
     # Detect any media files sitting in the output folder missing from the .md file
+    if cfg.media.exclude_files:
+        stale_excluded = [
+            p.name
+            for p in actual_by_lower.values()
+            if match_exclude_pattern(p.name, unit_dir.parent.name, cfg.media.exclude_files) is not None
+        ]
+        if stale_excluded:
+            res.errors.append(
+                f"Excluded file(s) listed in media.exclude_files still exist in {unit_dir}: "
+                f"{', '.join(stale_excluded)} (re-run `cairn units` or delete them from output/)."
+            )
+
     extra_in_folder = [
         p.name for low, p in actual_by_lower.items() if low not in seen_filenames
     ]

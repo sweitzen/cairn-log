@@ -19,7 +19,8 @@ from typing import Any
 
 from cairn_log.config import CairnConfig, load_config
 from cairn_log.core.descriptions import discover_description_files, parse_description_file
-from cairn_log.core.photo_sources import format_source_summary, scan_media_files
+from cairn_log.core.media_io import extract_media_item
+from cairn_log.core.photo_sources import format_source_summary, in_date_range, match_exclude_pattern, scan_media_files
 from cairn_log.core.yaml_io import dump_yaml_text, load_yaml_file
 
 UNIT_DIR_RE = re.compile(r"^Day(\d+)_(\d+)$", re.IGNORECASE)
@@ -93,6 +94,9 @@ def init_trip_workspace(
             f'  timezone: "{eff_tz}"',
             f'  timezone_label: "{eff_lbl}"' if eff_lbl else "  timezone_label: null",
             "  default_days: null    # null = process all discovered days by default",
+            "",
+            "media:",
+            "  exclude_files: []     # Filenames or globs to skip (or capture via `cairn sync-splits --with-excludes`)",
             "",
             "story_units:",
             "  manual_splits: {}     # Updated automatically by `cairn sync-splits`",
@@ -183,6 +187,12 @@ def run_status(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
     try:
         scan = scan_media_files(cfg.paths.photos_dir, cfg)
         print(f"  Photos       : {format_source_summary(scan)}")
+        if cfg.media.exclude_files:
+            unm = f" ({len(scan.unmatched_exclude_patterns)} unmatched)" if scan.unmatched_exclude_patterns else ""
+            print(
+                f"  Exclusions   : {len(cfg.media.exclude_files)} pattern(s) in media.exclude_files "
+                f"-> {len(scan.excluded_files)} file(s) skipped{unm}"
+            )
     except Exception as exc:
         print(f"  Photos       : [NOT READY] {exc.args[0].splitlines()[0]}")
 
@@ -254,9 +264,38 @@ def run_status(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
     return 0
 
 
+def _detect_culled_files_by_date(
+    target_dirs: list[Path],
+    kept_by_date: dict[str, set[str]],
+    cfg: CairnConfig,
+) -> dict[str, list[str]]:
+    """Compare raw media sources against kept files in ``output/<date>/DayXX_YY/`` to find culled shots."""
+    target_dates = {d.name for d in target_dirs}
+    scan = scan_media_files(cfg.paths.photos_dir, cfg, apply_excludes=False)
+    date_range = scan.plan.date_range
+    local_tz = cfg.trip.tz
+
+    culled: dict[str, list[str]] = {d.name: [] for d in target_dirs}
+    for df in scan.media_files:
+        item = extract_media_item(df.path, df.parent_folder_name, cfg)
+        if item is None or item["time_utc"] is None:
+            continue
+        local_date = item["time_utc"].astimezone(local_tz).strftime("%Y-%m-%d")
+        if local_date not in target_dates or not in_date_range(local_date, date_range):
+            continue
+        if item["filename"].lower() not in kept_by_date.get(local_date, set()):
+            culled[local_date].append(item["filename"])
+
+    for d_str in culled:
+        culled[d_str] = sorted(set(culled[d_str]))
+    return culled
+
+
 def run_sync_splits(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
-    """Capture manual ``output/<date>/DayXX_YY/`` unit starts into ``trip.yml`` (``story_units.manual_splits``)."""
+    """Capture manual ``output/<date>/DayXX_YY/`` splits and/or culled exclusions into ``trip.yml``."""
     cfg = cfg or load_config(getattr(args, "config", None), trip=getattr(args, "trip", None))
+    do_excludes = bool(getattr(args, "with_excludes", False) or getattr(args, "excludes_only", False))
+    do_splits = not bool(getattr(args, "excludes_only", False))
 
     out_root = cfg.paths.output_dir
     if not out_root.is_dir():
@@ -279,7 +318,8 @@ def run_sync_splits(args: argparse.Namespace, cfg: CairnConfig | None = None) ->
     else:
         target_dirs = all_day_dirs
 
-    captured: dict[str, list[str]] = {}
+    captured_splits: dict[str, list[str]] = {}
+    kept_by_date: dict[str, set[str]] = {}
     for ddir in target_dirs:
         u_dirs = []
         for child in ddir.iterdir():
@@ -288,28 +328,44 @@ def run_sync_splits(args: argparse.Namespace, cfg: CairnConfig | None = None) ->
                 if m:
                     u_dirs.append((int(m.group(1)), int(m.group(2)), child))
         u_dirs.sort(key=lambda t: (t[0], t[1]))
-        if len(u_dirs) < 2:
-            captured[ddir.name] = []
-            continue
 
+        day_kept: set[str] = set()
         starts: list[str] = []
-        for _, _, udir in u_dirs[1:]:
+        for idx_u, (_, _, udir) in enumerate(u_dirs):
             media_files = sorted(
                 p.name
                 for p in udir.iterdir()
                 if p.is_file() and (not p.name.endswith("_original")) and p.suffix.lower() in cfg.media.all_media_exts
             )
-            if media_files:
+            day_kept.update(fn.lower() for fn in media_files)
+            if idx_u > 0 and media_files:
                 starts.append(media_files[0])
-        captured[ddir.name] = starts
+        kept_by_date[ddir.name] = day_kept
+        captured_splits[ddir.name] = starts if len(u_dirs) >= 2 else []
 
+    captured_culled: dict[str, list[str]] = (
+        _detect_culled_files_by_date(target_dirs, kept_by_date, cfg) if do_excludes else {}
+    )
+    nonempty_culled = {d: fns for d, fns in captured_culled.items() if fns}
+
+    mode_title = (
+        "SYNC CULLED EXCLUSIONS FROM OUTPUT"
+        if not do_splits
+        else ("SYNC MANUAL SPLITS & EXCLUSIONS FROM OUTPUT" if do_excludes else "SYNC MANUAL SPLITS FROM OUTPUT")
+    )
     print("=" * 92)
-    print(f"CAIRN-LOG :: SYNC MANUAL SPLITS FROM OUTPUT  (dry_run={args.dry_run})")
+    print(f"CAIRN-LOG :: {mode_title}  (dry_run={args.dry_run})")
     print("=" * 92)
-    for d_str, starts in captured.items():
-        print(f"  {d_str}: {len(starts) + 1} unit(s) -> {len(starts)} split boundary start(s)")
-        for idx, fn in enumerate(starts, start=2):
-            print(f"    Unit {idx:02d} starts at: {fn}")
+    if do_splits:
+        for d_str, starts in captured_splits.items():
+            print(f"  {d_str}: {len(starts) + 1} unit(s) -> {len(starts)} split boundary start(s)")
+            for idx, fn in enumerate(starts, start=2):
+                print(f"    Unit {idx:02d} starts at: {fn}")
+    if do_excludes:
+        total_c = sum(len(v) for v in nonempty_culled.values())
+        print(f"  Culled files detected across {len(target_dirs)} day(s): {total_c}")
+        for d_str, fns in nonempty_culled.items():
+            print(f"    {d_str}: {', '.join(fns)}")
 
     target_yaml: Path | None = args.target_config
     if target_yaml is None:
@@ -318,10 +374,16 @@ def run_sync_splits(args: argparse.Namespace, cfg: CairnConfig | None = None) ->
         else:
             target_yaml = cfg.source_path or Path("config.yml")
 
+    preview_payload: dict[str, Any] = {}
+    if do_splits:
+        preview_payload["story_units"] = {"manual_splits": captured_splits}
+    if do_excludes:
+        preview_payload["media"] = {"exclude_files": nonempty_culled}
+
     if args.dry_run:
-        print(f"\n[DRY-RUN] Would update story_units.manual_splits in: {target_yaml}")
+        print(f"\n[DRY-RUN] Would update {target_yaml}")
         print("\nYAML preview:")
-        print(dump_yaml_text({"story_units": {"manual_splits": captured}}))
+        print(dump_yaml_text(preview_payload))
         return 0
 
     existing: dict[str, Any] = {}
@@ -330,19 +392,55 @@ def run_sync_splits(args: argparse.Namespace, cfg: CairnConfig | None = None) ->
         if isinstance(loaded, dict):
             existing = loaded
 
-    su_sec = existing.get("story_units")
-    if not isinstance(su_sec, dict):
-        su_sec = {}
-        existing["story_units"] = su_sec
-    ms_sec = su_sec.get("manual_splits")
-    if not isinstance(ms_sec, dict):
-        ms_sec = {}
-    ms_sec.update(captured)
-    su_sec["manual_splits"] = ms_sec
+    updated_keys: list[str] = []
+    if do_splits:
+        su_sec = existing.get("story_units")
+        if not isinstance(su_sec, dict):
+            su_sec = {}
+            existing["story_units"] = su_sec
+        ms_sec = su_sec.get("manual_splits")
+        if not isinstance(ms_sec, dict):
+            ms_sec = {}
+        ms_sec.update(captured_splits)
+        su_sec["manual_splits"] = ms_sec
+        updated_keys.append("story_units.manual_splits")
+
+    if do_excludes:
+        m_sec = existing.get("media")
+        if not isinstance(m_sec, dict):
+            m_sec = {}
+            existing["media"] = m_sec
+        cur_ex = m_sec.get("exclude_files")
+        if isinstance(cur_ex, dict):
+            all_existing_pats = [
+                str(x).strip()
+                for v in cur_ex.values()
+                for x in (v if isinstance(v, list) else ([v] if v else []))
+                if x is not None and str(x).strip()
+            ]
+            for d_str, fns in nonempty_culled.items():
+                day_list = list(cur_ex.get(d_str) or [])
+                for fn in fns:
+                    if match_exclude_pattern(fn, d_str, all_existing_pats) is None:
+                        day_list.append(fn)
+                        all_existing_pats.append(fn)
+                if day_list:
+                    cur_ex[d_str] = sorted(dict.fromkeys(day_list))
+            m_sec["exclude_files"] = cur_ex
+        elif isinstance(cur_ex, list) and cur_ex:
+            flat = [str(x).strip() for x in cur_ex if x is not None and str(x).strip()]
+            for d_str, fns in nonempty_culled.items():
+                for fn in fns:
+                    if match_exclude_pattern(fn, d_str, flat) is None:
+                        flat.append(fn)
+            m_sec["exclude_files"] = flat
+        else:
+            m_sec["exclude_files"] = nonempty_culled if nonempty_culled else []
+        updated_keys.append("media.exclude_files")
 
     target_yaml.parent.mkdir(parents=True, exist_ok=True)
     target_yaml.write_text(dump_yaml_text(existing), encoding="utf-8")
-    print(f"\n[OK] Updated story_units.manual_splits in -> {target_yaml}")
+    print(f"\n[OK] Updated {', '.join(updated_keys)} in -> {target_yaml}")
     return 0
 
 

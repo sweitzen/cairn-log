@@ -35,6 +35,7 @@ from cairn_log.core.gpx_io import (
     slice_gpx_points_for_unit,
 )
 from cairn_log.core.media_io import extract_media_item
+from cairn_log.core.photo_sources import match_exclude_pattern
 from cairn_log.pipeline.annotated_gpx import (
     archive_source_gpx,
     build_gpx_objects_for_day,
@@ -538,6 +539,8 @@ def sync_day_units_from_output_folders(
             if not p.is_file() or p.name.endswith("_original"):
                 continue
             if p.suffix.lower() not in cfg.media.all_media_exts:
+                continue
+            if cfg.media.exclude_files and match_exclude_pattern(p.name, date_str, cfg.media.exclude_files):
                 continue
 
             it = aligned_by_name.get(p.name.lower())

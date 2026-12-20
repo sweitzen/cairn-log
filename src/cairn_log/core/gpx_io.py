@@ -37,8 +37,8 @@ def pretty_route_title(gpx_filename: str) -> str:
     title_words: list[str] = []
     for w in words:
         lw = w.lower()
-        if lw == "th":
-            title_words.append("TH")
+        if lw in {"th", "np", "nm", "sp"}:
+            title_words.append(lw.upper())
         elif lw == "to":
             title_words.append("to")
         else:
