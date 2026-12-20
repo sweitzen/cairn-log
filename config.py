@@ -108,6 +108,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "maps": {
         "output_subdir": "_maps",
+        "archive_source_gpx": True,
         "basemap": "Esri.TopoHybrid",
         "show_gnis_features": True,
         "contour_source": "3dep_dem",
@@ -279,6 +280,7 @@ class MapsConfig:
     """Annotated topo map card rendering, clustering, and basemap parameters."""
 
     output_subdir: str
+    archive_source_gpx: bool
     basemap: str
     show_gnis_features: bool
     contour_source: str
@@ -796,6 +798,7 @@ def load_config(config_path: Path | str | None = None) -> CairnConfig:
         raise ValueError("maps.contour_max_density must be between 0.01 and 1.0.")
     maps_cfg = MapsConfig(
         output_subdir=str(mp_sec["output_subdir"] or "").strip(),
+        archive_source_gpx=bool(mp_sec["archive_source_gpx"]),
         basemap=str(mp_sec["basemap"]).strip() or "Esri.TopoHybrid",
         show_gnis_features=bool(mp_sec["show_gnis_features"]),
         contour_source=contour_source,

@@ -166,6 +166,12 @@ maps:
   # and outside DayXX_YY/ so media_metadata_tagger.py file counts stay exact).
   output_subdir: "_maps"
 
+  # Automatically copy each exported day's original source .gpx file from
+  # data/gpx/ into output/<YYYY-MM-DD>/_maps/ (preserving filename & timestamps,
+  # matching how media_metadata_tagger.py syncs descriptions into _review/).
+  # Override per run with --no-archive-gpx.
+  archive_source_gpx: true
+
   # Basemap preset for 2D map cards (all free, no API keys required):
   #   - "Esri.TopoHybrid" : High-res Esri World Imagery (up to z18) + pale ice cyan
   #                         USGS 3DEP Contours + Esri reference labels + vector

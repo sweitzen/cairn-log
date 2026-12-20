@@ -30,8 +30,10 @@ trip data:
    ``--combine-gpx`` to also build one master ``output/trip_annotated.gpx``.
 
 This module is strictly non-destructive: original files in ``data/`` are never
-modified, and all generated maps and GPX files are written into a dedicated
-``output/<YYYY-MM-DD>/_maps/`` folder—keeping them isolated from both
+modified, and all generated maps, archived copies of each day's source ``.gpx``
+track (enabled by default via ``maps.archive_source_gpx``; override with
+``--no-archive-gpx``), and optional annotated GPX files are written into a
+dedicated ``output/<YYYY-MM-DD>/_maps/`` folder—keeping them isolated from both
 ``export_units.py``'s ``_review/`` rebuilds and ``media_metadata_tagger.py``'s
 strict 1-to-1 ``DayXX_YY/`` file count checks.
 
@@ -99,6 +101,7 @@ import io
 import json
 import math
 import re
+import shutil
 import sys
 import time
 import urllib.error
@@ -3592,6 +3595,20 @@ def write_annotated_gpx_file(
     return out_path
 
 
+def archive_source_gpx(source_gpx_path: Path, out_dir: Path) -> Path:
+    """Copy a day's original source ``.gpx`` track into ``output/<date>/_maps/``.
+
+    Preserves original filename and file timestamps via ``shutil.copy2`` while
+    guarding against copying a file onto itself. Never modifies the source file
+    in ``data/gpx/``.
+    """
+    dest_path = out_dir / source_gpx_path.name
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    if source_gpx_path.resolve() != dest_path.resolve():
+        shutil.copy2(source_gpx_path, dest_path)
+    return dest_path
+
+
 # =============================================================================
 # CLI & Orchestration Entry Point
 # =============================================================================
@@ -3694,6 +3711,11 @@ def parse_args() -> argparse.Namespace:
         help="Disable USGS GNIS geographic feature name labels (keep data/waypoints.csv only).",
     )
     parser.add_argument(
+        "--no-archive-gpx",
+        action="store_true",
+        help="Skip archiving each day's source .gpx file into output/<date>/_maps/.",
+    )
+    parser.add_argument(
         "--offline",
         action="store_true",
         help="Use cached tiles only (never attempt network tile/overlay downloads).",
@@ -3716,6 +3738,7 @@ def main() -> int:
     do_gpx = False if args.maps_only else (args.gpx or args.gpx_only or args.combine_gpx or cfg.annotated_gpx.enabled)
     do_combine_gpx = False if args.maps_only else (args.combine_gpx or (do_gpx and cfg.annotated_gpx.combine_trip_file))
     do_overview = False if (args.no_overview or args.unit) else cfg.maps.include_day_overview
+    do_archive_gpx = False if args.no_archive_gpx else cfg.maps.archive_source_gpx
 
     if (
         args.no_elevation
@@ -3756,7 +3779,8 @@ def main() -> int:
     print("=" * 96)
     print(
         f"CAIRN-LOG :: ANNOTATED MAP & GPX EXPORTER  "
-        f"(basemap={preset.name}, contours={cfg.maps.contour_mode}, maps={do_maps}, gpx={do_gpx}, dry_run={args.dry_run})"
+        f"(basemap={preset.name}, contours={cfg.maps.contour_mode}, maps={do_maps}, "
+        f"gpx={do_gpx}, archive_gpx={do_archive_gpx}, dry_run={args.dry_run})"
     )
     print("=" * 96)
 
@@ -3786,6 +3810,7 @@ def main() -> int:
     combined_waypoints: list[gpxpy.gpx.GPXWaypoint] = []
     maps_written = 0
     gpx_written = 0
+    source_gpx_archived = 0
 
     for dp in targets:
         day_num = dp["day_num"]
@@ -3864,6 +3889,17 @@ def main() -> int:
                     f"({len(day_trks)} tracks, {len(day_wpts)} waypoints)"
                 )
 
+        # 4. Archive original source GPX track into _maps/ (mirrors _review/ description sync)
+        if do_archive_gpx:
+            src_gpx_path: Path = dp["gpx"]["path"]
+            archive_dest = out_dir / src_gpx_path.name
+            if args.dry_run:
+                print(f"  [DRY-RUN] archive source GPX -> {archive_dest.name}")
+            else:
+                archived = archive_source_gpx(src_gpx_path, out_dir)
+                source_gpx_archived += 1
+                print(f"  [OK] Archived source GPX -> {archived.name}")
+
     # 4. Optional combined multi-day master GPX
     if do_combine_gpx and (combined_tracks or combined_waypoints):
         master_path = cfg.paths.output_dir / "trip_annotated.gpx"
@@ -3886,7 +3922,11 @@ def main() -> int:
     if args.dry_run:
         print("SUMMARY: Dry-run complete (zero files written).")
     else:
-        print(f"SUMMARY: {maps_written} map card(s) rendered, {gpx_written} annotated GPX file(s) written.")
+        archive_note = f", {source_gpx_archived} source GPX file(s) archived" if do_archive_gpx else ""
+        print(
+            f"SUMMARY: {maps_written} map card(s) rendered, "
+            f"{gpx_written} annotated GPX file(s) written{archive_note}."
+        )
     return 0
 
 

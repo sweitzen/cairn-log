@@ -79,6 +79,7 @@ output/
     │   ├── Day01_01_map.jpg                         # Zoomed unit map + clustered pins & FOV wedges
     │   ├── Day01_02_map.jpg
     │   ├── Day01_03_map.jpg
+    │   ├── onx-20261122-hermit-rest-th-to-santa-maria-spring.gpx  # Archived source GPX copy
     │   └── Day01_2026-11-22_annotated.gpx           # Optional onX GPX (full + per-unit <trk> & <wpt>)
     ├── Day01_01/                                    # Story unit 1 (copied & tagged photos/videos)
     ├── Day01_02/                                    # Story unit 2
@@ -165,7 +166,7 @@ If `config.yml` is omitted or only defines the keys you want to override, `confi
 | **`telemetry`** | `ele_smooth_window`, `ele_deadband_ft`, `off_site_threshold_mi`, `moving_min_speed_mph`, `max_moving_gap_sec`, `min_grade_step_ft`, `max_abs_grade_pct` | `5`, `12.0`, `1.0`, `0.25`, `300.0`, `15.0`, `100.0` | `export_units.py`, `export_maps.py`, `gpx_to_excel.py` |
 | **`story_units`** | `max_items_per_unit`, `min_unit_size`, `large_gap_min_unit_size`, `large_gap_min`, `large_gap_mi`, `unit_base_cost`, `phase_change_bonus`, `large_gap_bonus` | `24`, `6`, `3`, `90.0`, `5.0`, `10.5`, `6.0`, `14.0` | `export_units.py`, `export_maps.py` |
 | **`contact_sheet`** | `enabled`, `cols`, `cell_img_w`, `cell_img_h`, `jpeg_quality` | `false`, `4`, `560`, `420`, `88` | `export_units.py` |
-| **`maps`** | `output_subdir`, `basemap`, `show_gnis_features`, `contour_source`, `contour_mode`, `contour_label_spacing_px`, `contour_max_labels`, `contour_color`, `contour_casing`, `contour_casing_opacity`, `contour_opacity`, `contour_max_density`, `tile_cache_dir`, `include_day_overview`, `include_elevation_profile`, `use_descriptions`, `parse_caption_directions`, `include_gps_status_pins`, `min_unit_span_mi`, `pin_cluster_px`, `width_px`, `height_px`, `dpi`, `jpeg_quality`, colors | `"_maps"`, `"Esri.TopoHybrid"`, `true`, `"3dep_dem"`, `"auto"`, `56`, `36`, `"#BAE6FD"`, `true`, `0.45`, `0.78`, `0.12`, `".cache/map_tiles"`, `true`, `true`, `true`, `true`, `false`, `0.35`, `28`, `1600x1200`, `150`, `90` | `export_maps.py` |
+| **`maps`** | `output_subdir`, `archive_source_gpx`, `basemap`, `show_gnis_features`, `contour_source`, `contour_mode`, `contour_label_spacing_px`, `contour_max_labels`, `contour_color`, `contour_casing`, `contour_casing_opacity`, `contour_opacity`, `contour_max_density`, `tile_cache_dir`, `include_day_overview`, `include_elevation_profile`, `use_descriptions`, `parse_caption_directions`, `include_gps_status_pins`, `min_unit_span_mi`, `pin_cluster_px`, `width_px`, `height_px`, `dpi`, `jpeg_quality`, colors | `"_maps"`, `true`, `"Esri.TopoHybrid"`, `true`, `"3dep_dem"`, `"auto"`, `56`, `36`, `"#BAE6FD"`, `true`, `0.45`, `0.78`, `0.12`, `".cache/map_tiles"`, `true`, `true`, `true`, `true`, `false`, `0.35`, `28`, `1600x1200`, `150`, `90` | `export_maps.py` |
 | **`annotated_gpx`** | `enabled`, `include_full_day_track`, `include_unit_tracks`, `include_unit_waypoints`, `combine_trip_file` | `false`, `true`, `true`, `true`, `false` | `export_maps.py` |
 | **`photo_gpx`** | `mode`, `profile`, `elevation_source`, `output_dir`, `cache_dir`, `stop_radius_ft`, `min_dwell_sec`, `teleport_speed_mph`, `drive_speed_threshold_mph`, `drive_dist_threshold_mi`, `max_detour_ratio`, `snap_radius_hike_m`, `snap_radius_drive_m`, `include_gps_status_photos`, `include_stop_waypoints` | `"breadcrumb"`, `"auto"`, `"auto"`, `"data/gpx"`, `".cache/ors_routes"`, `50.0`, `30.0`, `150.0`, `8.0`, `10.0`, `3.5`, `350`, `500`, `false`, `false` | `photos_to_gpx.py` |
 | **`google_drive`** | `default_sheet_title`, `default_drive_folder` | `null`, `null` | `gpx_to_excel.py` |
@@ -316,7 +317,7 @@ python export_maps.py --unit Day01_01 Day01_03 --basemap USGS.USTopo
 python export_maps.py --day 1 --offline
 ```
 
-Additional CLI flags: `--config`, `--contours {auto,index,full,off}`, `--contour-source {3dep_dem,usgs_raster}`, `--contour-color <hex|original>`, `--no-features`, `--maps-only`, `--no-overview`, `--no-elevation`, and `--no-directions`.
+Additional CLI flags: `--config`, `--contours {auto,index,full,off}`, `--contour-source {3dep_dem,usgs_raster}`, `--contour-color <hex|original>`, `--no-features`, `--no-archive-gpx`, `--maps-only`, `--no-overview`, `--no-elevation`, and `--no-directions`.
 
 ---
 
@@ -442,7 +443,8 @@ Reuses `export_units.build_trip_plan()` and `media_metadata_tagger.parse_descrip
 - **Paired Full-Day Elevation Profile:** Highlights the zoomed unit's exact mileage span (or stationary camp pin) along the full day's climb/descent curve.
 - **Distinct Photo-Breadcrumb Styling:** Whenever a GPX track carries `mode=breadcrumb` provenance from `photos_to_gpx.py`, `export_maps.py` automatically renders dashed point-to-point route chords, vertex stop dots, a dashed elevation profile labeled `Photo-Stop Elevation Profile (Point-to-Point)`, and a `Photo Path (Breadcrumb)` legend entry so readers immediately distinguish synthetic breadcrumbs from continuous recorded or routed tracks.
 
-#### 4. Annotated GPX Exports for onX Backcountry
+#### 4. Source GPX Archiving & Annotated GPX Exports for onX Backcountry
+- **Automatic source GPX archiving (`maps.archive_source_gpx: true`):** Copies each exported day's original `.gpx` file from `data/gpx/` into `output/<YYYY-MM-DD>/_maps/` (preserving its original filename and timestamps via `shutil.copy2`), mirroring how `media_metadata_tagger.py` syncs descriptions into `_review/` so each day's `output/` folder is self-contained (disable per run with `--no-archive-gpx`).
 - **`output/<YYYY-MM-DD>/_maps/DayXX_YYYY-MM-DD_annotated.gpx`** *(enable via `--gpx`, `--gpx-only`, or `annotated_gpx.enabled: true`)*:
   - Full-day unaltered context `<trk>`
   - One sliced selectable `<trk>` per active trail story unit (with linearly interpolated exact boundary points and unit titles from `data/descriptions/` when available) so you can recolor individual segments inside onX Backcountry for 3D terrain screenshots
