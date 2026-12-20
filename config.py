@@ -4,9 +4,10 @@ cairn-log :: Central YAML Configuration Loader & Typed Settings Schema
 
 Purpose
 -------
-Provides a single, validated configuration loader shared across all five
+Provides a single, validated configuration loader shared across all six
 ``cairn-log`` pipeline scripts:
 
+- ``photos_to_gpx.py``
 - ``check_alignment.py``
 - ``export_units.py``
 - ``export_maps.py``
@@ -72,6 +73,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "output_xlsx": "output/gpx_tracks.xlsx",
         "credentials_path": "credentials/client_secret.json",
         "token_path": "credentials/token.json",
+        "ors_api_key_path": "credentials/ors_api_key.txt",
         "exiftool_path": None,
     },
     "media": {
@@ -142,6 +144,23 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "include_unit_waypoints": True,
         "combine_trip_file": False,
     },
+    "photo_gpx": {
+        "mode": "breadcrumb",
+        "profile": "auto",
+        "elevation_source": "auto",
+        "output_dir": "data/gpx",
+        "cache_dir": ".cache/ors_routes",
+        "stop_radius_ft": 50.0,
+        "min_dwell_sec": 30.0,
+        "teleport_speed_mph": 150.0,
+        "drive_speed_threshold_mph": 8.0,
+        "drive_dist_threshold_mi": 10.0,
+        "max_detour_ratio": 3.5,
+        "snap_radius_hike_m": 350,
+        "snap_radius_drive_m": 500,
+        "include_gps_status_photos": False,
+        "include_stop_waypoints": False,
+    },
     "google_drive": {
         "default_sheet_title": None,
         "default_drive_folder": None,
@@ -200,6 +219,7 @@ class PathsConfig:
     output_xlsx: Path
     credentials_path: Path
     token_path: Path
+    ors_api_key_path: Path | None
     exiftool_path: Path | None
 
 
@@ -301,6 +321,27 @@ class AnnotatedGpxConfig:
 
 
 @dataclass(frozen=True)
+class PhotoGpxConfig:
+    """Photo-to-GPX breadcrumb and OpenRouteService routed synthesis knobs."""
+
+    mode: str
+    profile: str
+    elevation_source: str
+    output_dir: Path
+    cache_dir: Path
+    stop_radius_ft: float
+    min_dwell_sec: float
+    teleport_speed_mph: float
+    drive_speed_threshold_mph: float
+    drive_dist_threshold_mi: float
+    max_detour_ratio: float
+    snap_radius_hike_m: int
+    snap_radius_drive_m: int
+    include_gps_status_photos: bool
+    include_stop_waypoints: bool
+
+
+@dataclass(frozen=True)
 class GoogleDriveConfig:
     """Default Google Sheet title and Drive folder settings."""
 
@@ -340,6 +381,7 @@ class CairnConfig:
     contact_sheet: ContactSheetConfig
     maps: MapsConfig
     annotated_gpx: AnnotatedGpxConfig
+    photo_gpx: PhotoGpxConfig
     google_drive: GoogleDriveConfig
     tagging: TaggingConfig
     alignment: AlignmentConfig
@@ -654,6 +696,7 @@ def load_config(config_path: Path | str | None = None) -> CairnConfig:
         output_xlsx=Path(str(p_sec["output_xlsx"])),
         credentials_path=Path(str(p_sec["credentials_path"])),
         token_path=Path(str(p_sec["token_path"])),
+        ors_api_key_path=_optional_path(p_sec.get("ors_api_key_path")),
         exiftool_path=_optional_path(p_sec.get("exiftool_path")),
     )
 
@@ -792,6 +835,54 @@ def load_config(config_path: Path | str | None = None) -> CairnConfig:
         combine_trip_file=bool(ag_sec["combine_trip_file"]),
     )
 
+    pg_sec = merged["photo_gpx"]
+    pg_mode = str(pg_sec["mode"]).strip().lower()
+    pg_profile = str(pg_sec["profile"]).strip().lower()
+    pg_ele = str(pg_sec["elevation_source"]).strip().lower()
+    pg_stop_r = float(pg_sec["stop_radius_ft"])
+    pg_dwell = float(pg_sec["min_dwell_sec"])
+    pg_tele = float(pg_sec["teleport_speed_mph"])
+    pg_drv_spd = float(pg_sec["drive_speed_threshold_mph"])
+    pg_drv_dist = float(pg_sec["drive_dist_threshold_mi"])
+    pg_detour = float(pg_sec["max_detour_ratio"])
+    pg_snap_h = int(pg_sec["snap_radius_hike_m"])
+    pg_snap_d = int(pg_sec["snap_radius_drive_m"])
+    if pg_mode not in {"breadcrumb", "routed"}:
+        raise ValueError("photo_gpx.mode must be one of: 'breadcrumb', 'routed'.")
+    if pg_profile not in {"auto", "hike", "drive"}:
+        raise ValueError("photo_gpx.profile must be one of: 'auto', 'hike', 'drive'.")
+    if pg_ele not in {"auto", "3dep", "ors", "exif", "none"}:
+        raise ValueError("photo_gpx.elevation_source must be one of: 'auto', '3dep', 'ors', 'exif', 'none'.")
+    if pg_stop_r < 0.0:
+        raise ValueError("photo_gpx.stop_radius_ft must be >= 0.")
+    if pg_dwell < 0.0:
+        raise ValueError("photo_gpx.min_dwell_sec must be >= 0.")
+    if pg_tele <= 0.0:
+        raise ValueError("photo_gpx.teleport_speed_mph must be > 0.")
+    if pg_drv_spd <= 0.0 or pg_drv_dist <= 0.0:
+        raise ValueError("photo_gpx drive thresholds must be > 0.")
+    if pg_detour < 1.0:
+        raise ValueError("photo_gpx.max_detour_ratio must be >= 1.0.")
+    if pg_snap_h < 10 or pg_snap_d < 10:
+        raise ValueError("photo_gpx snap radii must be >= 10 meters.")
+    photo_gpx_cfg = PhotoGpxConfig(
+        mode=pg_mode,
+        profile=pg_profile,
+        elevation_source=pg_ele,
+        output_dir=Path(str(pg_sec["output_dir"])),
+        cache_dir=Path(str(pg_sec["cache_dir"])),
+        stop_radius_ft=pg_stop_r,
+        min_dwell_sec=pg_dwell,
+        teleport_speed_mph=pg_tele,
+        drive_speed_threshold_mph=pg_drv_spd,
+        drive_dist_threshold_mi=pg_drv_dist,
+        max_detour_ratio=pg_detour,
+        snap_radius_hike_m=pg_snap_h,
+        snap_radius_drive_m=pg_snap_d,
+        include_gps_status_photos=bool(pg_sec["include_gps_status_photos"]),
+        include_stop_waypoints=bool(pg_sec["include_stop_waypoints"]),
+    )
+
     gd_sec = merged["google_drive"]
     drive_cfg = GoogleDriveConfig(
         default_sheet_title=_optional_str(gd_sec.get("default_sheet_title")),
@@ -823,6 +914,7 @@ def load_config(config_path: Path | str | None = None) -> CairnConfig:
         contact_sheet=sheet_cfg,
         maps=maps_cfg,
         annotated_gpx=annotated_gpx_cfg,
+        photo_gpx=photo_gpx_cfg,
         google_drive=drive_cfg,
         tagging=tagging_cfg,
         alignment=alignment_cfg,

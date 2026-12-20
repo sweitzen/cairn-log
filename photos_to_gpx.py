@@ -1,0 +1,1533 @@
+"""
+cairn-log :: Photo-to-GPX Synthesizer (Breadcrumb & OpenRouteService Routed)
+============================================================================
+
+Purpose
+-------
+Runs the ``cairn-log`` geospatial pipeline in reverse for past hikes, road
+trips, or mixed travel days that have **geotagged, timestamped photos** but no
+recorded GPX track. Extracts EXIF GPS coordinates and timestamps, buckets media
+by true local date (fixing UTC midnight rollover), filters single-frame GPS
+teleports, collapses colocated photo bursts into Arrival/Departure stops, and
+generates standard **GPX 1.1** daily tracks in ``data/gpx/`` so all downstream
+scripts (``export_units.py``, ``gpx_to_excel.py``, ``export_maps.py``, and
+``media_metadata_tagger.py``) work seamlessly.
+
+Two Synthesis Modes
+-------------------
+1. **``breadcrumb`` *(zero-key offline default)*:**
+   Connects collapsed photo stops directly using strictly real photo EXIF
+   timestamps (emitting both Arrival and Departure points when dwell time
+   exceeds ``photo_gpx.min_dwell_sec`` so rest time is preserved). Tags GPX
+   metadata with ``mode=breadcrumb`` so ``export_maps.py`` renders the path
+   with distinct dashed point-to-point styling.
+2. **``routed`` *(OpenRouteService API v2)*:**
+   Snaps consecutive stops onto OpenStreetMap trails (``foot-hiking``) or roads
+   (``driving-car``) via OpenRouteService's free Directions API, with automatic
+   per-leg hike/drive classification on mixed days, batching + local JSON disk
+   caching under ``.cache/ors_routes/``, off-trail wild-detour fallback to
+   breadcrumb segments, and strictly monotonic sub-second timestamp
+   interpolation weighted by ORS road step durations (driving) or Tobler's
+   Hiking Function slope pace (hiking).
+
+3-Tier Elevation Enrichment
+---------------------------
+Replaces noisy phone EXIF altitudes automatically under
+``photo_gpx.elevation_source: "auto"``:
+  1. **USGS 3DEP 10m DEM** (US trips; bilinear sampling from cached F32 TIFFs)
+  2. **OpenRouteService 3D elevation** (worldwide coverage via Directions or
+     ``/v2/elevation/line``)
+  3. **EXIF GPS altitude** (zero-network offline fallback)
+
+Safety & Overwrite Protection
+-----------------------------
+Writes generated ``photo-YYYYMMDD-<mode>.gpx`` files directly into ``data/gpx/``
+(or ``--out-dir``) so downstream tools discover them immediately. Automatically
+inspects existing ``.gpx`` files for each date and **refuses to overwrite any
+recorded (non-``photo-*``) GPX file**—or any existing generated GPX—unless
+``--force`` is explicitly passed.
+
+Dependencies
+------------
+Uses only Python stdlib and existing ``cairn-log`` core packages (``gpxpy``,
+``Pillow``, ``PyYAML``, and ``numpy`` when sampling 3DEP DEMs)—zero new pip
+installs required.
+
+Usage Examples
+--------------
+Generate offline zero-key breadcrumb GPX files for all discovered photo dates::
+
+    python photos_to_gpx.py --all
+
+Preview detected stops, inferred hike/drive legs, and conflicts (zero writes)::
+
+    python photos_to_gpx.py --all --mode routed --dry-run
+
+Generate ORS-routed GPX for specific days (mixed hike + drive auto-detection)::
+
+    python photos_to_gpx.py --day 1 2 --mode routed --profile auto
+    python photos_to_gpx.py --day 2026-11-22 --mode routed --force
+
+Force road-trip driving mode with custom route title slug & embedded stop pins::
+
+    python photos_to_gpx.py --all --mode routed --profile drive --title "utah-mighty-five" --waypoints
+
+Re-run offline from cached ORS responses & cached 3DEP DEM grids::
+
+    python photos_to_gpx.py --all --mode routed --offline --force
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import statistics
+import sys
+import time
+import urllib.error
+import urllib.request
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import gpxpy
+import gpxpy.gpx
+
+from config import CairnConfig, DEFAULT_CONFIG_PATH, load_config
+from export_units import (
+    extract_media_item,
+    format_duration,
+    haversine_m,
+    m_to_ft,
+    m_to_mi,
+)
+
+
+# =============================================================================
+# OpenRouteService v2 & Protocol Constants
+# =============================================================================
+
+ORS_DIRECTIONS_BASE = "https://api.openrouteservice.org/v2/directions"
+ORS_ELEVATION_LINE_URL = "https://api.openrouteservice.org/elevation/line"
+ORS_MAX_BATCH_WAYPOINTS = 45       # Safely under ORS's 50-waypoint free limit
+ORS_MIN_REQUEST_INTERVAL_SEC = 1.6  # Polite pacing under 40 req/min free cap
+USER_AGENT = "cairn-log/1.0 (+https://github.com/cairn-log; local photo-to-gpx tool)"
+
+FT_PER_M = 3.28084
+M_PER_MI = 1609.344
+
+_LAST_ORS_CALL_MONO = 0.0
+
+
+# =============================================================================
+# Data Models
+# =============================================================================
+
+@dataclass
+class PhotoStop:
+    """One or more colocated geotagged photos collapsed into an Arrival/Departure anchor."""
+
+    lat: float
+    lon: float
+    t_arrive_utc: datetime
+    t_depart_utc: datetime
+    ele_exif_m: float | None = None
+    photo_count: int = 1
+    filenames: list[str] = field(default_factory=list)
+
+    @property
+    def dwell_sec(self) -> float:
+        """Elapsed dwell time in seconds between first and last photo at this stop."""
+        return max(0.0, (self.t_depart_utc - self.t_arrive_utc).total_seconds())
+
+
+@dataclass
+class RoutedLeg:
+    """Geometry and step metadata connecting two consecutive ``PhotoStop`` anchors."""
+
+    coords: list[tuple[float, float, float | None]]  # (lat, lon, ele_m or None)
+    profile: str                                     # "foot-hiking", "driving-car", or "breadcrumb"
+    routed: bool                                     # True if snapped via ORS; False if breadcrumb chord
+    distance_m: float
+    duration_sec: float | None = None
+    steps: list[dict[str, Any]] = field(default_factory=list)
+    fallback_reason: str | None = None
+
+
+@dataclass
+class TrackPointRec:
+    """Intermediate trackpoint record prior to GPX 1.1 serialization."""
+
+    lat: float
+    lon: float
+    ele_m: float | None
+    time_utc: datetime
+    seg_index: int = 0
+
+
+# =============================================================================
+# API Key Resolution & Helpers
+# =============================================================================
+
+def resolve_ors_api_key(
+    cli_key: str | None,
+    cfg: CairnConfig,
+) -> str | None:
+    """Resolve OpenRouteService API key from CLI, env var, or ``paths.ors_api_key_path``."""
+    if cli_key and cli_key.strip():
+        return cli_key.strip()
+
+    env_key = os.environ.get("OPENROUTESERVICE_API_KEY") or os.environ.get("ORS_API_KEY")
+    if env_key and env_key.strip():
+        return env_key.strip()
+
+    key_path = cfg.paths.ors_api_key_path
+    if key_path and key_path.is_file():
+        for raw_line in key_path.read_text(encoding="utf-8-sig").splitlines():
+            line = raw_line.strip()
+            if line and not line.startswith("#"):
+                return line
+    return None
+
+
+def _slugify(text: str) -> str:
+    """Convert a custom route title into a clean lowercase filename slug."""
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "-", text.strip().lower()).strip("-")
+    return cleaned or "track"
+
+
+def _extract_date_from_name(name: str) -> str | None:
+    """Extract a validated ``YYYY-MM-DD`` date string from a filename, if present."""
+    m = re.search(r"(20\d{2})[-_]?(\d{2})[-_]?(\d{2})", name)
+    if not m:
+        return None
+    y, mo, d = m.groups()
+    try:
+        datetime(int(y), int(mo), int(d))
+        return f"{y}-{mo}-{d}"
+    except ValueError:
+        return None
+
+
+def _coords_in_us_3dep_bounds(pts: list[tuple[float, float]]) -> bool:
+    """Quick bounding check for USGS 3DEP elevation coverage (CONUS, AK, HI, PR/VI)."""
+    if not pts:
+        return False
+    lats = [p[0] for p in pts]
+    lons = [p[1] for p in pts]
+    return (17.5 <= min(lats) and max(lats) <= 72.0) and (-180.0 <= min(lons) and max(lons) <= -64.0)
+
+
+# =============================================================================
+# Stage 1 & 2: Photo Discovery, Teleport Filter & Stop Collapse
+# =============================================================================
+
+def discover_geotagged_photos_by_date(cfg: CairnConfig) -> tuple[dict[str, list[dict]], int]:
+    """Scan ``paths.photos_dir`` globally and bucket geotagged photos by true local date.
+
+    Scans both per-day subdirectories and any loose image files placed directly
+    under ``paths.photos_dir``. Automatically corrects UTC midnight rollover by
+    assigning each photo to its local ``cfg.trip.timezone`` date.
+
+    Returns:
+        Tuple ``(photos_by_date, midnight_reassigned_count)``.
+    """
+    photos_root = cfg.paths.photos_dir
+    if not photos_root.exists():
+        raise FileNotFoundError(f"Photos directory not found: {photos_root.resolve()}")
+
+    local_tz = cfg.trip.tz
+    include_gps_status = cfg.photo_gpx.include_gps_status_photos
+
+    by_date: dict[str, list[dict]] = defaultdict(list)
+    reassigned = 0
+
+    def _ingest_file(file_path: Path, folder_name: str) -> None:
+        nonlocal reassigned
+        if file_path.suffix.lower() not in cfg.media.image_exts:
+            return
+        item = extract_media_item(file_path, folder_name, cfg)
+        if item is None or item["kind"] != "photo":
+            return
+        if item["is_gps_status"] and not include_gps_status:
+            return
+        if item["time_utc"] is None or item["exif_lat"] is None or item["exif_lon"] is None:
+            return
+
+        item["ts"] = item["time_utc"].timestamp()
+        item["time_local"] = item["time_utc"].astimezone(local_tz)
+        local_date = item["time_local"].strftime("%Y-%m-%d")
+        item["local_date"] = local_date
+        by_date[local_date].append(item)
+
+        folder_date = _extract_date_from_name(folder_name)
+        if folder_date and folder_date != local_date:
+            reassigned += 1
+
+    for entry in sorted(photos_root.iterdir()):
+        if entry.is_dir():
+            for child in sorted(p for p in entry.iterdir() if p.is_file()):
+                _ingest_file(child, entry.name)
+        elif entry.is_file():
+            _ingest_file(entry, photos_root.name)
+
+    for date_str in by_date:
+        by_date[date_str].sort(key=lambda x: (x["ts"], x["filename"]))
+
+    return dict(sorted(by_date.items())), reassigned
+
+
+def filter_gps_teleports(
+    photos: list[dict],
+    max_speed_mph: float,
+) -> tuple[list[dict], list[dict]]:
+    """Remove isolated single-frame GPS spikes jumping faster than ``max_speed_mph``.
+
+    Flags frame ``i`` as a teleport when:
+      - Both incoming and outgoing legs cover >= 0.25 mi,
+      - At least one side requires an impossible jump (> ``max_speed_mph``),
+      - The frame forms an extreme out-and-back triangle spike (either BOTH
+        sides exceed ``max_speed_mph``, OR ``(d_in + d_out)`` is >= 4x the
+        direct bypass ``(i-1 -> i+1)`` and >= 1.0 mi), and
+      - The direct bypass ``(i-1 -> i+1)`` is plausible (<= half ``max_speed_mph``
+        or <= 0.25 mi).
+    """
+    if len(photos) < 3 or max_speed_mph <= 0:
+        return list(photos), []
+
+    kept: list[dict] = [photos[0]]
+    dropped: list[dict] = []
+
+    for i in range(1, len(photos) - 1):
+        prev_p = kept[-1]
+        cur_p = photos[i]
+        next_p = photos[i + 1]
+
+        d_in_mi = m_to_mi(haversine_m(prev_p["exif_lat"], prev_p["exif_lon"], cur_p["exif_lat"], cur_p["exif_lon"]))
+        d_out_mi = m_to_mi(haversine_m(cur_p["exif_lat"], cur_p["exif_lon"], next_p["exif_lat"], next_p["exif_lon"]))
+        d_byp_mi = m_to_mi(haversine_m(prev_p["exif_lat"], prev_p["exif_lon"], next_p["exif_lat"], next_p["exif_lon"]))
+
+        dt_in_hr = max(1.0, cur_p["ts"] - prev_p["ts"]) / 3600.0
+        dt_out_hr = max(1.0, next_p["ts"] - cur_p["ts"]) / 3600.0
+        dt_byp_hr = max(1.0, next_p["ts"] - prev_p["ts"]) / 3600.0
+
+        v_in = d_in_mi / dt_in_hr
+        v_out = d_out_mi / dt_out_hr
+        v_byp = d_byp_mi / dt_byp_hr
+
+        both_fast = (v_in > max_speed_mph) and (v_out > max_speed_mph)
+        triangle_spike = (
+            max(v_in, v_out) > max_speed_mph
+            and (d_in_mi + d_out_mi) >= max(1.0, d_byp_mi * 4.0)
+        )
+        plausible_bypass = (v_byp <= max_speed_mph * 0.5) or (d_byp_mi <= 0.25)
+
+        if d_in_mi >= 0.25 and d_out_mi >= 0.25 and plausible_bypass and (both_fast or triangle_spike):
+            dropped.append(cur_p)
+        else:
+            kept.append(cur_p)
+
+    kept.append(photos[-1])
+    return kept, dropped
+
+
+def collapse_photo_stops(
+    photos: list[dict],
+    stop_radius_ft: float,
+) -> list[PhotoStop]:
+    """Collapse consecutive colocated photos into Arrival/Departure ``PhotoStop`` anchors.
+
+    Uses the median coordinate of each burst/overlook cluster to reject single-shot
+    GPS bounce while preserving true dwell time ``(t_arrive_utc -> t_depart_utc)``.
+    """
+    if not photos:
+        return []
+
+    radius_m = max(0.0, stop_radius_ft / FT_PER_M)
+    groups: list[list[dict]] = []
+
+    for p in photos:
+        if not groups or radius_m <= 0.0:
+            groups.append([p])
+            continue
+
+        cur = groups[-1]
+        med_lat = statistics.median(x["exif_lat"] for x in cur)
+        med_lon = statistics.median(x["exif_lon"] for x in cur)
+        dist_m = haversine_m(med_lat, med_lon, p["exif_lat"], p["exif_lon"])
+        if dist_m <= radius_m:
+            cur.append(p)
+        else:
+            groups.append([p])
+
+    stops: list[PhotoStop] = []
+    for grp in groups:
+        lats = [x["exif_lat"] for x in grp]
+        lons = [x["exif_lon"] for x in grp]
+        eles_ft = [x["exif_ele_ft"] for x in grp if x["exif_ele_ft"] is not None]
+        ele_m = (statistics.median(eles_ft) / FT_PER_M) if eles_ft else None
+        stops.append(
+            PhotoStop(
+                lat=statistics.median(lats),
+                lon=statistics.median(lons),
+                t_arrive_utc=grp[0]["time_utc"],
+                t_depart_utc=grp[-1]["time_utc"],
+                ele_exif_m=ele_m,
+                photo_count=len(grp),
+                filenames=[x["filename"] for x in grp],
+            )
+        )
+    return stops
+
+
+# =============================================================================
+# Stage 3 & 4: Per-Leg Profile Classifier & OpenRouteService v2 Client
+# =============================================================================
+
+def classify_leg_profile(
+    stop_a: PhotoStop,
+    stop_b: PhotoStop,
+    cfg: CairnConfig,
+) -> tuple[str, float, float]:
+    """Choose ``('foot-hiking' | 'driving-car', straight_mi, implied_mph)`` for leg ``A -> B``."""
+    pg = cfg.photo_gpx
+    straight_mi = m_to_mi(haversine_m(stop_a.lat, stop_a.lon, stop_b.lat, stop_b.lon))
+    dt_sec = max(1.0, (stop_b.t_arrive_utc - stop_a.t_depart_utc).total_seconds())
+    implied_mph = straight_mi / (dt_sec / 3600.0)
+
+    if pg.profile == "hike":
+        return "foot-hiking", straight_mi, implied_mph
+    if pg.profile == "drive":
+        return "driving-car", straight_mi, implied_mph
+
+    if implied_mph >= pg.drive_speed_threshold_mph or straight_mi >= pg.drive_dist_threshold_mi:
+        return "driving-car", straight_mi, implied_mph
+    return "foot-hiking", straight_mi, implied_mph
+
+
+def _ors_post_json(
+    url: str,
+    payload: dict[str, Any],
+    api_key: str,
+    timeout_sec: float = 25.0,
+    retries: int = 2,
+) -> dict[str, Any] | None:
+    """Execute a rate-limited HTTPS POST to OpenRouteService API v2 with retry backoff."""
+    global _LAST_ORS_CALL_MONO
+
+    body = json.dumps(payload).encode("utf-8")
+    headers = {
+        "Authorization": api_key,
+        "Content-Type": "application/json; charset=utf-8",
+        "Accept": "application/geo+json, application/json",
+        "User-Agent": USER_AGENT,
+    }
+
+    for attempt in range(retries + 1):
+        elapsed = time.monotonic() - _LAST_ORS_CALL_MONO
+        if elapsed < ORS_MIN_REQUEST_INTERVAL_SEC:
+            time.sleep(ORS_MIN_REQUEST_INTERVAL_SEC - elapsed)
+        _LAST_ORS_CALL_MONO = time.monotonic()
+
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                parsed = json.loads(raw)
+                return parsed if isinstance(parsed, dict) else None
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                raise PermissionError(
+                    f"OpenRouteService rejected API key (HTTP {exc.code}). "
+                    "Verify your key in credentials/ors_api_key.txt or OPENROUTESERVICE_API_KEY."
+                ) from exc
+            if exc.code in (400, 404):
+                return None
+            if attempt < retries and exc.code in (429, 500, 502, 503, 504):
+                wait = (2.5 if exc.code == 429 else 1.0) * (attempt + 1)
+                time.sleep(wait)
+                continue
+            return None
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
+            if attempt < retries:
+                time.sleep(1.0 * (attempt + 1))
+                continue
+            return None
+    return None
+
+
+def _leg_cache_path(
+    cache_dir: Path,
+    profile: str,
+    stop_a: PhotoStop,
+    stop_b: PhotoStop,
+    snap_radius_m: int,
+) -> Path:
+    """Return deterministic disk cache path for a single ORS leg."""
+    key = (
+        f"ors_v2|{profile}|r={snap_radius_m}|"
+        f"{stop_a.lat:.6f},{stop_a.lon:.6f}->{stop_b.lat:.6f},{stop_b.lon:.6f}"
+    )
+    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:18]
+    return cache_dir / profile / f"{digest}.json"
+
+
+def _load_cached_ors_leg(cache_path: Path, profile: str) -> RoutedLeg | None:
+    """Load a previously cached single-leg ORS result from disk, if present."""
+    if not cache_path.is_file():
+        return None
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        coords = [
+            (float(c[0]), float(c[1]), float(c[2]) if c[2] is not None else None)
+            for c in data["coords"]
+        ]
+        return RoutedLeg(
+            coords=coords,
+            profile=profile,
+            routed=bool(data.get("routed", True)),
+            distance_m=float(data.get("distance_m", 0.0)),
+            duration_sec=float(data["duration_sec"]) if data.get("duration_sec") is not None else None,
+            steps=list(data.get("steps") or []),
+            fallback_reason=data.get("fallback_reason"),
+        )
+    except Exception:
+        return None
+
+
+def _save_cached_ors_leg(cache_path: Path, leg: RoutedLeg) -> None:
+    """Persist a single-leg ORS routing result to disk cache."""
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "coords": [[lat, lon, ele] for lat, lon, ele in leg.coords],
+            "profile": leg.profile,
+            "routed": leg.routed,
+            "distance_m": leg.distance_m,
+            "duration_sec": leg.duration_sec,
+            "steps": leg.steps,
+            "fallback_reason": leg.fallback_reason,
+        }
+        cache_path.write_text(json.dumps(payload), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _parse_ors_geojson_legs(
+    resp: dict[str, Any],
+    expected_legs: int,
+    profile: str,
+) -> list[RoutedLeg] | None:
+    """Unpack an ORS GeoJSON directions response into one ``RoutedLeg`` per waypoint pair."""
+    features = resp.get("features") or []
+    if not features:
+        return None
+    feat = features[0]
+    raw_coords = (feat.get("geometry") or {}).get("coordinates") or []
+    segments = (feat.get("properties") or {}).get("segments") or []
+    if not raw_coords or len(segments) != expected_legs:
+        return None
+
+    all_pts: list[tuple[float, float, float | None]] = []
+    for c in raw_coords:
+        if len(c) < 2:
+            continue
+        lon = float(c[0])
+        lat = float(c[1])
+        ele = float(c[2]) if len(c) >= 3 and c[2] is not None else None
+        all_pts.append((lat, lon, ele))
+
+    legs: list[RoutedLeg] = []
+    for seg in segments:
+        raw_steps = seg.get("steps") or []
+        wp_indices = [
+            (int(st["way_points"][0]), int(st["way_points"][1]))
+            for st in raw_steps
+            if isinstance(st.get("way_points"), list) and len(st["way_points"]) == 2
+        ]
+        if wp_indices:
+            seg_start = wp_indices[0][0]
+            seg_end = wp_indices[-1][1]
+        elif expected_legs == 1:
+            seg_start, seg_end = 0, len(all_pts) - 1
+        else:
+            return None
+
+        seg_start = max(0, min(len(all_pts) - 1, seg_start))
+        seg_end = max(seg_start, min(len(all_pts) - 1, seg_end))
+        leg_coords = all_pts[seg_start : seg_end + 1]
+        if len(leg_coords) < 2:
+            return None
+
+        rel_steps: list[dict[str, Any]] = []
+        for st in raw_steps:
+            wps = st.get("way_points")
+            if isinstance(wps, list) and len(wps) == 2:
+                i0 = max(0, int(wps[0]) - seg_start)
+                i1 = min(len(leg_coords) - 1, int(wps[1]) - seg_start)
+                if i1 > i0:
+                    rel_steps.append(
+                        {
+                            "i0": i0,
+                            "i1": i1,
+                            "distance_m": float(st.get("distance") or 0.0),
+                            "duration_sec": float(st.get("duration") or 0.0),
+                        }
+                    )
+
+        dist_m = float(seg.get("distance") or 0.0)
+        if dist_m <= 0.0:
+            dist_m = sum(
+                haversine_m(leg_coords[j][0], leg_coords[j][1], leg_coords[j + 1][0], leg_coords[j + 1][1])
+                for j in range(len(leg_coords) - 1)
+            )
+        dur_val = seg.get("duration")
+        legs.append(
+            RoutedLeg(
+                coords=leg_coords,
+                profile=profile,
+                routed=True,
+                distance_m=dist_m,
+                duration_sec=float(dur_val) if dur_val is not None else None,
+                steps=rel_steps,
+            )
+        )
+    return legs
+
+
+def _make_breadcrumb_leg(
+    stop_a: PhotoStop,
+    stop_b: PhotoStop,
+    reason: str | None = None,
+) -> RoutedLeg:
+    """Create a direct two-point breadcrumb leg between ``stop_a`` and ``stop_b``."""
+    dist_m = haversine_m(stop_a.lat, stop_a.lon, stop_b.lat, stop_b.lon)
+    return RoutedLeg(
+        coords=[
+            (stop_a.lat, stop_a.lon, stop_a.ele_exif_m),
+            (stop_b.lat, stop_b.lon, stop_b.ele_exif_m),
+        ],
+        profile="breadcrumb",
+        routed=False,
+        distance_m=dist_m,
+        duration_sec=None,
+        steps=[],
+        fallback_reason=reason,
+    )
+
+
+def _request_ors_batch(
+    stops_slice: list[PhotoStop],
+    profile: str,
+    snap_radius_m: int,
+    api_key: str,
+) -> list[RoutedLeg] | None:
+    """Send one batched ORS Directions GeoJSON call for ``stops_slice``."""
+    payload = {
+        "coordinates": [[s.lon, s.lat] for s in stops_slice],
+        "elevation": True,
+        "instructions": True,
+        "radiuses": [snap_radius_m] * len(stops_slice),
+    }
+    resp = _ors_post_json(f"{ORS_DIRECTIONS_BASE}/{profile}/geojson", payload, api_key)
+    if not resp:
+        return None
+    return _parse_ors_geojson_legs(resp, expected_legs=len(stops_slice) - 1, profile=profile)
+
+
+def route_stops_ors(
+    stops: list[PhotoStop],
+    cfg: CairnConfig,
+    api_key: str | None,
+    offline: bool = False,
+) -> list[RoutedLeg]:
+    """Route consecutive ``PhotoStop`` pairs via OpenRouteService with caching & detour guards."""
+    pg = cfg.photo_gpx
+    n_legs = max(0, len(stops) - 1)
+    if n_legs == 0:
+        return []
+
+    leg_specs: list[tuple[str, float, float, int]] = []
+    results: list[RoutedLeg | None] = [None] * n_legs
+
+    for i in range(n_legs):
+        prof, straight_mi, implied_mph = classify_leg_profile(stops[i], stops[i + 1], cfg)
+        snap_r = pg.snap_radius_drive_m if prof == "driving-car" else pg.snap_radius_hike_m
+        leg_specs.append((prof, straight_mi, implied_mph, snap_r))
+
+        cpath = _leg_cache_path(pg.cache_dir, prof, stops[i], stops[i + 1], snap_r)
+        cached = _load_cached_ors_leg(cpath, prof)
+        if cached is not None:
+            results[i] = cached
+
+    if not offline and api_key:
+        idx = 0
+        while idx < n_legs:
+            if results[idx] is not None:
+                idx += 1
+                continue
+
+            prof = leg_specs[idx][0]
+            snap_r = leg_specs[idx][3]
+            end = idx + 1
+            while (
+                end < n_legs
+                and results[end] is None
+                and leg_specs[end][0] == prof
+                and (end - idx + 1) < ORS_MAX_BATCH_WAYPOINTS
+            ):
+                end += 1
+
+            batch_stops = stops[idx : end + 1]
+            batch_legs = _request_ors_batch(batch_stops, prof, snap_r, api_key)
+
+            if batch_legs is not None and len(batch_legs) == (end - idx):
+                for offset, leg in enumerate(batch_legs):
+                    k = idx + offset
+                    results[k] = leg
+                    cpath = _leg_cache_path(pg.cache_dir, prof, stops[k], stops[k + 1], snap_r)
+                    _save_cached_ors_leg(cpath, leg)
+            else:
+                for k in range(idx, end):
+                    single = _request_ors_batch([stops[k], stops[k + 1]], prof, snap_r, api_key)
+                    if single and len(single) == 1:
+                        results[k] = single[0]
+                        cpath = _leg_cache_path(pg.cache_dir, prof, stops[k], stops[k + 1], snap_r)
+                        _save_cached_ors_leg(cpath, single[0])
+            idx = end
+
+    final_legs: list[RoutedLeg] = []
+    for i in range(n_legs):
+        prof, straight_mi, implied_mph, _snap_r = leg_specs[i]
+        leg = results[i]
+
+        def _is_wild_detour(candidate: RoutedLeg | None) -> bool:
+            if candidate is None or not candidate.routed:
+                return False
+            if straight_mi < 0.05:
+                return False
+            return (m_to_mi(candidate.distance_m) / straight_mi) > pg.max_detour_ratio
+
+        failed_or_detour = (leg is None) or _is_wild_detour(leg)
+        if failed_or_detour and pg.profile == "auto" and prof == "foot-hiking" and implied_mph >= 4.0:
+            drv_cpath = _leg_cache_path(pg.cache_dir, "driving-car", stops[i], stops[i + 1], pg.snap_radius_drive_m)
+            retry_leg = _load_cached_ors_leg(drv_cpath, "driving-car")
+            if retry_leg is None and not offline and api_key:
+                single = _request_ors_batch([stops[i], stops[i + 1]], "driving-car", pg.snap_radius_drive_m, api_key)
+                if single and len(single) == 1:
+                    retry_leg = single[0]
+                    _save_cached_ors_leg(drv_cpath, retry_leg)
+            if retry_leg is not None and not _is_wild_detour(retry_leg):
+                leg = retry_leg
+                failed_or_detour = False
+
+        if failed_or_detour or leg is None:
+            if leg is not None and _is_wild_detour(leg):
+                ratio = m_to_mi(leg.distance_m) / max(1e-6, straight_mi)
+                reason = f"detour {ratio:.1f}x > {pg.max_detour_ratio:.1f}x"
+            elif offline:
+                reason = "not in offline cache"
+            else:
+                reason = f"no OSM {prof} route found"
+            final_legs.append(_make_breadcrumb_leg(stops[i], stops[i + 1], reason=reason))
+        else:
+            final_legs.append(leg)
+
+    return final_legs
+
+
+# =============================================================================
+# Stage 5: 3-Tier Elevation Enrichment (3DEP DEM -> ORS -> EXIF)
+# =============================================================================
+
+def _bilinear_sample_dem_ft(
+    dem_ft: Any,
+    bounds: tuple[float, float, float, float],
+    lat: float,
+    lon: float,
+) -> float | None:
+    """Bilinearly sample elevation (in meters) from a Web Mercator DEM grid in feet."""
+    from export_maps import lonlat_to_mercator
+
+    xmin, xmax, ymin, ymax = bounds
+    mx, my = lonlat_to_mercator(lon, lat)
+    if not (xmin <= mx <= xmax and ymin <= my <= ymax):
+        return None
+
+    h, w = dem_ft.shape
+    fx = (mx - xmin) / max(1e-6, xmax - xmin) * (w - 1)
+    fy = (ymax - my) / max(1e-6, ymax - ymin) * (h - 1)
+
+    x0 = max(0, min(w - 1, int(math.floor(fx))))
+    y0 = max(0, min(h - 1, int(math.floor(fy))))
+    x1 = min(w - 1, x0 + 1)
+    y1 = min(h - 1, y0 + 1)
+    dx = fx - x0
+    dy = fy - y0
+
+    v00 = float(dem_ft[y0, x0])
+    v10 = float(dem_ft[y0, x1])
+    v01 = float(dem_ft[y1, x0])
+    v11 = float(dem_ft[y1, x1])
+    if not all(math.isfinite(v) for v in (v00, v10, v01, v11)):
+        return None
+
+    ele_ft = (
+        v00 * (1.0 - dx) * (1.0 - dy)
+        + v10 * dx * (1.0 - dy)
+        + v01 * (1.0 - dx) * dy
+        + v11 * dx * dy
+    )
+    return ele_ft / FT_PER_M
+
+
+def _enrich_elevations_3dep(
+    pts: list[TrackPointRec],
+    cfg: CairnConfig,
+    offline: bool = False,
+) -> int:
+    """Populate ``ele_m`` from cached chunked USGS 3DEP 10m DEMs (zero GDAL)."""
+    if not pts or not _coords_in_us_3dep_bounds([(p.lat, p.lon) for p in pts]):
+        return 0
+
+    try:
+        from export_maps import _fetch_cached_dem_grid, compute_framed_mercator_bounds
+    except ImportError:
+        return 0
+
+    chunks: list[list[TrackPointRec]] = []
+    cur_chunk: list[TrackPointRec] = []
+    min_lat = max_lat = min_lon = max_lon = 0.0
+
+    for pt in pts:
+        if not cur_chunk:
+            cur_chunk = [pt]
+            min_lat = max_lat = pt.lat
+            min_lon = max_lon = pt.lon
+            continue
+        cand_min_lat = min(min_lat, pt.lat)
+        cand_max_lat = max(max_lat, pt.lat)
+        cand_min_lon = min(min_lon, pt.lon)
+        cand_max_lon = max(max_lon, pt.lon)
+        diag_mi = m_to_mi(haversine_m(cand_min_lat, cand_min_lon, cand_max_lat, cand_max_lon))
+        if diag_mi > 12.0 and len(chunks) < 18:
+            chunks.append(cur_chunk)
+            cur_chunk = [pt]
+            min_lat = max_lat = pt.lat
+            min_lon = max_lon = pt.lon
+        else:
+            cur_chunk.append(pt)
+            min_lat, max_lat = cand_min_lat, cand_max_lat
+            min_lon, max_lon = cand_min_lon, cand_max_lon
+    if cur_chunk:
+        chunks.append(cur_chunk)
+
+    filled = 0
+    for chunk in chunks:
+        lonlats = [(p.lon, p.lat) for p in chunk]
+        bounds = compute_framed_mercator_bounds(lonlats, aspect_w_over_h=1.5, pad_frac=0.12, min_span_mi=0.35)
+        dem_ft = _fetch_cached_dem_grid(
+            bounds,
+            panel_w_px=420,
+            panel_h_px=280,
+            cache_dir=cfg.maps.tile_cache_dir,
+            offline=offline,
+            max_dim=420,
+        )
+        if dem_ft is None:
+            continue
+        for pt in chunk:
+            val_m = _bilinear_sample_dem_ft(dem_ft, bounds, pt.lat, pt.lon)
+            if val_m is not None:
+                pt.ele_m = val_m
+                filled += 1
+    return filled
+
+
+def _enrich_elevations_ors(
+    pts: list[TrackPointRec],
+    cfg: CairnConfig,
+    api_key: str | None,
+    offline: bool = False,
+) -> int:
+    """Populate missing ``ele_m`` values via ORS ``/elevation/line`` (cached on disk)."""
+    missing_indices = [i for i, p in enumerate(pts) if p.ele_m is None]
+    if not missing_indices:
+        return 0
+
+    filled = 0
+    cache_root = cfg.photo_gpx.cache_dir / "elevation"
+
+    for start in range(0, len(missing_indices), 200):
+        batch_idx = missing_indices[start : start + 200]
+        coords = [[round(pts[i].lon, 6), round(pts[i].lat, 6)] for i in batch_idx]
+        coords_req = [coords[0], coords[0]] if len(coords) == 1 else coords
+
+        digest = hashlib.sha1(json.dumps(coords_req).encode("utf-8")).hexdigest()[:18]
+        cpath = cache_root / f"{digest}.json"
+
+        eles: list[float] | None = None
+        if cpath.is_file():
+            try:
+                eles = json.loads(cpath.read_text(encoding="utf-8"))
+            except Exception:
+                eles = None
+
+        if eles is None and not offline and api_key:
+            payload = {
+                "format_in": "polyline",
+                "format_out": "polyline",
+                "geometry": coords_req,
+            }
+            resp = _ors_post_json(ORS_ELEVATION_LINE_URL, payload, api_key)
+            raw_geom = (resp or {}).get("geometry")
+            if isinstance(raw_geom, list) and len(raw_geom) >= len(batch_idx):
+                parsed = [float(c[2]) for c in raw_geom[: len(batch_idx)] if len(c) >= 3 and c[2] is not None]
+                if len(parsed) == len(batch_idx):
+                    eles = parsed
+                    try:
+                        cpath.parent.mkdir(parents=True, exist_ok=True)
+                        cpath.write_text(json.dumps(eles), encoding="utf-8")
+                    except Exception:
+                        pass
+
+        if eles and len(eles) == len(batch_idx):
+            for i, ele_m in zip(batch_idx, eles):
+                pts[i].ele_m = ele_m
+                filled += 1
+
+    return filled
+
+
+def _fill_linear_missing_elevations(pts: list[TrackPointRec]) -> None:
+    """Linearly interpolate any remaining ``None`` elevations between valid neighbors."""
+    valid_indices = [i for i, p in enumerate(pts) if p.ele_m is not None]
+    if not valid_indices or len(valid_indices) == len(pts):
+        return
+
+    first_i, last_i = valid_indices[0], valid_indices[-1]
+    for i in range(0, first_i):
+        pts[i].ele_m = pts[first_i].ele_m
+    for i in range(last_i + 1, len(pts)):
+        pts[i].ele_m = pts[last_i].ele_m
+
+    for a_pos in range(len(valid_indices) - 1):
+        i0 = valid_indices[a_pos]
+        i1 = valid_indices[a_pos + 1]
+        if i1 - i0 <= 1:
+            continue
+        e0 = pts[i0].ele_m
+        e1 = pts[i1].ele_m
+        assert e0 is not None and e1 is not None
+        cum = [0.0]
+        for k in range(i0, i1):
+            cum.append(cum[-1] + haversine_m(pts[k].lat, pts[k].lon, pts[k + 1].lat, pts[k + 1].lon))
+        total_d = cum[-1]
+        for k in range(i0 + 1, i1):
+            frac = (cum[k - i0] / total_d) if total_d > 0.0 else ((k - i0) / (i1 - i0))
+            pts[k].ele_m = e0 + frac * (e1 - e0)
+
+
+def enrich_track_elevations(
+    pts: list[TrackPointRec],
+    cfg: CairnConfig,
+    api_key: str | None,
+    offline: bool = False,
+) -> str:
+    """Apply configured 3-tier elevation enrichment (``auto``, ``3dep``, ``ors``, ``exif``, ``none``)."""
+    src_mode = cfg.photo_gpx.elevation_source
+    if src_mode == "none":
+        for p in pts:
+            p.ele_m = None
+        return "none"
+
+    if src_mode == "exif":
+        _fill_linear_missing_elevations(pts)
+        return "exif"
+
+    if src_mode == "3dep":
+        n_3dep = _enrich_elevations_3dep(pts, cfg, offline=offline)
+        _fill_linear_missing_elevations(pts)
+        return "3dep" if n_3dep > 0 else "exif"
+
+    if src_mode == "ors":
+        already = sum(1 for p in pts if p.ele_m is not None)
+        n_ors = _enrich_elevations_ors(pts, cfg, api_key, offline=offline)
+        _fill_linear_missing_elevations(pts)
+        return "ors" if (already > 0 or n_ors > 0) else "exif"
+
+    preexisting = [p.ele_m for p in pts]
+    n_3dep = _enrich_elevations_3dep(pts, cfg, offline=offline)
+    if n_3dep >= max(1, int(len(pts) * 0.6)):
+        _fill_linear_missing_elevations(pts)
+        return "3dep"
+
+    for p, prev_e in zip(pts, preexisting):
+        if p.ele_m is None and prev_e is not None:
+            p.ele_m = prev_e
+
+    n_ors = _enrich_elevations_ors(pts, cfg, api_key, offline=offline)
+    _fill_linear_missing_elevations(pts)
+    if n_3dep > 0:
+        return "3dep+ors" if n_ors > 0 else "3dep+exif"
+    if n_ors > 0 or any(e is not None for e in preexisting):
+        return "ors" if (cfg.photo_gpx.mode == "routed" or n_ors > 0) else "exif"
+    return "none"
+
+
+# =============================================================================
+# Stage 6: Monotonic Sub-Second Timestamp Interpolation (Tobler & ORS Duration)
+# =============================================================================
+
+def _tobler_speed_mps(grade: float) -> float:
+    """Return Tobler's Hiking Function walking speed (m/s) for slope ``grade = dz / dx``."""
+    g = max(-0.65, min(0.65, grade))
+    kmh = 6.0 * math.exp(-3.5 * abs(g + 0.05))
+    return max(0.15, kmh / 3.6)
+
+
+def interpolate_leg_timestamps(
+    leg: RoutedLeg,
+    t_start_utc: datetime,
+    t_end_utc: datetime,
+) -> list[datetime]:
+    """Assign realistic, monotonic timestamps to every vertex in ``leg.coords``."""
+    n = len(leg.coords)
+    if n == 0:
+        return []
+    if n == 1:
+        return [t_start_utc]
+    if n == 2:
+        return [t_start_utc, t_end_utc]
+
+    t0 = t_start_utc.timestamp()
+    t1 = max(t0 + 0.01 * (n - 1), t_end_utc.timestamp())
+    span_sec = t1 - t0
+
+    seg_d = [
+        haversine_m(leg.coords[i][0], leg.coords[i][1], leg.coords[i + 1][0], leg.coords[i + 1][1])
+        for i in range(n - 1)
+    ]
+
+    seg_w = [0.0] * (n - 1)
+    used_ors_steps = False
+
+    if leg.profile == "driving-car" and leg.steps:
+        for st in leg.steps:
+            i0, i1 = int(st["i0"]), int(st["i1"])
+            dur = float(st.get("duration_sec") or 0.0)
+            if i1 <= i0 or dur <= 0.0:
+                continue
+            step_len = sum(seg_d[i0:i1])
+            count = i1 - i0
+            for k in range(i0, i1):
+                frac = (seg_d[k] / step_len) if step_len > 0.0 else (1.0 / count)
+                seg_w[k] = max(seg_w[k], dur * frac)
+        used_ors_steps = sum(seg_w) > 0.0
+
+    if not used_ors_steps:
+        for i in range(n - 1):
+            d_m = seg_d[i]
+            if leg.profile == "foot-hiking":
+                e0, e1 = leg.coords[i][2], leg.coords[i + 1][2]
+                grade = ((e1 - e0) / max(1.0, d_m)) if (e0 is not None and e1 is not None and d_m >= 1.0) else 0.0
+                spd = _tobler_speed_mps(grade)
+                seg_w[i] = max(0.05, d_m / spd)
+            else:
+                seg_w[i] = max(0.05, d_m)
+
+    total_w = sum(seg_w)
+    if total_w <= 0.0:
+        seg_w = [1.0] * (n - 1)
+        total_w = float(n - 1)
+
+    cum_w = 0.0
+    out_times = [datetime.fromtimestamp(t0, tz=timezone.utc)]
+    for i in range(n - 1):
+        cum_w += seg_w[i]
+        ts = t0 + (cum_w / total_w) * span_sec
+        out_times.append(datetime.fromtimestamp(ts, tz=timezone.utc))
+    out_times[-1] = datetime.fromtimestamp(t1, tz=timezone.utc)
+    return out_times
+
+
+def enforce_strict_monotonic_timestamps(pts: list[TrackPointRec], min_step_sec: float = 0.01) -> None:
+    """Guarantee every consecutive trackpoint timestamp increases by >= ``min_step_sec``."""
+    if len(pts) < 2:
+        return
+    prev_ts = pts[0].time_utc.timestamp()
+    for pt in pts[1:]:
+        cur_ts = pt.time_utc.timestamp()
+        if cur_ts <= prev_ts:
+            cur_ts = prev_ts + min_step_sec
+            pt.time_utc = datetime.fromtimestamp(cur_ts, tz=timezone.utc)
+        prev_ts = cur_ts
+
+
+def assemble_day_trackpoints(
+    stops: list[PhotoStop],
+    legs: list[RoutedLeg] | None,
+    cfg: CairnConfig,
+) -> list[TrackPointRec]:
+    """Combine stops and optional routed legs into a flat, monotonically timestamped track."""
+    if not stops:
+        return []
+
+    min_dwell = cfg.photo_gpx.min_dwell_sec
+    pts: list[TrackPointRec] = []
+
+    if len(stops) == 1:
+        s = stops[0]
+        pts.append(TrackPointRec(s.lat, s.lon, s.ele_exif_m, s.t_arrive_utc))
+        if s.dwell_sec >= min_dwell:
+            pts.append(TrackPointRec(s.lat, s.lon, s.ele_exif_m, s.t_depart_utc))
+        enforce_strict_monotonic_timestamps(pts)
+        return pts
+
+    if legs is None:
+        for s in stops:
+            pts.append(TrackPointRec(s.lat, s.lon, s.ele_exif_m, s.t_arrive_utc))
+            if s.dwell_sec >= min_dwell:
+                pts.append(TrackPointRec(s.lat, s.lon, s.ele_exif_m, s.t_depart_utc))
+        enforce_strict_monotonic_timestamps(pts)
+        return pts
+
+    for i, stop in enumerate(stops):
+        if i == 0 and stop.dwell_sec >= min_dwell:
+            pts.append(TrackPointRec(stop.lat, stop.lon, stop.ele_exif_m, stop.t_arrive_utc))
+        if i < len(legs):
+            leg = legs[i]
+            next_stop = stops[i + 1]
+            leg_times = interpolate_leg_timestamps(leg, stop.t_depart_utc, next_stop.t_arrive_utc)
+
+            for v_idx, ((lat, lon, ele_m), t_utc) in enumerate(zip(leg.coords, leg_times)):
+                if v_idx == 0 and pts and (
+                    haversine_m(pts[-1].lat, pts[-1].lon, lat, lon) < 1.0
+                    and abs((t_utc - pts[-1].time_utc).total_seconds()) < min_dwell
+                ):
+                    continue
+                pts.append(TrackPointRec(lat, lon, ele_m, t_utc))
+
+            if next_stop.dwell_sec >= min_dwell:
+                end_ele = leg.coords[-1][2] if leg.coords[-1][2] is not None else next_stop.ele_exif_m
+                pts.append(TrackPointRec(next_stop.lat, next_stop.lon, end_ele, next_stop.t_depart_utc))
+
+    enforce_strict_monotonic_timestamps(pts)
+    return pts
+
+
+# =============================================================================
+# Stage 7: Overwrite Safeguards & GPX 1.1 Serialization
+# =============================================================================
+
+def inspect_existing_gpx_for_date(
+    out_dir: Path,
+    date_str: str,
+    cfg: CairnConfig,
+) -> tuple[list[Path], list[Path]]:
+    """Return ``(recorded_gpx_files, photo_gpx_files)`` already covering ``date_str``."""
+    if not out_dir.exists():
+        return [], []
+
+    recorded: list[Path] = []
+    synthetic: list[Path] = []
+
+    for gf in sorted(out_dir.glob("*.gpx")):
+        fn_date = _extract_date_from_name(gf.name)
+        matches_date = (fn_date == date_str)
+        if not matches_date and fn_date is None:
+            try:
+                with gf.open("r", encoding="utf-8", errors="replace") as f:
+                    parsed = gpxpy.parse(f)
+                for trk in parsed.tracks:
+                    for seg in trk.segments:
+                        for pt in seg.points:
+                            if pt.time is not None:
+                                dt_utc = (
+                                    pt.time.astimezone(timezone.utc)
+                                    if pt.time.tzinfo
+                                    else pt.time.replace(tzinfo=timezone.utc)
+                                )
+                                if dt_utc.astimezone(cfg.trip.tz).strftime("%Y-%m-%d") == date_str:
+                                    matches_date = True
+                                break
+                        if matches_date:
+                            break
+                    if matches_date:
+                        break
+            except Exception:
+                continue
+
+        if matches_date:
+            if gf.name.lower().startswith("photo-"):
+                synthetic.append(gf)
+            else:
+                recorded.append(gf)
+
+    return recorded, synthetic
+
+
+def write_synthesized_gpx(
+    date_str: str,
+    pts: list[TrackPointRec],
+    stops: list[PhotoStop],
+    out_path: Path,
+    mode: str,
+    profile_summary: str,
+    ele_summary: str,
+    fallback_legs: int,
+    cfg: CairnConfig,
+    custom_title: str | None = None,
+) -> Path:
+    """Serialize synthesized trackpoints and provenance metadata into valid GPX 1.1."""
+    gpx = gpxpy.gpx.GPX()
+    gpx.creator = "cairn-log photos_to_gpx.py"
+
+    display_title = custom_title or (
+        f"{date_str} Photo Routed Track" if mode == "routed" else f"{date_str} Photo Breadcrumb Track"
+    )
+    gpx.name = display_title
+    gpx.description = (
+        f"Synthesized from geotagged photos (mode={mode}; profile={profile_summary}; "
+        f"elevation={ele_summary}; stops={len(stops)}; fallback_legs={fallback_legs})"
+    )
+    gpx.keywords = f"cairn-log,photo-gpx,{mode}"
+
+    trk = gpxpy.gpx.GPXTrack(name=display_title, description=gpx.description)
+    seg = gpxpy.gpx.GPXTrackSegment()
+    for pt in pts:
+        seg.points.append(
+            gpxpy.gpx.GPXTrackPoint(
+                latitude=round(pt.lat, 7),
+                longitude=round(pt.lon, 7),
+                elevation=round(pt.ele_m, 2) if pt.ele_m is not None else None,
+                time=pt.time_utc,
+            )
+        )
+    trk.segments.append(seg)
+    gpx.tracks.append(trk)
+
+    if cfg.photo_gpx.include_stop_waypoints:
+        tz_lbl = cfg.trip.tz_label
+        for idx, s in enumerate(stops, start=1):
+            t0_loc = s.t_arrive_utc.astimezone(cfg.trip.tz)
+            t1_loc = s.t_depart_utc.astimezone(cfg.trip.tz)
+            time_note = (
+                f"{t0_loc:%H:%M}–{t1_loc:%H:%M} {tz_lbl}"
+                if s.dwell_sec >= 60.0
+                else f"{t0_loc:%H:%M} {tz_lbl}"
+            )
+            gpx.waypoints.append(
+                gpxpy.gpx.GPXWaypoint(
+                    latitude=round(s.lat, 7),
+                    longitude=round(s.lon, 7),
+                    elevation=round(s.ele_exif_m, 2) if s.ele_exif_m is not None else None,
+                    name=f"Stop {idx:02d}",
+                    description=f"{s.photo_count} photo(s) | {time_note} | {s.filenames[0]}",
+                )
+            )
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(gpx.to_xml(version="1.1"), encoding="utf-8")
+    return out_path
+
+
+# =============================================================================
+# CLI & Orchestration Entry Point
+# =============================================================================
+
+def select_photo_dates(
+    all_dates: list[str],
+    day_args: list[str] | None,
+    run_all: bool,
+    cfg: CairnConfig,
+) -> list[str]:
+    """Resolve ``--day`` / ``--all`` / ``trip.default_days`` selectors against discovered photo dates."""
+    if run_all:
+        return all_dates
+
+    selectors = day_args if day_args else cfg.trip.default_days
+    if selectors is None:
+        return all_dates
+
+    by_num = {str(idx): d for idx, d in enumerate(all_dates, start=1)}
+    date_set = set(all_dates)
+    selected: list[str] = []
+    seen: set[str] = set()
+
+    for sel in selectors:
+        s = sel.strip()
+        key = s.lstrip("0") or "0"
+        match = s if s in date_set else by_num.get(key)
+        if not match:
+            avail = ", ".join(f"{i} ({d})" for i, d in enumerate(all_dates, start=1))
+            raise ValueError(f"Unknown day selector '{sel}'. Available photo dates: {avail}")
+        if match not in seen:
+            selected.append(match)
+            seen.add(match)
+    return selected
+
+
+def parse_args() -> argparse.Namespace:
+    """Parse command-line options for photo-to-GPX synthesis."""
+    parser = argparse.ArgumentParser(
+        description=(
+            "Synthesize daily GPX 1.1 tracks from geotagged photos in breadcrumb "
+            "(offline zero-key) or OpenRouteService routed mode with elevation."
+        )
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help=f"Path to YAML configuration file (default: {DEFAULT_CONFIG_PATH}).",
+    )
+    parser.add_argument(
+        "--day",
+        nargs="+",
+        help="Day number(s) (e.g., 1 2) or ISO date(s) (e.g., 2026-11-22) to generate.",
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Generate GPX files for all discovered geotagged photo dates.",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("breadcrumb", "routed"),
+        default=None,
+        help="Override photo_gpx.mode (breadcrumb = offline point-to-point; routed = ORS v2).",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=("auto", "hike", "drive"),
+        default=None,
+        help="Override photo_gpx.profile for routed mode (auto, hike, drive).",
+    )
+    parser.add_argument(
+        "--elevation",
+        choices=("auto", "3dep", "ors", "exif", "none"),
+        default=None,
+        help="Override photo_gpx.elevation_source (auto, 3dep, ors, exif, none).",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="Override photo_gpx.output_dir (default: data/gpx).",
+    )
+    parser.add_argument(
+        "--title",
+        type=str,
+        default=None,
+        help="Optional route title / filename slug suffix (e.g., 'sedona-loop').",
+    )
+    parser.add_argument(
+        "--waypoints",
+        action="store_true",
+        help="Embed Stop 01..NN <wpt> markers inside generated GPX files.",
+    )
+    parser.add_argument(
+        "--ors-key",
+        type=str,
+        default=None,
+        help="Explicit OpenRouteService API key (otherwise reads OPENROUTESERVICE_API_KEY or credentials/ors_api_key.txt).",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing photo-YYYYMMDD-*.gpx files (or bypass recorded-GPX date guard).",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Use cached ORS routes & 3DEP DEMs only (never make network requests).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview detected stops, inferred profiles, and target paths without writing files or calling ORS.",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    """Entry point: scan geotagged photos, build breadcrumb or ORS routed tracks, and write GPX 1.1."""
+    args = parse_args()
+    cfg = load_config(args.config)
+
+    from dataclasses import replace
+
+    cfg = replace(
+        cfg,
+        photo_gpx=replace(
+            cfg.photo_gpx,
+            mode=args.mode if args.mode is not None else cfg.photo_gpx.mode,
+            profile=args.profile if args.profile is not None else cfg.photo_gpx.profile,
+            elevation_source=args.elevation if args.elevation is not None else cfg.photo_gpx.elevation_source,
+            output_dir=args.out_dir if args.out_dir is not None else cfg.photo_gpx.output_dir,
+            include_stop_waypoints=True if args.waypoints else cfg.photo_gpx.include_stop_waypoints,
+        ),
+    )
+
+    pg = cfg.photo_gpx
+    api_key = resolve_ors_api_key(args.ors_key, cfg)
+
+    if pg.mode == "routed" and not api_key and not args.dry_run and not args.offline:
+        raise ValueError(
+            "OpenRouteService API key is required for --mode routed.\n\n"
+            "One-time free setup (no credit card required; 2,000 routes/day):\n"
+            "  1. Sign up free at https://account.heigit.org/ and generate a Basic API key.\n"
+            f"  2. Save the key to: {cfg.paths.ors_api_key_path or 'credentials/ors_api_key.txt'}\n"
+            "     (or set the OPENROUTESERVICE_API_KEY environment variable, or pass --ors-key).\n"
+            "  (Tip: Run with --mode breadcrumb for zero-key offline tracks, or --dry-run to preview.)"
+        )
+
+    print("=" * 96)
+    print(
+        f"CAIRN-LOG :: PHOTO-TO-GPX SYNTHESIZER  "
+        f"(mode={pg.mode}, profile={pg.profile}, ele={pg.elevation_source}, "
+        f"out={pg.output_dir}, dry_run={args.dry_run})"
+    )
+    print("=" * 96)
+
+    photos_by_date, reassigned = discover_geotagged_photos_by_date(cfg)
+    if not photos_by_date:
+        print(f"No geotagged, timestamped photos found under {cfg.paths.photos_dir.resolve()}.")
+        return 1
+
+    if reassigned:
+        print(
+            f"Global {cfg.trip.tz_label} re-bucketing reassigned {reassigned} midnight-rollover photo(s)."
+        )
+
+    all_dates = sorted(photos_by_date.keys())
+    target_dates = select_photo_dates(all_dates, args.day, args.all, cfg)
+    if not target_dates:
+        print("No matching photo dates selected.")
+        return 1
+
+    written_count = 0
+    skipped_count = 0
+
+    for date_str in target_dates:
+        raw_photos = photos_by_date[date_str]
+        clean_photos, teleports = filter_gps_teleports(raw_photos, pg.teleport_speed_mph)
+        stops = collapse_photo_stops(clean_photos, pg.stop_radius_ft)
+
+        compact_date = date_str.replace("-", "")
+        slug = _slugify(args.title) if args.title else pg.mode
+        out_path = pg.output_dir / f"photo-{compact_date}-{slug}.gpx"
+
+        recorded_existing, photo_existing = inspect_existing_gpx_for_date(pg.output_dir, date_str, cfg)
+
+        n_legs = max(0, len(stops) - 1)
+        leg_profiles = [classify_leg_profile(stops[i], stops[i + 1], cfg)[0] for i in range(n_legs)]
+        n_hike_legs = sum(1 for p in leg_profiles if p == "foot-hiking")
+        n_drive_legs = sum(1 for p in leg_profiles if p == "driving-car")
+        straight_total_mi = sum(
+            m_to_mi(haversine_m(stops[i].lat, stops[i].lon, stops[i + 1].lat, stops[i + 1].lon))
+            for i in range(n_legs)
+        )
+
+        t0_loc = stops[0].t_arrive_utc.astimezone(cfg.trip.tz)
+        t1_loc = stops[-1].t_depart_utc.astimezone(cfg.trip.tz)
+        dur_str = format_duration((stops[-1].t_depart_utc - stops[0].t_arrive_utc).total_seconds())
+
+        print(
+            f"\nDATE {date_str}  |  {len(raw_photos)} geotagged photo(s) -> {len(stops)} stop(s)  |  "
+            f"{t0_loc:%H:%M}–{t1_loc:%H:%M} {cfg.trip.tz_label} ({dur_str})"
+        )
+        if teleports:
+            print(f"  [FILTER] Dropped {len(teleports)} single-frame GPS teleport glitch(es): {[p['filename'] for p in teleports]}")
+        if pg.mode == "routed" and n_legs > 0:
+            print(
+                f"  Legs     : {n_legs} total (hike={n_hike_legs}, drive={n_drive_legs}; "
+                f"straight-line={straight_total_mi:.2f} mi)"
+            )
+        else:
+            print(f"  Breadcr. : {n_legs} point-to-point chord(s), straight-line={straight_total_mi:.2f} mi")
+
+        if recorded_existing and not args.force:
+            names = ", ".join(p.name for p in recorded_existing)
+            print(
+                f"  [SKIP] Recorded GPX already exists for {date_str}: {names} "
+                "(pass --force to generate alongside it)."
+            )
+            skipped_count += 1
+            continue
+
+        if photo_existing and not args.force:
+            names = ", ".join(p.name for p in photo_existing)
+            print(
+                f"  [SKIP] Photo-derived GPX already exists for {date_str}: {names} "
+                "(pass --force to replace)."
+            )
+            skipped_count += 1
+            continue
+
+        if args.dry_run:
+            print(f"  [DRY-RUN] Would write -> {out_path}")
+            continue
+
+        fallback_legs = 0
+        if pg.mode == "routed" and len(stops) >= 2:
+            legs = route_stops_ors(stops, cfg, api_key=api_key, offline=args.offline)
+            fallback_legs = sum(1 for lg in legs if not lg.routed)
+            for idx_lg, lg in enumerate(legs, start=1):
+                if not lg.routed and lg.fallback_reason:
+                    print(f"  [FALLBACK] Leg {idx_lg:02d} degraded to breadcrumb ({lg.fallback_reason})")
+            used_profs = sorted({lg.profile for lg in legs if lg.routed})
+            profile_summary = "+".join(used_profs) if used_profs else "breadcrumb-fallback"
+            track_pts = assemble_day_trackpoints(stops, legs, cfg)
+        else:
+            profile_summary = "breadcrumb"
+            track_pts = assemble_day_trackpoints(stops, None, cfg)
+
+        ele_used = enrich_track_elevations(track_pts, cfg, api_key=api_key, offline=args.offline)
+
+        if args.force and photo_existing:
+            for stale in photo_existing:
+                if stale.resolve() != out_path.resolve():
+                    stale.unlink(missing_ok=True)
+                    print(f"  [CLEAN] Removed stale {stale.name}")
+
+        write_synthesized_gpx(
+            date_str=date_str,
+            pts=track_pts,
+            stops=stops,
+            out_path=out_path,
+            mode=pg.mode,
+            profile_summary=profile_summary,
+            ele_summary=ele_used,
+            fallback_legs=fallback_legs,
+            cfg=cfg,
+            custom_title=args.title,
+        )
+
+        gen_mi = sum(
+            m_to_mi(haversine_m(track_pts[j].lat, track_pts[j].lon, track_pts[j + 1].lat, track_pts[j + 1].lon))
+            for j in range(len(track_pts) - 1)
+        )
+        written_count += 1
+        print(
+            f"  [OK] Wrote {out_path}  "
+            f"[{len(track_pts):,} pts, {gen_mi:.2f} mi, profile={profile_summary}, ele={ele_used}]"
+        )
+
+    print("\n" + "=" * 96)
+    if args.dry_run:
+        print("SUMMARY: Dry-run complete (zero files written).")
+    else:
+        print(f"SUMMARY: {written_count} GPX file(s) written, {skipped_count} skipped.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

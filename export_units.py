@@ -207,11 +207,15 @@ def pretty_route_title(gpx_filename: str) -> str:
         -> 'Hermit Rest TH to Santa Maria Spring'
     """
     stem = Path(gpx_filename).stem
-    # Strip leading 'onx-YYYYMMDD-' or 'YYYYMMDD-' prefix if present
-    cleaned = re.sub(r"^(?:onx[-_])?20\d{2}[-_]?\d{2}[-_]?\d{2}[-_]?", "", stem, flags=re.I)
+    # Strip leading 'onx-YYYYMMDD-', 'photo-YYYYMMDD-', or 'YYYYMMDD-' prefix if present
+    cleaned = re.sub(r"^(?:(?:onx|photo)[-_])?20\d{2}[-_]?\d{2}[-_]?\d{2}[-_]?", "", stem, flags=re.I)
     words = [w for w in re.split(r"[-_]+", cleaned) if w]
     if not words:
         return stem
+    if len(words) == 1 and words[0].lower() == "breadcrumb":
+        return "Photo Breadcrumb Track"
+    if len(words) == 1 and words[0].lower() == "routed":
+        return "Photo Routed Track"
     title_words = []
     for w in words:
         lw = w.lower()
@@ -328,10 +332,33 @@ def load_gpx_file(gpx_path: Path, cfg: CairnConfig | None = None) -> dict:
     end_ele = next((p["ele_ft"] for p in reversed(pts) if p["ele_ft"] is not None), None)
     all_eles = [p["ele_ft"] for p in pts if p["ele_ft"] is not None]
 
+    # Detect synthetic photo-derived GPX provenance (breadcrumb vs. routed vs. recorded)
+    meta_blob = " ".join(
+        str(x or "")
+        for x in (
+            getattr(gpx, "description", None),
+            getattr(gpx, "keywords", None),
+            getattr(gpx, "creator", None),
+            gpx_path.name,
+        )
+    ).lower()
+    if "mode=breadcrumb" in meta_blob or "photo-gpx,breadcrumb" in meta_blob or (
+        gpx_path.name.lower().startswith("photo-") and "breadcrumb" in gpx_path.name.lower()
+    ):
+        gpx_source_mode = "breadcrumb"
+    elif "mode=routed" in meta_blob or "photo-gpx,routed" in meta_blob or (
+        gpx_path.name.lower().startswith("photo-") and "routed" in gpx_path.name.lower()
+    ):
+        gpx_source_mode = "routed"
+    else:
+        gpx_source_mode = "recorded"
+
     return {
         "path": gpx_path,
         "name": gpx_path.name,
         "route_title": pretty_route_title(gpx_path.name),
+        "gpx_source_mode": gpx_source_mode,
+        "gpx_description": (getattr(gpx, "description", None) or "").strip() or None,
         "points": pts,
         "ts": [p["ts"] for p in pts],
         "waypoints": gpx_waypoints,
@@ -1117,7 +1144,16 @@ def write_day_manifest(
         f"# Day {day_num} ({date_str}) — {gpx['route_title']}",
         "",
         "## Day Overview",
-        f"- **GPX Track:** `{gpx['name']}`",
+        f"- **GPX Track:** `{gpx['name']}`"
+        + (
+            " *(photo-derived breadcrumb — point-to-point)*"
+            if gpx.get("gpx_source_mode") == "breadcrumb"
+            else (
+                " *(photo-derived routed via OpenRouteService)*"
+                if gpx.get("gpx_source_mode") == "routed"
+                else ""
+            )
+        ),
         f"- **Active Track Window:** {gpx['start_local']:%H:%M:%S} – {gpx['end_local']:%H:%M:%S} {tz_lbl} "
         f"({format_duration((gpx['end_local'] - gpx['start_local']).total_seconds())})",
         f"- **Total Trail Distance:** {gpx['total_mi']:.2f} mi",

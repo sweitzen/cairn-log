@@ -2466,6 +2466,15 @@ def _draw_offline_grid_fallback(ax: Any, bounds: tuple[float, float, float, floa
     )
 
 
+def _is_breadcrumb_gpx(gpx: dict) -> bool:
+    """Return ``True`` if ``gpx`` was synthesized in point-to-point breadcrumb mode."""
+    if gpx.get("gpx_source_mode") == "breadcrumb":
+        return True
+    name_low = str(gpx.get("name") or "").lower()
+    desc_low = str(gpx.get("gpx_description") or "").lower()
+    return ("mode=breadcrumb" in desc_low) or (name_low.startswith("photo-") and "breadcrumb" in name_low)
+
+
 def _draw_elevation_panel(
     ax: Any,
     gpx: dict,
@@ -2492,9 +2501,14 @@ def _draw_elevation_panel(
     y_lo = ymin - yrange * 0.14
     y_hi = ymax + yrange * 0.18
 
+    is_breadcrumb = _is_breadcrumb_gpx(gpx)
+    ele_ls = (0, (4.0, 3.0)) if is_breadcrumb else "-"
+
     # Base full-day elevation curve & subtle fill
-    ax.fill_between(miles, y_lo, eles, color="#64748B", alpha=0.22, zorder=2)
-    ax.plot(miles, eles, color="#94A3B8", linewidth=1.6, zorder=3)
+    ax.fill_between(miles, y_lo, eles, color="#64748B", alpha=0.14 if is_breadcrumb else 0.22, zorder=2)
+    ax.plot(miles, eles, color="#94A3B8", linewidth=1.6, linestyle=ele_ls, zorder=3)
+    if is_breadcrumb:
+        ax.scatter(miles, eles, s=16, facecolor="#CBD5E1", edgecolor="#0F172A", linewidth=0.6, zorder=3.5)
 
     if overview_units is not None:
         # Shade each active story unit band with alternating colors matching the overview map
@@ -2524,7 +2538,7 @@ def _draw_elevation_panel(
                 seg_m = [m for m in miles if ms <= m <= me]
                 seg_e = [e for m, e in zip(miles, eles) if ms <= m <= me]
                 if len(seg_m) >= 2:
-                    ax.plot(seg_m, seg_e, color=color, linewidth=2.6, zorder=5)
+                    ax.plot(seg_m, seg_e, color=color, linewidth=2.4 if is_breadcrumb else 2.6, linestyle=ele_ls, zorder=5)
                 ax.text(
                     0.5 * (ms + me),
                     y_hi - yrange * 0.04,
@@ -2562,8 +2576,8 @@ def _draw_elevation_panel(
             seg_m = [m for m in miles if ms <= m <= me]
             seg_e = [e for m, e in zip(miles, eles) if ms <= m <= me]
             if len(seg_m) >= 2:
-                ax.fill_between(seg_m, y_lo, seg_e, color=hl_color, alpha=0.25, zorder=3)
-                ax.plot(seg_m, seg_e, color=hl_color, linewidth=3.0, zorder=5)
+                ax.fill_between(seg_m, y_lo, seg_e, color=hl_color, alpha=0.18 if is_breadcrumb else 0.25, zorder=3)
+                ax.plot(seg_m, seg_e, color=hl_color, linewidth=2.6 if is_breadcrumb else 3.0, linestyle=ele_ls, zorder=5)
                 ax.scatter(
                     [seg_m[0], seg_m[-1]],
                     [seg_e[0], seg_e[-1]],
@@ -2582,8 +2596,9 @@ def _draw_elevation_panel(
     ax.xaxis.set_major_formatter(mticker.FuncFormatter(lambda v, _: f"{v:.1f} mi"))
     ax.yaxis.set_major_locator(mticker.MaxNLocator(nbins=4))
     ax.xaxis.set_major_locator(mticker.MaxNLocator(nbins=7))
+    ele_prefix = "Photo-Stop Elevation Profile (Point-to-Point)" if is_breadcrumb else "Day Elevation Profile"
     ax.set_title(
-        f"Day Elevation Profile  (Total {gpx['total_mi']:.2f} mi  |  "
+        f"{ele_prefix}  (Total {gpx['total_mi']:.2f} mi  |  "
         f"+{gpx['total_gain_ft']:,.0f} / -{gpx['total_loss_ft']:,.0f} ft smoothed)",
         color=TEXT_MUTED_HEX,
         fontsize=8.5,
@@ -2696,10 +2711,16 @@ def render_day_overview_map(
         else []
     )
 
-    # Full-day context track (dark casing + bright muted line)
+    is_breadcrumb = _is_breadcrumb_gpx(gpx)
+
+    # Full-day context track (dark casing + bright muted line; dotted in breadcrumb mode)
     tx, ty = zip(*(lonlat_to_mercator(p["lon"], p["lat"]) for p in pts))
-    ax_map.plot(tx, ty, color="#0F172A", linewidth=4.8, alpha=0.85, solid_capstyle="round", zorder=3)
-    ax_map.plot(tx, ty, color=mp.track_context_color, linewidth=2.2, alpha=0.9, solid_capstyle="round", zorder=4)
+    if is_breadcrumb:
+        ax_map.plot(tx, ty, color="#0F172A", linewidth=3.4, alpha=0.65, linestyle=(0, (3.0, 3.0)), zorder=3)
+        ax_map.plot(tx, ty, color=mp.track_context_color, linewidth=1.6, alpha=0.82, linestyle=(0, (3.0, 3.0)), zorder=4)
+    else:
+        ax_map.plot(tx, ty, color="#0F172A", linewidth=4.8, alpha=0.85, solid_capstyle="round", zorder=3)
+        ax_map.plot(tx, ty, color=mp.track_context_color, linewidth=2.2, alpha=0.9, solid_capstyle="round", zorder=4)
 
     # Overlay each story unit's track segment & simple Start/Stop annotations.
     # Pre-seed Day Start and Day End so unit badge '01' offsets cleanly beside the green Start dot.
@@ -2717,8 +2738,13 @@ def render_day_overview_map(
         u_slice = slice_gpx_points_for_unit(gpx, u)
         if len(u_slice) >= 2:
             ux, uy = zip(*(lonlat_to_mercator(p["lon"], p["lat"]) for p in u_slice))
-            ax_map.plot(ux, uy, color="#0F172A", linewidth=6.2, alpha=0.88, solid_capstyle="round", zorder=6)
-            ax_map.plot(ux, uy, color=color, linewidth=3.4, alpha=0.98, solid_capstyle="round", zorder=7)
+            if is_breadcrumb:
+                ax_map.plot(ux, uy, color="#0F172A", linewidth=4.8, alpha=0.78, linestyle=(0, (5.0, 3.5)), zorder=6)
+                ax_map.plot(ux, uy, color=color, linewidth=2.6, alpha=0.95, linestyle=(0, (5.0, 3.5)), zorder=7)
+                ax_map.scatter(ux, uy, s=18, facecolor=color, edgecolor="#0F172A", linewidth=0.8, zorder=8)
+            else:
+                ax_map.plot(ux, uy, color="#0F172A", linewidth=6.2, alpha=0.88, solid_capstyle="round", zorder=6)
+                ax_map.plot(ux, uy, color=color, linewidth=3.4, alpha=0.98, solid_capstyle="round", zorder=7)
             sx, sy = ux[0], uy[0]
             ex, ey = ux[-1], uy[-1]
             # Subtle Stop tick diamond
@@ -2847,6 +2873,10 @@ def render_day_overview_map(
     if any(u["is_stationary"] and not u["is_offsite"] for u in prepared_units):
         ov_handles.append(
             Line2D([0], [0], marker="s", color="none", markerfacecolor=CAMP_PIN_HEX, markeredgecolor="#0F172A", markeredgewidth=1.0, markersize=7.0, label="Camp / Night Unit")
+        )
+    if is_breadcrumb:
+        ov_handles.append(
+            Line2D([0], [0], color=OVERVIEW_UNIT_PALETTE[0], linewidth=2.4, linestyle=(0, (4.5, 3.0)), label="Photo Breadcrumb (Point-to-Point)")
         )
     fig.legend(
         handles=ov_handles,
@@ -3153,12 +3183,18 @@ def render_unit_map(
         else []
     )
 
+    is_breadcrumb = _is_breadcrumb_gpx(gpx)
+
     # 1. Muted full-day context track beneath the zoomed view
     context_pts_px: list[tuple[float, float]] = []
     if pts and not unit["is_offsite"]:
         tx, ty = zip(*(lonlat_to_mercator(p["lon"], p["lat"]) for p in pts))
-        ax_map.plot(tx, ty, color="#0F172A", linewidth=4.6, alpha=0.70, solid_capstyle="round", zorder=3)
-        ax_map.plot(tx, ty, color=mp.track_context_color, linewidth=2.0, alpha=0.80, linestyle="--", zorder=4)
+        if is_breadcrumb:
+            ax_map.plot(tx, ty, color="#0F172A", linewidth=3.4, alpha=0.55, linestyle=(0, (2.0, 3.5)), zorder=3)
+            ax_map.plot(tx, ty, color=mp.track_context_color, linewidth=1.6, alpha=0.70, linestyle=(0, (2.0, 3.5)), zorder=4)
+        else:
+            ax_map.plot(tx, ty, color="#0F172A", linewidth=4.6, alpha=0.70, solid_capstyle="round", zorder=3)
+            ax_map.plot(tx, ty, color=mp.track_context_color, linewidth=2.0, alpha=0.80, linestyle="--", zorder=4)
         context_pts_px = [
             ((mx0 - xmin) / span_x * panel_w_px, (ymax - my0) / span_y * panel_h_px)
             for mx0, my0 in zip(tx, ty)
@@ -3172,8 +3208,12 @@ def render_unit_map(
 
     if len(u_slice) >= 2:
         ux, uy = zip(*(lonlat_to_mercator(p["lon"], p["lat"]) for p in u_slice))
-        ax_map.plot(ux, uy, color="#0F172A", linewidth=7.2, alpha=0.90, solid_capstyle="round", zorder=6)
-        ax_map.plot(ux, uy, color=mp.track_highlight_color, linewidth=4.0, alpha=0.98, solid_capstyle="round", zorder=7)
+        if is_breadcrumb:
+            ax_map.plot(ux, uy, color="#0F172A", linewidth=5.4, alpha=0.82, linestyle=(0, (5.5, 3.5)), zorder=6)
+            ax_map.plot(ux, uy, color=mp.track_highlight_color, linewidth=3.0, alpha=0.96, linestyle=(0, (5.5, 3.5)), zorder=7)
+        else:
+            ax_map.plot(ux, uy, color="#0F172A", linewidth=7.2, alpha=0.90, solid_capstyle="round", zorder=6)
+            ax_map.plot(ux, uy, color=mp.track_highlight_color, linewidth=4.0, alpha=0.98, solid_capstyle="round", zorder=7)
         # Prominent Start/Stop markers sitting cleanly on the track ends above the camera wedges
         ax_map.scatter([ux[0]], [uy[0]], s=96, facecolor=START_PIN_HEX, edgecolor="#FFFFFF", linewidth=1.8, zorder=19)
         ax_map.scatter([ux[-1]], [uy[-1]], s=96, facecolor=END_PIN_HEX, edgecolor="#FFFFFF", linewidth=1.8, zorder=19)
@@ -3367,7 +3407,10 @@ def render_unit_map(
     # Dedicated color-coded legend row cleanly below the subtitle (never overlaps telemetry)
     unit_handles: list[Any] = []
     if len(u_slice) >= 2:
-        unit_handles.append(Line2D([0], [0], color=mp.track_highlight_color, linewidth=3.2, label="Unit Track"))
+        if is_breadcrumb:
+            unit_handles.append(Line2D([0], [0], color=mp.track_highlight_color, linewidth=2.6, linestyle=(0, (5.0, 3.0)), label="Photo Path (Breadcrumb)"))
+        else:
+            unit_handles.append(Line2D([0], [0], color=mp.track_highlight_color, linewidth=3.2, label="Unit Track"))
         unit_handles.append(Line2D([0], [0], marker="o", color="none", markerfacecolor=START_PIN_HEX, markeredgecolor="#FFFFFF", markeredgewidth=1.2, markersize=7.5, label="Unit Start"))
         unit_handles.append(Line2D([0], [0], marker="o", color="none", markerfacecolor=END_PIN_HEX, markeredgecolor="#FFFFFF", markeredgewidth=1.2, markersize=7.5, label="Unit Stop"))
     unit_handles.append(

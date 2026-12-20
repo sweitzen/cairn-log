@@ -8,13 +8,14 @@ A local Python pipeline that turns raw multi-day hiking photos, videos, and GPX 
 
 ## How the Hybrid Workflow Works
 
-1. **Central configuration (`config.yml` + `config.py`):** Defines trip timezone, input/output paths, elevation smoothing, DP partitioning knobs, contact sheet dimensions, map basemap/clustering settings, annotated GPX toggles, Google Drive defaults, and metadata length thresholds in one place—shared automatically across all five scripts.
-2. **Pre-flight alignment check (`check_alignment.py`):** Verifies that your photo EXIF timestamps, timezone offsets, and GPS coordinates match your GPX tracks across all trip days—catching clock drift, DST mismatches, camera quirks, or GPX recording gaps before exporting.
-3. **GPX-to-spreadsheet conversion (`gpx_to_excel.py`):** Converts verbose raw GPX XML files into a flat, multi-tab Excel workbook (`output/gpx_tracks.xlsx`) and optionally uploads/converts it directly into a native **Google Sheet** in your Google Drive so Gemini and notebook sources can read every trackpoint, mileage marker, and smoothed elevation metric cleanly.
-4. **Deterministic story-unit export (`export_units.py`):** Handles the exact geospatial math—reading raw EXIF metadata, interpolating positions along your GPX tracks, smoothing elevation noise, partitioning each day into natural ≤ 24-item story units via dynamic programming, copying raw media into subfolders, and generating a day-level `manifest.md` (plus optional contact sheets).
-5. **Visual synthesis & storytelling (LLM):** You upload one day's `manifest.md` and story-unit photos/videos—optionally alongside the converted Google Sheet as a notebook source—into an AI chat (such as Gemini) to identify landmarks, draft story-unit narratives and per-photo captions, and save your verified/edited master Markdown files into `data/descriptions/<YYYY-MM-DD>/DayXX_YY_descriptions.md`.
-6. **Lossless metadata tagging & review sync (`media_metadata_tagger.py`):** Parses each Markdown file in `data/descriptions/`, validates exact file counts and 1-to-1 filenames, losslessly embeds the unit title, frontmatter tags, and per-item descriptions into the exported photos, screenshots, and `.mp4` clips under `output/` using **ExifTool**, and copies each validated `DayXX_YY_descriptions.md` into `output/<YYYY-MM-DD>/_review/` right beside `manifest.md`.
-7. **Annotated topo map cards & onX Backcountry GPX (`export_maps.py`):** Renders one full-day overview map (`DayXX_overview_map.jpg`) with unit Start/Stop markers plus one zoomed-in map card (`DayXX_YY_map.jpg`) per story unit featuring screen-space clustered photo/video pins, 3-tier camera-facing view wedges, and a paired full-day elevation profile—and optionally exports per-day or combined annotated GPX files (`DayXX_YYYY-MM-DD_annotated.gpx`) with selectable per-unit tracks and boundary waypoints for onX Backcountry.
+1. **Central configuration (`config.yml` + `config.py`):** Defines trip timezone, input/output paths, elevation smoothing, DP partitioning knobs, contact sheet dimensions, map basemap/clustering settings, annotated GPX toggles, photo-to-GPX synthesis knobs, Google Drive defaults, and metadata length thresholds in one place—shared automatically across all six scripts.
+2. **Optional reverse photo-to-GPX synthesis (`photos_to_gpx.py`):** For past hikes, road trips, or mixed travel days with geotagged photos but no recorded GPS track, generates daily GPX 1.1 files directly into `data/gpx/` (with strict protection against overwriting recorded GPX tracks)—supporting both zero-key offline **breadcrumb** mode and **OpenRouteService routed** mode (auto-detecting hiking vs. driving legs, 3DEP/ORS elevation backfill, and monotonic timestamp interpolation).
+3. **Pre-flight alignment check (`check_alignment.py`):** Verifies that your photo EXIF timestamps, timezone offsets, and GPS coordinates match your GPX tracks across all trip days—catching clock drift, DST mismatches, camera quirks, or GPX recording gaps before exporting.
+4. **GPX-to-spreadsheet conversion (`gpx_to_excel.py`):** Converts verbose raw GPX XML files into a flat, multi-tab Excel workbook (`output/gpx_tracks.xlsx`) and optionally uploads/converts it directly into a native **Google Sheet** in your Google Drive so Gemini and notebook sources can read every trackpoint, mileage marker, and smoothed elevation metric cleanly.
+5. **Deterministic story-unit export (`export_units.py`):** Handles the exact geospatial math—reading raw EXIF metadata, interpolating positions along your GPX tracks, smoothing elevation noise, partitioning each day into natural ≤ 24-item story units via dynamic programming, copying raw media into subfolders, and generating a day-level `manifest.md` (plus optional contact sheets).
+6. **Visual synthesis & storytelling (LLM):** You upload one day's `manifest.md` and story-unit photos/videos—optionally alongside the converted Google Sheet as a notebook source—into an AI chat (such as Gemini) to identify landmarks, draft story-unit narratives and per-photo captions, and save your verified/edited master Markdown files into `data/descriptions/<YYYY-MM-DD>/DayXX_YY_descriptions.md`.
+7. **Lossless metadata tagging & review sync (`media_metadata_tagger.py`):** Parses each Markdown file in `data/descriptions/`, validates exact file counts and 1-to-1 filenames, losslessly embeds the unit title, frontmatter tags, and per-item descriptions into the exported photos, screenshots, and `.mp4` clips under `output/` using **ExifTool**, and copies each validated `DayXX_YY_descriptions.md` into `output/<YYYY-MM-DD>/_review/` right beside `manifest.md`.
+8. **Annotated topo map cards & onX Backcountry GPX (`export_maps.py`):** Renders one full-day overview map (`DayXX_overview_map.jpg`) with unit Start/Stop markers plus one zoomed-in map card (`DayXX_YY_map.jpg`) per story unit featuring screen-space clustered photo/video pins, 3-tier camera-facing view wedges, and a paired full-day elevation profile—and optionally exports per-day or combined annotated GPX files (`DayXX_YYYY-MM-DD_annotated.gpx`) with selectable per-unit tracks and boundary waypoints for onX Backcountry.
 
 ---
 
@@ -29,16 +30,19 @@ cairn-log/
 ├── .gitignore                                       # Excludes /data/, /output/, /credentials/, /.cache/
 ├── config.yml                                       # Central trip & pipeline configuration
 ├── config.py                                        # Typed YAML loader & validator (shared)
+├── photos_to_gpx.py                                 # Reverse photo-to-GPX synthesizer (breadcrumb & ORS routed)
 ├── check_alignment.py                               # Read-only EXIF vs. GPX diagnostic
 ├── export_units.py                                  # Story-unit exporter, manifest & optional sheets
 ├── export_maps.py                                   # Annotated topo map cards & onX GPX exporter
 ├── gpx_to_excel.py                                  # GPX -> Excel & Google Sheets converter
 ├── media_metadata_tagger.py                         # Description parser, validator & ExifTool tagger
-├── .cache/                                          # Auto-created local tile cache (in .gitignore)
-│   └── map_tiles/
+├── .cache/                                          # Auto-created local caches (in .gitignore)
+│   ├── map_tiles/                                   # Basemap tiles, 3DEP DEMs & GNIS JSON
+│   └── ors_routes/                                  # Cached OpenRouteService leg routes & elevations
 ├── credentials/                                     # Optional (keep in .gitignore!)
 │   ├── client_secret.json                           # One-time OAuth Desktop JSON from Google Cloud
-│   └── token.json                                   # Auto-generated & refreshed after first sign-in
+│   ├── token.json                                   # Auto-generated & refreshed after first sign-in
+│   └── ors_api_key.txt                              # Optional free OpenRouteService key (routed mode)
 └── data/
     ├── waypoints.csv                                # Optional: named route landmarks
     ├── descriptions/                                # Master human-edited story-unit Markdown files
@@ -124,6 +128,13 @@ Dependencies listed in `requirements.txt`:
    ```
    *(Even without editing `PATH`, `media_metadata_tagger.py` auto-checks `paths.exiftool_path` in `config.yml`, `EXIFTOOL_PATH`, `C:\Tools\ExifTool\exiftool.exe`, `tools/exiftool.exe`, or an explicit `--exiftool` flag.)*
 
+### One-Time OpenRouteService Setup (Optional — For `photos_to_gpx.py --mode routed`)
+
+Breadcrumb mode (`photos_to_gpx.py`) works **100% offline with zero API keys**. To unlock OSM trail/road snapping (`--mode routed`):
+
+1. Create a free account at [https://account.heigit.org/](https://account.heigit.org/) (no credit card required; includes 2,000 routes/day).
+2. Generate a **Basic** API key and save it on a single line in `credentials/ors_api_key.txt` (already excluded by `.gitignore`), or set the `OPENROUTESERVICE_API_KEY` environment variable, or pass `--ors-key`.
+
 ### One-Time Google Cloud Setup (For Google Sheets Upload)
 
 To let `gpx_to_excel.py` upload and convert `output/gpx_tracks.xlsx` directly into your Google account:
@@ -150,13 +161,14 @@ If `config.yml` is omitted or only defines the keys you want to override, `confi
 | Section | Key Settings | Defaults | Used By |
 | :--- | :--- | :--- | :--- |
 | **`trip`** | `timezone`, `timezone_fallback_offset_hours`, `timezone_label`, `default_days` | `"America/Phoenix"`, `-7`, `"MST"`, `["1"]` | All scripts (`default_days`: `export_units.py`, `export_maps.py`) |
-| **`paths`** | `gpx_dir`, `photos_dir`, `descriptions_dir`, `waypoints_csv`, `output_dir`, `review_subdir`, `output_xlsx`, `credentials_path`, `token_path`, `exiftool_path` | `data/*`, `output`, `_review`, `output/gpx_tracks.xlsx`, `credentials/*`, `null` | All scripts |
+| **`paths`** | `gpx_dir`, `photos_dir`, `descriptions_dir`, `waypoints_csv`, `output_dir`, `review_subdir`, `output_xlsx`, `credentials_path`, `token_path`, `ors_api_key_path`, `exiftool_path` | `data/*`, `output`, `_review`, `output/gpx_tracks.xlsx`, `credentials/*`, `null` | All scripts |
 | **`media`** | `image_exts`, `video_exts` | `.jpg`/`.jpeg`/`.heic`/`.tif`/`.webp`/`.png`, `.mp4`/`.mov`/`.m4v` | `check_alignment.py`, `export_units.py`, `export_maps.py`, `media_metadata_tagger.py` |
 | **`telemetry`** | `ele_smooth_window`, `ele_deadband_ft`, `off_site_threshold_mi`, `moving_min_speed_mph`, `max_moving_gap_sec`, `min_grade_step_ft`, `max_abs_grade_pct` | `5`, `12.0`, `1.0`, `0.25`, `300.0`, `15.0`, `100.0` | `export_units.py`, `export_maps.py`, `gpx_to_excel.py` |
 | **`story_units`** | `max_items_per_unit`, `min_unit_size`, `large_gap_min_unit_size`, `large_gap_min`, `large_gap_mi`, `unit_base_cost`, `phase_change_bonus`, `large_gap_bonus` | `24`, `6`, `3`, `90.0`, `5.0`, `10.5`, `6.0`, `14.0` | `export_units.py`, `export_maps.py` |
 | **`contact_sheet`** | `enabled`, `cols`, `cell_img_w`, `cell_img_h`, `jpeg_quality` | `false`, `4`, `560`, `420`, `88` | `export_units.py` |
 | **`maps`** | `output_subdir`, `basemap`, `show_gnis_features`, `contour_source`, `contour_mode`, `contour_label_spacing_px`, `contour_max_labels`, `contour_color`, `contour_casing`, `contour_casing_opacity`, `contour_opacity`, `contour_max_density`, `tile_cache_dir`, `include_day_overview`, `include_elevation_profile`, `use_descriptions`, `parse_caption_directions`, `include_gps_status_pins`, `min_unit_span_mi`, `pin_cluster_px`, `width_px`, `height_px`, `dpi`, `jpeg_quality`, colors | `"_maps"`, `"Esri.TopoHybrid"`, `true`, `"3dep_dem"`, `"auto"`, `56`, `36`, `"#BAE6FD"`, `true`, `0.45`, `0.78`, `0.12`, `".cache/map_tiles"`, `true`, `true`, `true`, `true`, `false`, `0.35`, `28`, `1600x1200`, `150`, `90` | `export_maps.py` |
 | **`annotated_gpx`** | `enabled`, `include_full_day_track`, `include_unit_tracks`, `include_unit_waypoints`, `combine_trip_file` | `false`, `true`, `true`, `true`, `false` | `export_maps.py` |
+| **`photo_gpx`** | `mode`, `profile`, `elevation_source`, `output_dir`, `cache_dir`, `stop_radius_ft`, `min_dwell_sec`, `teleport_speed_mph`, `drive_speed_threshold_mph`, `drive_dist_threshold_mi`, `max_detour_ratio`, `snap_radius_hike_m`, `snap_radius_drive_m`, `include_gps_status_photos`, `include_stop_waypoints` | `"breadcrumb"`, `"auto"`, `"auto"`, `"data/gpx"`, `".cache/ors_routes"`, `50.0`, `30.0`, `150.0`, `8.0`, `10.0`, `3.5`, `350`, `500`, `false`, `false` | `photos_to_gpx.py` |
 | **`google_drive`** | `default_sheet_title`, `default_drive_folder` | `null`, `null` | `gpx_to_excel.py` |
 | **`tagging`** | `sync_to_review`, `google_photos_warn_chars`, `iptc_max_bytes`, `instagram_story_max_chars` | `true`, `1000`, `2000`, `2200` | `media_metadata_tagger.py` |
 | **`alignment`** | `outlier_threshold_ft`, `gpx_gap_warn_min`, `max_outliers_per_track` | `100.0`, `15.0`, `10` | `check_alignment.py` |
@@ -168,6 +180,27 @@ See the inline comments inside `config.yml` for detailed notes on every setting.
 ## Usage
 
 Run from the `cairn-log/` project root (every script accepts `--config <path>` to load an alternate YAML file):
+
+### 0. Synthesize Daily GPX Tracks From Geotagged Photos (Optional — Trips Without Recorded GPX)
+
+```bash
+# Zero-key offline breadcrumb GPX for all discovered photo dates (writes into data/gpx/)
+python photos_to_gpx.py --all
+
+# Preview detected stops, inferred hike/drive legs, and existing-GPX conflicts (zero writes)
+python photos_to_gpx.py --all --mode routed --dry-run
+
+# Generate OpenRouteService routed GPX for specific days (auto-detects hike vs. drive legs)
+python photos_to_gpx.py --day 1 2 --mode routed --profile auto
+
+# Force road-trip driving mode with a custom title slug and embedded Stop 01..NN waypoints
+python photos_to_gpx.py --all --mode routed --profile drive --title "utah-road-trip" --waypoints --force
+
+# Re-run offline from locally cached ORS routes & 3DEP DEMs
+python photos_to_gpx.py --all --mode routed --offline --force
+```
+
+> **Recorded-GPX Safeguard:** Writing into `data/gpx/` automatically skips any date that already has a recorded (non-`photo-*`) GPX file—or an existing generated `photo-YYYYMMDD-*.gpx`—unless `--force` is passed.
 
 ### 1. Verify Alignment Across All Days (Optional Pre-Flight Check)
 
@@ -297,6 +330,15 @@ Additional CLI flags: `--config`, `--contours {auto,index,full,off}`, `--contour
 
 ---
 
+### `photos_to_gpx.py` — Reverse Photo-to-GPX Synthesizer
+Generates standard GPX 1.1 daily tracks in `data/gpx/` (`photo-YYYYMMDD-<mode>.gpx`) from geotagged photos when a trip has no recorded GPS track, allowing `export_units.py`, `gpx_to_excel.py`, `export_maps.py`, and `media_metadata_tagger.py` to run unchanged:
+- **Global Local-Date Ingestion & Glitch Filtering:** Reuses `export_units.extract_media_item()` to fix UTC midnight rollover, drops isolated single-frame GPS teleports (`> photo_gpx.teleport_speed_mph`), and collapses colocated photo bursts within `photo_gpx.stop_radius_ft` into median-coordinate `PhotoStop` anchors preserving true Arrival and Departure dwell timestamps.
+- **Breadcrumb Mode *(default, 100% offline & zero-key)*:** Emits strictly real photo timestamps (no synthetic intermediate points) and tags GPX metadata with `mode=breadcrumb` so `export_maps.py` renders point-to-point tracks with visually distinct dashed lines, vertex dots, and a `Photo Path (Breadcrumb)` legend label.
+- **OpenRouteService Routed Mode (`--mode routed`):** Batches contiguous same-profile legs (up to 45 waypoints/call), caches every leg as JSON under `.cache/ors_routes/`, auto-selects `foot-hiking` vs. `driving-car` per leg on mixed days (`profile: "auto"`), retries slow scenic drives automatically, and degrades off-trail or wild-detour legs (`> max_detour_ratio`) gracefully to breadcrumb chords.
+- **3-Tier Elevation & Monotonic Timestamps:** Backfills ground elevation via chunked USGS 3DEP 10m DEMs (`3dep`), OpenRouteService 3D elevation (`ors`), or EXIF altitude (`exif`). In routed mode, weights intermediate vertex timestamps by ORS road step durations (driving) or Tobler's Hiking Function slope pace (hiking) and enforces strict `+0.01 s` monotonic sub-second UTC timestamps.
+
+---
+
 ### `check_alignment.py` — Multi-Day Alignment Diagnostic
 Use this whenever you add a new trip, mix photos from multiple cameras/phones, or compare parallel GPX tracks (e.g., OnX Backcountry vs. GPS Logger) on the same day.
 - **Automatic Date Matching:** Pairs each daily photo folder with all `.gpx` files whose trackpoints fall on that local date (`trip.timezone`).
@@ -374,6 +416,7 @@ Reuses `export_units.build_trip_plan()` and `media_metadata_tagger.parse_descrip
   3. *Tier 3 (Pin Only):* Plots a clean numbered badge with no wedge when neither source has a direction.
   - Bearings inside a clustered badge are angularly merged (combining nearby shots within `≤ 30°`, fanning distinct sightlines as translucent yellow wedges, or merging wide sweeps into a continuous arc / 360° halo).
 - **Paired Full-Day Elevation Profile:** Highlights the zoomed unit's exact mileage span (or stationary camp pin) along the full day's climb/descent curve.
+- **Distinct Photo-Breadcrumb Styling:** Whenever a GPX track carries `mode=breadcrumb` provenance from `photos_to_gpx.py`, `export_maps.py` automatically renders dashed point-to-point route chords, vertex stop dots, a dashed elevation profile labeled `Photo-Stop Elevation Profile (Point-to-Point)`, and a `Photo Path (Breadcrumb)` legend entry so readers immediately distinguish synthetic breadcrumbs from continuous recorded or routed tracks.
 
 #### 4. Annotated GPX Exports for onX Backcountry
 - **`output/<YYYY-MM-DD>/_maps/DayXX_YYYY-MM-DD_annotated.gpx`** *(enable via `--gpx`, `--gpx-only`, or `annotated_gpx.enabled: true`)*:

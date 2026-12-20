@@ -4,7 +4,8 @@
 # Single source of truth for trip settings, file paths, telemetry smoothing,
 # story-unit partitioning, contact sheet rendering, annotated topo map cards,
 # onX Backcountry GPX exports, Google Drive sync, and metadata tagging
-# thresholds across all five cairn-log scripts:
+# thresholds across all six cairn-log scripts:
+#   - photos_to_gpx.py
 #   - check_alignment.py
 #   - export_units.py
 #   - export_maps.py
@@ -45,8 +46,8 @@ trip:
   # Set to null to derive automatically from the timezone.
   timezone_label: "MST"
 
-  # Default day(s) exported when running `python export_units.py` or
-  # `python export_maps.py` with no --day or --all flags (convenient when
+  # Default day(s) exported when running `python export_units.py`,
+  # `python export_maps.py`, or `python photos_to_gpx.py` with no --day or --all flags (convenient when
   # pressing Run in PyCharm).
   # Examples: ["1"], ["1", "2"], ["2026-11-22"], or null (export all days).
   default_days:
@@ -71,6 +72,11 @@ paths:
   # Google Drive OAuth 2.0 credential/token paths (keep credentials/ in .gitignore)
   credentials_path: "credentials/client_secret.json"
   token_path: "credentials/token.json"
+
+  # Optional OpenRouteService free API key file for `photos_to_gpx.py --mode routed`
+  # (keep inside credentials/ so it stays in .gitignore; can also use
+  # OPENROUTESERVICE_API_KEY env var or --ors-key)
+  ors_api_key_path: "credentials/ors_api_key.txt"
 
   # Optional explicit path to exiftool.exe. Leave null for automatic discovery
   # (checks --exiftool, EXIFTOOL_PATH env var, PATH, tools/exiftool.exe, and
@@ -286,6 +292,55 @@ annotated_gpx:
 
   # Also export one combined output/trip_annotated.gpx covering all target days
   combine_trip_file: false
+
+
+# -----------------------------------------------------------------------------
+# Photo-to-GPX Synthesis (photos_to_gpx.py)
+# -----------------------------------------------------------------------------
+photo_gpx:
+  # Default synthesis mode for trips without a recorded GPS tracker:
+  #   - "breadcrumb" : Offline, zero-key point-to-point tracks from geotagged
+  #                    photos (renders with distinct dashed styling in export_maps.py)
+  #   - "routed"     : Snaps legs to OSM trails/roads via OpenRouteService v2
+  #                    with speed/grade-weighted monotonic timestamps
+  mode: "breadcrumb"
+
+  # Routing profile used in "routed" mode (override per run via --profile):
+  #   - "auto"  : Per-leg auto-detection between foot-hiking and driving-car
+  #   - "hike"  : Force OpenRouteService foot-hiking on all legs
+  #   - "drive" : Force OpenRouteService driving-car on all legs
+  profile: "auto"
+
+  # Elevation backfill source (override per run via --elevation):
+  #   - "auto" : USGS 3DEP 10m DEM (US) -> ORS 3D elevation (worldwide) -> EXIF
+  #   - "3dep" : USGS 3DEP DEM only (falls back to EXIF if outside US/offline)
+  #   - "ors"  : OpenRouteService elevation only (falls back to EXIF if offline)
+  #   - "exif" : Photo EXIF GPS altitude only (100% offline)
+  #   - "none" : Omit <ele> tags
+  elevation_source: "auto"
+
+  # Destination folder for generated photo-YYYYMMDD-*.gpx files (auto-skips any
+  # date that already has a recorded non-photo GPX file unless --force is passed)
+  output_dir: "data/gpx"
+
+  # Local disk cache for OpenRouteService leg responses (listed in .gitignore)
+  cache_dir: ".cache/ors_routes"
+
+  # Stop collapse & GPS glitch filtering
+  stop_radius_ft: 50.0           # Collapse colocated shots into one Arrival/Departure stop
+  min_dwell_sec: 30.0            # Emit both arrival & departure points when dwell >= this
+  teleport_speed_mph: 150.0      # Drop isolated single-frame GPS spikes exceeding this speed
+
+  # Mixed-day auto-profile thresholds & off-trail safety guards (routed mode)
+  drive_speed_threshold_mph: 8.0 # Implied leg speed >= this triggers driving-car
+  drive_dist_threshold_mi: 10.0  # Straight-line leg >= this triggers driving-car
+  max_detour_ratio: 3.5          # Fall back to breadcrumb if routed leg > 3.5x straight-line
+  snap_radius_hike_m: 350        # Max OSM trail snap search radius (meters)
+  snap_radius_drive_m: 500       # Max OSM road snap search radius (meters)
+
+  # Optional photo inclusion & waypoint embedding
+  include_gps_status_photos: false  # Skip *_GPS Status.jpg screenshots by default
+  include_stop_waypoints: false     # Embed Stop 01..NN <wpt> pins inside generated GPX
 
 
 # -----------------------------------------------------------------------------
