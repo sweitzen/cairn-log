@@ -123,13 +123,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import gpxpy
+import sys
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
-from config import CairnConfig, DEFAULT_CONFIG_PATH, load_config
+from cairn_log.config import CairnConfig, DEFAULT_CONFIG_PATH, load_config, save_resolved_config
+from cairn_log.core.geo import extract_date_str, format_hhmmss, haversine_m, m_to_ft, m_to_mi
+from cairn_log.core.gpx_io import pretty_route_title
 
 
 # =============================================================================
@@ -155,75 +157,8 @@ HEADER_ALIGN = Alignment(horizontal="center", vertical="center", wrap_text=True)
 
 
 # =============================================================================
-# Geospatial & Formatting Helpers
+# Excel Sheet & Google Drive Query Helpers
 # =============================================================================
-
-def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """Return great-circle 2D distance in meters between two WGS84 coordinates."""
-    earth_radius_m = 6_371_000.0
-    phi1, phi2 = math.radians(lat1), math.radians(lat2)
-    dphi = math.radians(lat2 - lat1)
-    dlam = math.radians(lon2 - lon1)
-    a = (
-        math.sin(dphi / 2) ** 2
-        + math.cos(phi1) * math.cos(phi2) * math.sin(dlam / 2) ** 2
-    )
-    return 2.0 * earth_radius_m * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
-
-
-def m_to_ft(meters: float) -> float:
-    """Convert meters to feet."""
-    return meters * 3.28084
-
-
-def m_to_mi(meters: float) -> float:
-    """Convert meters to statute miles."""
-    return meters / 1609.344
-
-
-def extract_date_str(name: str) -> str | None:
-    """Extract a validated ``YYYY-MM-DD`` date string from a filename, if present."""
-    m = re.search(r"(20\d{2})[-_]?(\d{2})[-_]?(\d{2})", name)
-    if not m:
-        return None
-    y, mo, d = m.groups()
-    try:
-        datetime(int(y), int(mo), int(d))
-        return f"{y}-{mo}-{d}"
-    except ValueError:
-        return None
-
-
-def pretty_route_title(gpx_filename: str) -> str:
-    """Derive a readable route title from an OnX or generic GPX filename.
-
-    Example:
-        ``'onx-20261122-hermit-rest-th-to-santa-maria-spring.gpx'``
-        -> ``'Hermit Rest TH to Santa Maria Spring'``
-    """
-    stem = Path(gpx_filename).stem
-    cleaned = re.sub(r"^(?:onx[-_])?20\d{2}[-_]?\d{2}[-_]?\d{2}[-_]?", "", stem, flags=re.I)
-    words = [w for w in re.split(r"[-_]+", cleaned) if w]
-    if not words:
-        return stem
-    title_words = []
-    for w in words:
-        lw = w.lower()
-        if lw == "th":
-            title_words.append("TH")
-        elif lw == "to":
-            title_words.append("to")
-        else:
-            title_words.append(w.capitalize())
-    return " ".join(title_words)
-
-
-def format_hhmmss(seconds: float) -> str:
-    """Format a non-negative duration in seconds as ``HH:MM:SS``."""
-    total_sec = int(round(max(0.0, seconds)))
-    hours, rem = divmod(total_sec, 3600)
-    mins, secs = divmod(rem, 60)
-    return f"{hours:02d}:{mins:02d}:{secs:02d}"
 
 
 def escape_drive_query_value(value: str) -> str:
@@ -313,6 +248,8 @@ def parse_gpx_track(gpx_path: Path, cfg: CairnConfig | None = None) -> dict:
         Dictionary containing enriched ``points``, embedded ``waypoints``,
         route metadata, and rolled-up summary statistics for the track.
     """
+    import gpxpy
+
     cfg = cfg or load_config()
     local_tz = cfg.trip.tz
     tel = cfg.telemetry
@@ -1136,100 +1073,37 @@ def upload_xlsx_to_google_sheet(
 # CLI & Entry Point
 # =============================================================================
 
-def parse_args() -> argparse.Namespace:
-    """Parse CLI arguments for config selection, Excel generation, and Google Sheets upload."""
-    parser = argparse.ArgumentParser(
-        description=(
-            "Convert all GPX files in paths.gpx_dir into an Excel workbook "
-            "and upload/convert it into a native Google Sheet."
-        )
-    )
-    parser.add_argument(
-        "--config",
-        type=Path,
-        default=None,
-        help=f"Path to YAML configuration file (default: {DEFAULT_CONFIG_PATH}).",
-    )
-    parser.add_argument(
-        "--gpx-dir",
-        type=Path,
-        default=None,
-        help="Override paths.gpx_dir from config.yml.",
-    )
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=None,
-        help="Override paths.output_xlsx from config.yml.",
-    )
-    parser.add_argument(
-        "--no-summary",
-        action="store_true",
-        help="Omit the leading Summary tab and write only per-GPX sheets.",
-    )
-
-    # Upload mode controls
+def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
+    """Register ``excel`` subcommand arguments onto ``parser``."""
+    parser.add_argument("--gpx-dir", type=Path, default=None, help="Override paths.gpx_dir.")
+    parser.add_argument("--output", type=Path, default=None, help="Override paths.output_xlsx.")
+    parser.add_argument("--no-summary", action="store_true", help="Omit the leading Summary tab.")
     mode_group = parser.add_mutually_exclusive_group()
-    mode_group.add_argument(
-        "--local-only",
-        action="store_true",
-        help="Build the local Excel workbook only; skip uploading to Google Drive.",
-    )
-    mode_group.add_argument(
-        "--upload-only",
-        action="store_true",
-        help="Skip rebuilding from GPX and upload the existing --output .xlsx workbook.",
-    )
-
-    # Google Drive / Sheets destination options (default None -> inherit from config.yml)
-    parser.add_argument(
-        "--sheet-title",
-        type=str,
-        default=None,
-        help="Override google_drive.default_sheet_title (default: stem of output_xlsx).",
-    )
-    parser.add_argument(
-        "--drive-folder",
-        type=str,
-        default=None,
-        help="Override google_drive.default_drive_folder (created under My Drive if absent).",
-    )
-    parser.add_argument(
-        "--drive-folder-id",
-        type=str,
-        default=None,
-        help="Explicit Google Drive folder ID destination (overrides --drive-folder).",
-    )
-    parser.add_argument(
-        "--sheet-id",
-        type=str,
-        default=None,
-        help="Explicit existing Google Sheet ID to overwrite in place.",
-    )
-    parser.add_argument(
-        "--force-new",
-        action="store_true",
-        help="Always create a brand-new Google Sheet instead of updating a matching one.",
-    )
-    parser.add_argument(
-        "--credentials",
-        type=Path,
-        default=None,
-        help="Override paths.credentials_path from config.yml.",
-    )
-    parser.add_argument(
-        "--token",
-        type=Path,
-        default=None,
-        help="Override paths.token_path from config.yml.",
-    )
-    return parser.parse_args()
+    mode_group.add_argument("--local-only", action="store_true", help="Build local Excel workbook only (skip Google Drive upload).")
+    mode_group.add_argument("--upload-only", action="store_true", help="Skip rebuilding from GPX and upload existing .xlsx.")
+    parser.add_argument("--sheet-title", type=str, default=None, help="Override google_drive.default_sheet_title.")
+    parser.add_argument("--drive-folder", type=str, default=None, help="Override google_drive.default_drive_folder.")
+    parser.add_argument("--drive-folder-id", type=str, default=None, help="Explicit Google Drive folder ID destination.")
+    parser.add_argument("--sheet-id", type=str, default=None, help="Explicit existing Google Sheet ID to overwrite in place.")
+    parser.add_argument("--force-new", action="store_true", help="Always create a brand-new Google Sheet.")
+    parser.add_argument("--credentials", type=Path, default=None, help="Override paths.credentials_path.")
+    parser.add_argument("--token", type=Path, default=None, help="Override paths.token_path.")
 
 
-def main() -> None:
-    """Entry point: load config, build Excel workbook, and upload/convert to Google Sheets."""
-    args = parse_args()
-    cfg = load_config(args.config)
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse standalone CLI arguments for Excel / Google Sheets export."""
+    parser = argparse.ArgumentParser(
+        description="Convert GPX tracks into an Excel workbook and optional Google Sheet."
+    )
+    parser.add_argument("--config", type=Path, default=None, help=f"Path to YAML config (default: {DEFAULT_CONFIG_PATH}).")
+    parser.add_argument("--trip", type=str, default=None, help="Trip slug inside trips/ or full/NAS path.")
+    add_cli_arguments(parser)
+    return parser.parse_args(argv)
+
+
+def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
+    """Execute Excel workbook generation and optional Google Sheets upload."""
+    cfg = cfg or load_config(getattr(args, "config", None), trip=getattr(args, "trip", None))
 
     gpx_dir = args.gpx_dir or cfg.paths.gpx_dir
     xlsx_path = args.output or cfg.paths.output_xlsx
@@ -1241,6 +1115,8 @@ def main() -> None:
             include_summary=not args.no_summary,
             cfg=cfg,
         )
+        snap = save_resolved_config(cfg, command_name="excel")
+        print(f"Saved config snap    -> {snap}")
 
     if not args.local_only:
         upload_xlsx_to_google_sheet(
@@ -1254,7 +1130,13 @@ def main() -> None:
             token_path=args.token,
             cfg=cfg,
         )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Standalone entry point for ``python -m cairn_log.pipeline.gpx_excel``."""
+    return run(parse_args(argv))
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

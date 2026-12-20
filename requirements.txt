@@ -1,28 +1,27 @@
 # cairn-log Python dependencies (Python 3.10+)
-# Install with: pip install -r requirements.txt
+# Quick setup:  pip install -r requirements.txt
+# Optional CLI: pip install -e .  (enables `cairn <cmd>` in addition to `python cairn.py <cmd>`)
 
-# --- Central configuration & YAML frontmatter (config.py, media_metadata_tagger.py) ---
-PyYAML>=6.0                # Parses config.yml and Markdown frontmatter (built-in fallback used if omitted)
-tzdata>=2024.1             # Optional (Windows): enables DST-observing IANA timezones in config.yml (e.g., America/Denver)
-
-# --- Core GPX parsing & image/EXIF processing (check_alignment.py, export_units.py) ---
-gpxpy>=1.6.0
-Pillow>=10.0.0
+# --- Core configuration, GPX parsing & image/EXIF handling ---
+PyYAML>=6.0                # Parses config.yml, trip.yml, sources.yml, and Markdown frontmatter
+gpxpy>=1.6.0               # Parses GPX tracks/waypoints and exports annotated GPX 1.1
+Pillow>=10.0.0             # Reads EXIF metadata, renders contact sheets & stitches map tiles
 pillow-heif>=0.16.0        # Optional: enables reading .heic / .heif phone photos
+tzdata>=2024.1             # Optional (Windows): enables DST-observing IANA timezones (e.g., America/Denver)
 
-# --- Annotated topo map cards & elevation profiles (export_maps.py) ---
-# Optional if you only run export_maps.py with --gpx-only
+# --- Annotated topo map cards, 3DEP vector contours & elevation profiles ---
+# Optional if you only run `maps --gpx-only`
 matplotlib>=3.8.0
+numpy>=1.24.0
 
-# --- Excel workbook generation (gpx_to_excel.py) ---
+# --- Excel workbook generation (`excel` command) ---
 openpyxl>=3.1.0
 
-# --- Google Drive upload & Google Sheets conversion (gpx_to_excel.py) ---
-# Optional if you only run gpx_to_excel.py with --local-only
+# --- Google Drive upload & Google Sheets conversion (`excel` without `--local-only`) ---
 google-api-python-client>=2.100.0
 google-auth-httplib2>=0.2.0
 google-auth-oauthlib>=1.2.0
 
-# --- Media metadata tagging (media_metadata_tagger.py) ---
-# Uses Python stdlib (+ PyYAML above) and requires the standalone ExifTool binary
-# (https://exiftool.org/) on PATH, in C:\Tools\ExifTool\, or configured via paths.exiftool_path.
+# --- Media metadata tagging (`tag` command) ---
+# Requires the standalone ExifTool binary (https://exiftool.org/) on PATH,
+# in C:\Tools\ExifTool\, or configured via paths.exiftool_path in config.yml.

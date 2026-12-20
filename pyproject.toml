@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cairn-log"
+version = "2.0.0"
+description = "Non-destructive hiking & travel photo/GPX storytelling pipeline, map card renderer, and ExifTool metadata tagger."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "PyYAML>=6.0",
+    "gpxpy>=1.6.0",
+    "Pillow>=10.0.0",
+    "openpyxl>=3.1.0",
+]
+
+[project.optional-dependencies]
+heic = [
+    "pillow-heif>=0.16.0",
+]
+maps = [
+    "matplotlib>=3.8.0",
+    "numpy>=1.24.0",
+]
+sheets = [
+    "google-api-python-client>=2.100.0",
+    "google-auth-httplib2>=0.2.0",
+    "google-auth-oauthlib>=1.2.0",
+]
+windows = [
+    "tzdata>=2024.1",
+]
+all = [
+    "pillow-heif>=0.16.0",
+    "matplotlib>=3.8.0",
+    "numpy>=1.24.0",
+    "google-api-python-client>=2.100.0",
+    "google-auth-httplib2>=0.2.0",
+    "google-auth-oauthlib>=1.2.0",
+    "tzdata>=2024.1",
+]
+
+[project.scripts]
+cairn = "cairn_log.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,164 +1,40 @@
 """
 cairn-log :: Story-Unit Exporter, Contact Sheet Renderer & Manifest Generator
 =============================================================================
-
-Purpose
--------
-Converts daily trail photo/video folders and matching OnX Backcountry GPX tracks
-into Facebook-ready "story units" (<= 24 items per subfolder), plus a day-level
-review bundle containing numbered contact sheets and a rich Markdown manifest
-designed for visual analysis and narrative drafting with an LLM.
-
-This module is strictly non-destructive: original files in ``data/photos/`` are
-never moved, renamed, or modified. All exported folders and review artifacts are
-written under ``output/``.
-
-Configuration
--------------
-Reads paths, trip timezone, default days, elevation smoothing, DP partitioning
-knobs, and contact sheet dimensions from ``config.yml`` via ``config.py``
-(overridable via ``--config`` and CLI flags).
-
-Directory Layout
-----------------
-Expected inputs::
-
-    cairn-log/
-    ├── config.yml
-    ├── config.py
-    ├── export_units.py
-    └── data/
-        ├── gpx/
-        │   └── onx-YYYYMMDD-*.gpx          # One (or more) GPX tracks per trip day
-        └── photos/
-            ├── 2026-11-22/                 # Daily media folders (photos + .mp4 videos)
-            └── ...
-
-Generated outputs (per exported day)::
-
-    output/
-    └── 2026-11-22/
-        ├── _review/                        # Day-level bundle for easy drag-and-drop
-        │   ├── manifest.md                 # Full trail telemetry & numbered item tables
-        │   ├── Day01_01_contact_sheet.jpg  # Numbered thumbnail grid matching manifest #01..#NN
-        │   ├── Day01_02_contact_sheet.jpg
-        │   └── Day01_03_contact_sheet.jpg
-        ├── Day01_01/                       # Story unit 1 (copied photos & .mp4 videos)
-        ├── Day01_02/                       # Story unit 2
-        └── Day01_03/                       # Story unit 3
-
-Pipeline Stages
----------------
-1. **GPX Loading & Elevation Smoothing:**
-   Parses every ``.gpx`` file in ``paths.gpx_dir``, computes cumulative
-   Haversine trail mileage, and calculates cumulative climb/descent using a
-   rolling-average smoother plus a hysteresis deadband (configured under
-   ``telemetry`` in ``config.yml``) to suppress GPS elevation chatter.
-2. **Global Media Ingestion & Local-Date Re-Bucketing:**
-   Scans all daily folders under ``paths.photos_dir`` together (including
-   photos, ``*_GPS Status.jpg`` screenshots, and ``.mp4`` videos). Every item is
-   assigned to its true local date (``trip.timezone``), which automatically
-   fixes UTC midnight rollover where late-night camp photos landed in the next
-   day's folder.
-3. **GPX Interpolation & Phase Tagging:**
-   Each media item is matched by timestamp to its day's GPX track and tagged as:
-   - ``PRE``  : captured before GPX recording started (anchored to mile 0.00)
-   - ``TRAIL``: linearly interpolated along the GPX track
-   - ``POST`` : captured after GPX recording ended (anchored to track end)
-   For off-site ``PRE``/``POST`` units (e.g., post-hike drive or dinner >= 1 mi
-   from the trailhead), actual EXIF GPS coordinates are preserved and flagged.
-4. **Globally Optimal Story-Unit Partitioning (Dynamic Programming):**
-   Partitions each day's chronological timeline into story units of <= 24 items
-   (photos + videos combined). Dynamic programming minimizes unnecessary
-   fragmentation while rewarding splits at large time gaps, trail/GPS distance
-   jumps, and ``PRE``/``TRAIL``/``POST`` transitions. A large-gap override
-   permits smaller standalone units (3–5 items) so distinct dawn or late-night
-   photo sets are not glued onto adjacent hike/sunset units.
-5. **Export, Contact Sheets & Manifest:**
-   Copies each unit's raw files into ``output/<date>/DayXX_YY/`` using
-   ``shutil.copy2`` (preserving timestamps), renders an EXIF-oriented,
-   aspect-preserving contact sheet (with placeholder tiles for ``.mp4`` videos),
-   and writes a day-level ``manifest.md`` into ``output/<date>/_review/``.
-
-Dependencies
-------------
-Install in your PyCharm virtual environment::
-
-    pip install -r requirements.txt
-
-Usage Examples
---------------
-Run directly in PyCharm (uses ``trip.default_days`` in ``config.yml``)::
-
-    python export_units.py
-
-Export a specific day by 1-based trip day number or ISO date::
-
-    python export_units.py --day 1
-    python export_units.py --day 2026-11-22
-    python export_units.py --day 1 2 3
-
-Export all trip days::
-
-    python export_units.py --all
-
-Preview splits without writing any files::
-
-    python export_units.py --all --dry-run
-
-Override ``contact_sheet.enabled`` from ``config.yml`` for a single run::
-
-    python export_units.py --day 1 --sheets
-    python export_units.py --day 1 --no-sheets
-
-Regenerate ``manifest.md`` (and contact sheets if ``--sheets`` is set) without copying raw media::
-
-    python export_units.py --day 1 --no-copy
-    python export_units.py --day 1 --no-copy --sheets
 """
 
 from __future__ import annotations
 
 import argparse
-import csv
 import math
-import re
 import shutil
-import struct
-from bisect import bisect_left
+import sys
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone, tzinfo
+from dataclasses import replace
 from pathlib import Path
 
-import gpxpy
-from PIL import ExifTags, Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-from config import CairnConfig, DEFAULT_CONFIG_PATH, load_config
-from photo_sources import (
+from cairn_log.config import CairnConfig, DEFAULT_CONFIG_PATH, load_config, save_resolved_config
+from cairn_log.core.geo import format_duration, haversine_m, m_to_mi
+from cairn_log.core.gpx_io import (
+    interpolate_gpx,
+    load_gpx_file,
+    load_optional_waypoints,
+    nearest_waypoint,
+)
+from cairn_log.core.media_io import HEIF_ENABLED, extract_media_item
+from cairn_log.core.photo_sources import (
     find_filename_collisions,
     format_source_summary,
     in_date_range,
     scan_media_files,
 )
 
-try:
-    import pillow_heif
+CELL_CAPTION_H = 38
+CELL_PAD = 14
+HEADER_H = 88
 
-    pillow_heif.register_heif_opener()
-    HEIF_ENABLED = True
-except ImportError:
-    HEIF_ENABLED = False
-
-
-# =============================================================================
-# Internal Contact Sheet Styling Constants (Layout & Palette)
-# =============================================================================
-
-CELL_CAPTION_H = 38           # Caption bar height below each thumbnail (px)
-CELL_PAD = 14                 # Padding around/between cells (px)
-HEADER_H = 88                 # Top summary banner height (px)
-
-# Contact sheet color palette (dark neutral background prevents glare on photos)
 COLOR_BG = (22, 24, 28)
 COLOR_HEADER_BG = (34, 38, 46)
 COLOR_CELL_BG = (32, 35, 42)
@@ -167,507 +43,6 @@ COLOR_VIDEO_BG = (36, 48, 66)
 COLOR_TEXT_PRIMARY = (242, 244, 248)
 COLOR_TEXT_MUTED = (182, 190, 204)
 COLOR_ACCENT = (110, 195, 255)
-
-
-# =============================================================================
-# Geospatial & Unit Conversion Helpers
-# =============================================================================
-
-def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """Return great-circle distance in meters between two WGS84 coordinates."""
-    earth_radius_m = 6_371_000.0
-    phi1, phi2 = math.radians(lat1), math.radians(lat2)
-    dphi = math.radians(lat2 - lat1)
-    dlam = math.radians(lon2 - lon1)
-    a = (
-        math.sin(dphi / 2) ** 2
-        + math.cos(phi1) * math.cos(phi2) * math.sin(dlam / 2) ** 2
-    )
-    return 2.0 * earth_radius_m * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
-
-
-def m_to_ft(meters: float) -> float:
-    """Convert meters to feet."""
-    return meters * 3.28084
-
-
-def m_to_mi(meters: float) -> float:
-    """Convert meters to statute miles."""
-    return meters / 1609.344
-
-
-def format_duration(seconds: float) -> str:
-    """Format a duration in seconds as a compact string like '1h 38m' or '27m'."""
-    total_min = int(round(max(0.0, seconds) / 60.0))
-    hours, mins = divmod(total_min, 60)
-    if hours > 0:
-        return f"{hours}h {mins:02d}m"
-    return f"{mins}m"
-
-
-def pretty_route_title(gpx_filename: str) -> str:
-    """Derive a readable route title from an OnX GPX filename.
-
-    Example:
-        'onx-20261122-hermit-rest-th-to-santa-maria-spring.gpx'
-        -> 'Hermit Rest TH to Santa Maria Spring'
-    """
-    stem = Path(gpx_filename).stem
-    # Strip leading 'onx-YYYYMMDD-', 'photo-YYYYMMDD-', or 'YYYYMMDD-' prefix if present
-    cleaned = re.sub(r"^(?:(?:onx|photo)[-_])?20\d{2}[-_]?\d{2}[-_]?\d{2}[-_]?", "", stem, flags=re.I)
-    words = [w for w in re.split(r"[-_]+", cleaned) if w]
-    if not words:
-        return stem
-    if len(words) == 1 and words[0].lower() == "breadcrumb":
-        return "Photo Breadcrumb Track"
-    if len(words) == 1 and words[0].lower() == "routed":
-        return "Photo Routed Track"
-    title_words = []
-    for w in words:
-        lw = w.lower()
-        if lw == "th":
-            title_words.append("TH")
-        elif lw == "to":
-            title_words.append("to")
-        else:
-            title_words.append(w.capitalize())
-    return " ".join(title_words)
-
-
-# =============================================================================
-# GPX Loading, Smoothing & Waypoint Lookup
-# =============================================================================
-
-def load_gpx_file(gpx_path: Path, cfg: CairnConfig | None = None) -> dict:
-    """Parse a GPX file into sorted trackpoints with cumulative distance and climb/loss.
-
-    Elevation smoothing uses a centered rolling average
-    (``cfg.telemetry.ele_smooth_window``) followed by a hysteresis deadband
-    (``cfg.telemetry.ele_deadband_ft``) so minor barometric or GPS altitude
-    bounce does not inflate cumulative climb/descent totals.
-
-    Args:
-        gpx_path: Path to the ``.gpx`` file.
-        cfg: Optional ``CairnConfig`` (defaults to ``load_config()``).
-
-    Returns:
-        Dictionary containing trackpoints, timestamps, embedded GPX waypoints,
-        and summary metrics (distance, start/end elevation, smoothed gain/loss).
-    """
-    cfg = cfg or load_config()
-    local_tz = cfg.trip.tz
-    ele_win = cfg.telemetry.ele_smooth_window
-    ele_deadband = cfg.telemetry.ele_deadband_ft
-
-    with gpx_path.open("r", encoding="utf-8", errors="replace") as f:
-        gpx = gpxpy.parse(f)
-
-    # Collect any named waypoints embedded directly in the GPX file
-    gpx_waypoints = []
-    for wpt in gpx.waypoints:
-        if wpt.name:
-            gpx_waypoints.append(
-                {
-                    "name": wpt.name.strip(),
-                    "lat": wpt.latitude,
-                    "lon": wpt.longitude,
-                    "ele_ft": m_to_ft(wpt.elevation) if wpt.elevation is not None else None,
-                }
-            )
-
-    # Collect all timestamped trackpoints across tracks/segments
-    pts = []
-    for track in gpx.tracks:
-        for seg in track.segments:
-            for pt in seg.points:
-                if pt.time is None:
-                    continue
-                dt_utc = (
-                    pt.time.astimezone(timezone.utc)
-                    if pt.time.tzinfo
-                    else pt.time.replace(tzinfo=timezone.utc)
-                )
-                pts.append(
-                    {
-                        "time_utc": dt_utc,
-                        "ts": dt_utc.timestamp(),
-                        "lat": pt.latitude,
-                        "lon": pt.longitude,
-                        "ele_ft": m_to_ft(pt.elevation) if pt.elevation is not None else None,
-                    }
-                )
-
-    pts.sort(key=lambda p: p["ts"])
-
-    # Step 1: Accumulate 2D Haversine trail distance in miles
-    cum_m = 0.0
-    for i, pt in enumerate(pts):
-        if i > 0:
-            prev = pts[i - 1]
-            cum_m += haversine_m(prev["lat"], prev["lon"], pt["lat"], pt["lon"])
-        pt["cum_mi"] = m_to_mi(cum_m)
-
-    # Step 2: Centered rolling average over raw elevations to damp spikes
-    raw_eles = [p["ele_ft"] for p in pts]
-    half = ele_win // 2
-    smooth_eles: list[float | None] = []
-    for i in range(len(pts)):
-        lo = max(0, i - half)
-        hi = min(len(pts), i + half + 1)
-        vals = [e for e in raw_eles[lo:hi] if e is not None]
-        smooth_eles.append(sum(vals) / len(vals) if vals else None)
-
-    # Step 3: Hysteresis deadband integration for realistic climb & descent
-    cum_gain = 0.0
-    cum_loss = 0.0
-    anchor = next((e for e in smooth_eles if e is not None), None)
-    for pt, s_ele in zip(pts, smooth_eles):
-        if s_ele is not None and anchor is not None:
-            diff = s_ele - anchor
-            if diff >= ele_deadband:
-                cum_gain += diff
-                anchor = s_ele
-            elif diff <= -ele_deadband:
-                cum_loss += -diff
-                anchor = s_ele
-        pt["cum_gain_ft"] = cum_gain
-        pt["cum_loss_ft"] = cum_loss
-
-    dates_local = sorted({p["time_utc"].astimezone(local_tz).strftime("%Y-%m-%d") for p in pts})
-    start_ele = next((p["ele_ft"] for p in pts if p["ele_ft"] is not None), None)
-    end_ele = next((p["ele_ft"] for p in reversed(pts) if p["ele_ft"] is not None), None)
-    all_eles = [p["ele_ft"] for p in pts if p["ele_ft"] is not None]
-
-    # Detect synthetic photo-derived GPX provenance (breadcrumb vs. routed vs. recorded)
-    meta_blob = " ".join(
-        str(x or "")
-        for x in (
-            getattr(gpx, "description", None),
-            getattr(gpx, "keywords", None),
-            getattr(gpx, "creator", None),
-            gpx_path.name,
-        )
-    ).lower()
-    if "mode=breadcrumb" in meta_blob or "photo-gpx,breadcrumb" in meta_blob or (
-        gpx_path.name.lower().startswith("photo-") and "breadcrumb" in gpx_path.name.lower()
-    ):
-        gpx_source_mode = "breadcrumb"
-    elif "mode=routed" in meta_blob or "photo-gpx,routed" in meta_blob or (
-        gpx_path.name.lower().startswith("photo-") and "routed" in gpx_path.name.lower()
-    ):
-        gpx_source_mode = "routed"
-    else:
-        gpx_source_mode = "recorded"
-
-    return {
-        "path": gpx_path,
-        "name": gpx_path.name,
-        "route_title": pretty_route_title(gpx_path.name),
-        "gpx_source_mode": gpx_source_mode,
-        "gpx_description": (getattr(gpx, "description", None) or "").strip() or None,
-        "points": pts,
-        "ts": [p["ts"] for p in pts],
-        "waypoints": gpx_waypoints,
-        "date_local": dates_local[0] if dates_local else None,
-        "total_mi": pts[-1]["cum_mi"] if pts else 0.0,
-        "start_ele_ft": start_ele,
-        "end_ele_ft": end_ele,
-        "min_ele_ft": min(all_eles) if all_eles else None,
-        "max_ele_ft": max(all_eles) if all_eles else None,
-        "total_gain_ft": cum_gain,
-        "total_loss_ft": cum_loss,
-        "start_local": pts[0]["time_utc"].astimezone(local_tz) if pts else None,
-        "end_local": pts[-1]["time_utc"].astimezone(local_tz) if pts else None,
-    }
-
-
-def load_optional_waypoints(csv_path: Path) -> list[dict]:
-    """Load optional named waypoints from a CSV file if it exists.
-
-    Expects columns ``Latitude``, ``Longitude``, and ``Waypoint_Name`` (or ``Name``).
-    Returns an empty list if the file is not present.
-    """
-    if not csv_path.exists():
-        return []
-
-    waypoints = []
-    with csv_path.open("r", encoding="utf-8", newline="") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            try:
-                lat = float(row.get("Latitude") or row.get("lat") or "")
-                lon = float(row.get("Longitude") or row.get("lon") or "")
-                name = (row.get("Waypoint_Name") or row.get("Name") or "").strip()
-                if name:
-                    waypoints.append({"name": name, "lat": lat, "lon": lon})
-            except ValueError:
-                continue
-    return waypoints
-
-
-def nearest_waypoint(lat: float | None, lon: float | None, waypoints: list[dict]) -> tuple[str, float] | None:
-    """Return ``(waypoint_name, distance_mi)`` for the closest named waypoint, if any."""
-    if lat is None or lon is None or not waypoints:
-        return None
-    best_name = None
-    best_m = float("inf")
-    for w in waypoints:
-        d = haversine_m(lat, lon, w["lat"], w["lon"])
-        if d < best_m:
-            best_m = d
-            best_name = w["name"]
-    return (best_name, m_to_mi(best_m)) if best_name else None
-
-
-def interpolate_gpx(gpx: dict, target_ts: float) -> dict:
-    """Interpolate trail position, mileage, elevation, and climb/loss at ``target_ts``.
-
-    Items before the track starts are tagged ``PRE`` and anchored to track start
-    (mile 0.00); items after the track ends are tagged ``POST`` and anchored to
-    track end (final trail mileage). Items inside the track window are linearly
-    interpolated between the two bracketing trackpoints.
-    """
-    pts = gpx["points"]
-    ts_list = gpx["ts"]
-
-    if target_ts <= ts_list[0]:
-        p = pts[0]
-        return {
-            "phase": "PRE" if target_ts < ts_list[0] else "TRAIL",
-            "lat": p["lat"],
-            "lon": p["lon"],
-            "ele_ft": p["ele_ft"],
-            "cum_mi": 0.0,
-            "cum_gain_ft": 0.0,
-            "cum_loss_ft": 0.0,
-        }
-    if target_ts >= ts_list[-1]:
-        p = pts[-1]
-        return {
-            "phase": "POST" if target_ts > ts_list[-1] else "TRAIL",
-            "lat": p["lat"],
-            "lon": p["lon"],
-            "ele_ft": p["ele_ft"],
-            "cum_mi": p["cum_mi"],
-            "cum_gain_ft": p["cum_gain_ft"],
-            "cum_loss_ft": p["cum_loss_ft"],
-        }
-
-    # Binary search locates the exact trackpoint interval bracketing target_ts
-    idx = bisect_left(ts_list, target_ts)
-    p1, p2 = pts[idx - 1], pts[idx]
-    span = p2["ts"] - p1["ts"]
-    frac = (target_ts - p1["ts"]) / span if span > 0 else 0.0
-
-    ele = None
-    if p1["ele_ft"] is not None and p2["ele_ft"] is not None:
-        ele = p1["ele_ft"] + frac * (p2["ele_ft"] - p1["ele_ft"])
-
-    return {
-        "phase": "TRAIL",
-        "lat": p1["lat"] + frac * (p2["lat"] - p1["lat"]),
-        "lon": p1["lon"] + frac * (p2["lon"] - p1["lon"]),
-        "ele_ft": ele,
-        "cum_mi": p1["cum_mi"] + frac * (p2["cum_mi"] - p1["cum_mi"]),
-        "cum_gain_ft": p1["cum_gain_ft"] + frac * (p2["cum_gain_ft"] - p1["cum_gain_ft"]),
-        "cum_loss_ft": p1["cum_loss_ft"] + frac * (p2["cum_loss_ft"] - p1["cum_loss_ft"]),
-    }
-
-
-# =============================================================================
-# Media Metadata Extraction (Photos + MP4 Videos)
-# =============================================================================
-
-def safe_float(val) -> float | None:
-    """Safely coerce an EXIF IFDRational or numeric value to float."""
-    try:
-        return float(val)
-    except (TypeError, ValueError, ZeroDivisionError):
-        return None
-
-
-def dms_to_decimal(dms, ref: str | None) -> float | None:
-    """Convert EXIF degrees/minutes/seconds tuple + hemisphere ref to decimal degrees."""
-    if not dms or len(dms) != 3:
-        return None
-    d, m, s = (safe_float(x) for x in dms)
-    if None in (d, m, s):
-        return None
-    dec = d + m / 60.0 + s / 3600.0
-    return -dec if ref in ("S", "W") else dec
-
-
-def parse_tz_offset(offset_str: str | None) -> timezone | None:
-    """Parse EXIF timezone offset strings such as '-07:00' into a datetime.timezone."""
-    if not offset_str or not isinstance(offset_str, str):
-        return None
-    s = offset_str.strip()
-    if len(s) >= 6 and s[0] in ("+", "-") and s[3] == ":":
-        try:
-            sign = 1 if s[0] == "+" else -1
-            return timezone(timedelta(minutes=sign * (int(s[1:3]) * 60 + int(s[4:6]))))
-        except ValueError:
-            return None
-    return None
-
-
-def parse_filename_time_utc(filename: str, local_tz: tzinfo) -> datetime | None:
-    """Parse Samsung-style local timestamps (YYYYMMDD_HHMMSS) using ``local_tz``."""
-    m = re.search(r"(20\d{2})(\d{2})(\d{2})[_-](\d{2})(\d{2})(\d{2})", filename)
-    if not m:
-        return None
-    y, mo, d, hh, mm, ss = (int(x) for x in m.groups())
-    try:
-        return datetime(y, mo, d, hh, mm, ss, tzinfo=local_tz).astimezone(timezone.utc)
-    except ValueError:
-        return None
-
-
-def parse_mp4_mvhd_utc(path: Path) -> datetime | None:
-    """Pure-Python fallback that reads MP4/MOV creation time from the moov/mvhd atom."""
-    mp4_epoch = datetime(1904, 1, 1, tzinfo=timezone.utc)
-    try:
-        with path.open("rb") as f:
-            file_size = path.stat().st_size
-
-            def read_boxes(start: int, end: int) -> datetime | None:
-                pos = start
-                while pos + 8 <= end:
-                    f.seek(pos)
-                    hdr = f.read(8)
-                    if len(hdr) < 8:
-                        break
-                    size, box_type = struct.unpack(">I4s", hdr)
-                    hdr_len = 8
-                    if size == 1:
-                        # 64-bit extended box size
-                        ext = f.read(8)
-                        if len(ext) < 8:
-                            break
-                        size = struct.unpack(">Q", ext)[0]
-                        hdr_len = 16
-                    elif size == 0:
-                        size = end - pos
-                    if size < hdr_len or pos + size > end:
-                        break
-
-                    body_start = pos + hdr_len
-                    body_end = pos + size
-                    if box_type == b"moov":
-                        found = read_boxes(body_start, body_end)
-                        if found:
-                            return found
-                    elif box_type == b"mvhd":
-                        f.seek(body_start)
-                        ver_bytes = f.read(4)
-                        if len(ver_bytes) == 4:
-                            ver = ver_bytes[0]
-                            if ver == 0:
-                                raw = f.read(4)
-                                secs = struct.unpack(">I", raw)[0] if len(raw) == 4 else 0
-                            else:
-                                raw = f.read(8)
-                                secs = struct.unpack(">Q", raw)[0] if len(raw) == 8 else 0
-                            if secs > 0:
-                                return mp4_epoch + timedelta(seconds=secs)
-                    pos = body_end
-                return None
-
-            return read_boxes(0, file_size)
-    except Exception:
-        return None
-
-
-def extract_media_item(path: Path, source_folder: str, cfg: CairnConfig) -> dict | None:
-    """Extract capture timestamp and optional EXIF GPS from a photo or video file.
-
-    Photos (including ``*_GPS Status.jpg`` screenshots) read EXIF
-    ``DateTimeOriginal`` + ``OffsetTimeOriginal`` first, falling back to filename
-    timestamps. Videos prefer Samsung's local ``YYYYMMDD_HHMMSS`` filename, then
-    the MP4 ``mvhd`` creation atom, then filesystem ``mtime``.
-
-    Returns:
-        Media metadata dict, or ``None`` if the file extension is unsupported.
-    """
-    ext = path.suffix.lower()
-    if ext in cfg.media.image_exts:
-        kind = "photo"
-    elif ext in cfg.media.video_exts:
-        kind = "video"
-    else:
-        return None
-
-    local_tz = cfg.trip.tz
-    item = {
-        "path": path,
-        "filename": path.name,
-        "source_folder": source_folder,
-        "kind": kind,
-        "is_gps_status": "gps status" in path.name.lower(),
-        "time_utc": None,
-        "time_source": None,
-        "exif_lat": None,
-        "exif_lon": None,
-        "exif_ele_ft": None,
-    }
-
-    if kind == "photo":
-        try:
-            with Image.open(path) as img:
-                exif = img.getexif()
-                if exif:
-                    exif_ifd = exif.get_ifd(ExifTags.IFD.Exif)
-                    dt_str = (
-                        exif_ifd.get(36867)      # DateTimeOriginal
-                        or exif_ifd.get(36868)   # DateTimeDigitized
-                        or exif.get(306)         # DateTime
-                    )
-                    offset_str = (
-                        exif_ifd.get(36881)      # OffsetTimeOriginal
-                        or exif_ifd.get(36882)   # OffsetTimeDigitized
-                        or exif_ifd.get(36880)   # OffsetTime
-                    )
-                    if dt_str:
-                        naive = datetime.strptime(str(dt_str).strip(), "%Y:%m:%d %H:%M:%S")
-                        tz = parse_tz_offset(offset_str) or local_tz
-                        item["time_utc"] = naive.replace(tzinfo=tz).astimezone(timezone.utc)
-                        item["time_source"] = "EXIF"
-
-                    gps_ifd = exif.get_ifd(ExifTags.IFD.GPSInfo)
-                    if gps_ifd:
-                        lat = dms_to_decimal(gps_ifd.get(2), gps_ifd.get(1))
-                        lon = dms_to_decimal(gps_ifd.get(4), gps_ifd.get(3))
-                        if lat is not None and lon is not None and (lat != 0.0 or lon != 0.0):
-                            item["exif_lat"] = lat
-                            item["exif_lon"] = lon
-                        alt = safe_float(gps_ifd.get(6))
-                        if alt is not None:
-                            if gps_ifd.get(5, 0) in (1, b"\x01"):
-                                alt = -alt
-                            item["exif_ele_ft"] = m_to_ft(alt)
-        except Exception:
-            pass
-
-        if item["time_utc"] is None:
-            fn_t = parse_filename_time_utc(path.name, local_tz)
-            if fn_t:
-                item["time_utc"] = fn_t
-                item["time_source"] = "filename"
-    else:
-        fn_t = parse_filename_time_utc(path.name, local_tz)
-        if fn_t:
-            item["time_utc"] = fn_t
-            item["time_source"] = "filename"
-        else:
-            mvhd_t = parse_mp4_mvhd_utc(path)
-            if mvhd_t:
-                item["time_utc"] = mvhd_t
-                item["time_source"] = "mp4_mvhd"
-            else:
-                item["time_utc"] = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
-                item["time_source"] = "mtime"
-
-    return item
 
 
 # =============================================================================
@@ -1627,67 +1002,33 @@ def export_day(
     print(f"  [OK] manifest written -> {manifest_path}")
 
 
-def parse_args() -> argparse.Namespace:
-    """Parse command-line options for selecting config, days, and export modes."""
+def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
+    """Register ``units`` subcommand arguments onto ``parser``."""
+    parser.add_argument("--photos-dir", type=Path, default=None, help="Override paths.photos_dir.")
+    parser.add_argument("--day", nargs="+", help="Day number(s) (e.g. 1 2) or ISO date(s) (e.g. 2026-11-22).")
+    parser.add_argument("--all", action="store_true", help="Export all discovered trip days.")
+    parser.add_argument("--dry-run", action="store_true", help="Print planned exports without writing any files.")
+    parser.add_argument("--no-copy", action="store_true", help="Skip copying raw photos/videos; only write manifest/sheets.")
+    sheets_group = parser.add_mutually_exclusive_group()
+    sheets_group.add_argument("--sheets", dest="sheets", action="store_true", default=None, help="Generate contact sheets.")
+    sheets_group.add_argument("--no-sheets", dest="sheets", action="store_false", help="Skip generating contact sheets.")
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse standalone CLI options for story-unit export."""
     parser = argparse.ArgumentParser(
         description="Export cairn-log story-unit subfolders, day-level contact sheets, and manifest.md."
     )
-    parser.add_argument(
-        "--config",
-        type=Path,
-        default=None,
-        help=f"Path to YAML configuration file (default: {DEFAULT_CONFIG_PATH}).",
-    )
-    parser.add_argument(
-        "--photos-dir",
-        type=Path,
-        default=None,
-        help="Override paths.photos_dir (directory or path to a sources.yml manifest).",
-    )
-    parser.add_argument(
-        "--day",
-        nargs="+",
-        help="Day number(s) (e.g. 1 2) or ISO date(s) (e.g. 2026-11-22) to export.",
-    )
-    parser.add_argument(
-        "--all",
-        action="store_true",
-        help="Export all discovered trip days.",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Print planned exports without writing any files.",
-    )
-    parser.add_argument(
-        "--no-copy",
-        action="store_true",
-        help="Skip copying raw photos/videos; only regenerate manifest.md (and sheets if enabled).",
-    )
-    sheets_group = parser.add_mutually_exclusive_group()
-    sheets_group.add_argument(
-        "--sheets",
-        dest="sheets",
-        action="store_true",
-        default=None,
-        help="Generate contact sheets (overrides contact_sheet.enabled in config.yml).",
-    )
-    sheets_group.add_argument(
-        "--no-sheets",
-        dest="sheets",
-        action="store_false",
-        help="Skip generating contact sheets (overrides contact_sheet.enabled in config.yml).",
-    )
-    return parser.parse_args()
+    parser.add_argument("--config", type=Path, default=None, help=f"Path to YAML config (default: {DEFAULT_CONFIG_PATH}).")
+    parser.add_argument("--trip", type=str, default=None, help="Trip slug inside trips/ or full/NAS path.")
+    add_cli_arguments(parser)
+    return parser.parse_args(argv)
 
 
-def main() -> None:
-    """Entry point: load config, build the trip plan, filter target days, and export."""
-    args = parse_args()
-    cfg = load_config(args.config)
-    if args.photos_dir is not None:
-        from dataclasses import replace
-
+def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
+    """Execute story-unit partitioning and export."""
+    cfg = cfg or load_config(getattr(args, "config", None), trip=getattr(args, "trip", None))
+    if getattr(args, "photos_dir", None) is not None:
         cfg = replace(cfg, paths=replace(cfg.paths, photos_dir=args.photos_dir))
     do_sheets = cfg.contact_sheet.enabled if args.sheets is None else args.sheets
 
@@ -1709,7 +1050,7 @@ def main() -> None:
     targets = select_target_days(day_plans, args.day, args.all, cfg)
     if not targets:
         print("No matching days to export.")
-        return
+        return 1
 
     for dp in targets:
         export_day(
@@ -1720,8 +1061,18 @@ def main() -> None:
             render_sheets=do_sheets,
         )
 
+    if not args.dry_run:
+        snap = save_resolved_config(cfg, command_name="units")
+        print(f"  [OK] config snap -> {snap}")
+
     print("\nDone.")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Standalone entry point for ``python -m cairn_log.pipeline.story_units``."""
+    return run(parse_args(argv))
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

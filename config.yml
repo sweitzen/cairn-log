@@ -1,91 +1,76 @@
 # =============================================================================
-# cairn-log :: Central Project Configuration (config.yml)
+# cairn-log :: Global Tool Configuration (config.yml)
 # =============================================================================
-# Single source of truth for trip settings, file paths, telemetry smoothing,
-# story-unit partitioning, contact sheet rendering, annotated topo map cards,
-# onX Backcountry GPX exports, Google Drive sync, and metadata tagging
-# thresholds across all six cairn-log scripts:
-#   - photos_to_gpx.py
-#   - check_alignment.py
-#   - export_units.py
-#   - export_maps.py
-#   - gpx_to_excel.py
-#   - media_metadata_tagger.py
+# Stores stable, trip-agnostic tool defaults tracked in Git.
+#
+# Per-trip overrides (timezone, manual_splits, default_sheet_title, Timeline
+# clip padding, etc.) live inside each trip's self-contained folder under
+# `trips/<slug>/trip.yml` (gitignored), so switching trips or archiving a trip
+# to a NAS drive never dirties this file.
 #
 # Configuration Precedence (highest to lowest):
-#   1. Command-line flags (e.g., --day, --output, --basemap, --gpx, --exiftool)
-#   2. Values in this file (or an alternate file passed via --config)
-#   3. Built-in defaults in config.py (used if a key or this file is omitted)
+#   1. Command-line flags (e.g., --trip, --day, --basemap, --clip-to-photos)
+#   2. Per-trip `trips/<slug>/trip.yml` (when a trip workspace is active)
+#   3. Global defaults in this `config.yml` (or an alternate file via --config)
+#   4. Built-in defaults in `src/cairn_log/config.py`
 #
 # Security Note:
 #   NEVER place API keys, passwords, or OAuth tokens in this file. Store only
-#   relative file paths to credentials/client_secret.json and token.json.
+#   relative file paths under `credentials/` (excluded by .gitignore).
 # =============================================================================
 
 
 # -----------------------------------------------------------------------------
-# Trip & Timezone Settings
+# Default Trip & Timezone Settings (Override per trip in trips/<slug>/trip.yml)
 # -----------------------------------------------------------------------------
 trip:
-  # Local timezone for the trip. Accepts either:
-  #   - An IANA timezone name (recommended for DST-observing regions), e.g.:
-  #       "America/Phoenix"      (Arizona MST, UTC-7 year-round, no DST)
-  #       "America/Denver"       (Mountain Time, auto-handles MST/MDT)
-  #       "America/Los_Angeles"  (Pacific Time, auto-handles PST/PDT)
-  #     Note: On Windows, IANA names other than America/Phoenix require
-  #     `pip install tzdata` so Python's zoneinfo database is available.
-  #   - Or a fixed UTC offset string or number: "-07:00", "+02:00", or -7.
+  # Local timezone for the trip. Accepts an IANA timezone name (recommended for
+  # DST-observing regions, e.g. "America/Phoenix", "America/Denver",
+  # "America/Los_Angeles"; on Windows non-Phoenix IANA zones need `tzdata`)
+  # OR a fixed UTC offset string/number ("-07:00", "+02:00", -7).
   timezone: "America/Phoenix"
-
-  # Fallback fixed UTC offset (hours) used ONLY if an IANA lookup fails on
-  # Windows because the optional `tzdata` package is not installed.
   timezone_fallback_offset_hours: -7
 
-  # Short timezone label shown in console reports, manifest.md, map headers,
-  # and Excel column headers (e.g., "MST", "MDT", "PST", or "Local").
-  # Set to null to derive automatically from the timezone.
+  # Short timezone label shown in console output, manifest.md, maps & Excel.
+  # Set to null to derive automatically from `trip.timezone`.
   timezone_label: "MST"
 
-  # Default day(s) exported when running `python export_units.py`,
-  # `python export_maps.py`, or `python photos_to_gpx.py` with no --day or --all flags (convenient when
-  # pressing Run in PyCharm).
-  # Examples: ["1"], ["1", "2"], ["2026-11-22"], or null (export all days).
+  # Default day(s) targeted when neither --day nor --all is passed.
+  # Examples: ["1"], ["1", "2"], ["2026-11-22"], or null (all days).
   default_days:
     - "1"
 
 
 # -----------------------------------------------------------------------------
-# Project File & Folder Paths (Relative to cairn-log/ Project Root)
+# Workspace, Shared Asset & Legacy Fallback Paths
 # -----------------------------------------------------------------------------
 paths:
-  # Read-only input directories (originals are never moved, renamed, or edited)
-  # Note: `photos_dir` can hold EITHER a single `sources.yml` file listing your
-  # external master photo directories (recommended; avoids duplicating photos)
-  # OR legacy per-day photo folders directly inside `data/photos/`. You can also
-  # point `photos_dir` directly at a `.yml` sources manifest file.
+  # Multi-trip workspace root (gitignored). When `trips/` contains one folder,
+  # cairn auto-selects it; when multiple exist, pass `--trip <slug>` or a full
+  # path (including archived trips on a NAS drive).
+  trips_dir: "trips"
+
+  # Shared multi-year Google Timeline JSON export (optional, gitignored).
+  # Trip folders can also override with their own `Timeline.json` or `--timeline`.
+  shared_timeline_json: "shared/Timeline.json"
+
+  # Legacy single-trip fallback paths (used ONLY when no trip workspace is active)
   gpx_dir: "data/gpx"
   photos_dir: "data/photos"
   descriptions_dir: "data/descriptions"
-  waypoints_csv: "data/waypoints.csv"            # Optional named landmarks CSV
-  timeline_json: "data/Timeline.json"            # Optional Google Timeline JSON export (Android/iOS/Takeout)
-
-  # Generated output destinations (100% disposable and regenerable)
+  waypoints_csv: "data/waypoints.csv"
+  timeline_json: null
   output_dir: "output"
-  review_subdir: "_review"                       # Inside output/<date>/; "" = day root
   output_xlsx: "output/gpx_tracks.xlsx"
 
-  # Google Drive OAuth 2.0 credential/token paths (keep credentials/ in .gitignore)
+  # Subdirectory names inside each day's/trip's output/ folder
+  review_subdir: "_review"
+  bundles_subdir: "_bundles"
+
+  # Shared repo-level credentials & ExifTool (keep credentials/ in .gitignore)
   credentials_path: "credentials/client_secret.json"
   token_path: "credentials/token.json"
-
-  # Optional OpenRouteService free API key file for `photos_to_gpx.py --mode routed`
-  # (keep inside credentials/ so it stays in .gitignore; can also use
-  # OPENROUTESERVICE_API_KEY env var or --ors-key)
   ors_api_key_path: "credentials/ors_api_key.txt"
-
-  # Optional explicit path to exiftool.exe. Leave null for automatic discovery
-  # (checks --exiftool, EXIFTOOL_PATH env var, PATH, tools/exiftool.exe, and
-  # C:\Tools\ExifTool\exiftool.exe).
   exiftool_path: null
 
 
@@ -93,7 +78,6 @@ paths:
 # Supported Media Extensions
 # -----------------------------------------------------------------------------
 media:
-  # Photo and screenshot extensions scanned across data/photos/ and output/
   image_exts:
     - ".jpg"
     - ".jpeg"
@@ -103,8 +87,6 @@ media:
     - ".tiff"
     - ".webp"
     - ".png"
-
-  # Video extensions scanned by export_units.py and tagged by media_metadata_tagger.py
   video_exts:
     - ".mp4"
     - ".mov"
@@ -115,15 +97,9 @@ media:
 # Trail Telemetry, Elevation Smoothing & Pace Metrics
 # -----------------------------------------------------------------------------
 telemetry:
-  # Shared elevation smoothing (guarantees metric parity across export_units.py,
-  # export_maps.py, and gpx_to_excel.py)
   ele_smooth_window: 5           # Centered rolling-average window (trackpoints)
   ele_deadband_ft: 12.0          # Hysteresis deadband (ft) to suppress GPS chatter
-
-  # Off-site PRE/POST detection (export_units.py & export_maps.py)
   off_site_threshold_mi: 1.0     # Flag PRE/POST units >= this distance from GPX endpoint
-
-  # Moving vs. stationary rest classification & grade filtering (gpx_to_excel.py)
   moving_min_speed_mph: 0.25     # Steps slower than this count as stationary rest
   max_moving_gap_sec: 300.0      # Inter-point gaps > 5 min count as stopped/paused
   min_grade_step_ft: 15.0        # Skip grade % on very short steps dominated by GPS noise
@@ -131,7 +107,7 @@ telemetry:
 
 
 # -----------------------------------------------------------------------------
-# Story-Unit Dynamic Programming (DP) Partitioning (export_units.py)
+# Story-Unit Dynamic Programming (DP) Partitioning (`cairn units`)
 # -----------------------------------------------------------------------------
 story_units:
   max_items_per_unit: 24         # Hard cap per subfolder (photos + videos combined)
@@ -142,277 +118,117 @@ story_units:
   unit_base_cost: 10.5           # Higher packs closer to 24; lower splits more readily
   phase_change_bonus: 6.0        # Split reward on PRE->TRAIL or TRAIL->POST boundary
   large_gap_bonus: 14.0          # Split reward across a >= large_gap_min / large_gap_mi gap
-
-  # Optional per-day manual split overrides (replaces DP partitioning for that day).
-  # Key by ISO date ("YYYY-MM-DD", recommended) or 1-based day number ("1").
-  # List the first filename of each story unit after Unit 01 (Unit 01 always starts
-  # at the day's first item; including it is optional and harmless).
-  # Leave as {} to use automatic DP partitioning on every day.
-  manual_splits:
-    "2026-11-21":
-      - "20261121_132910.jpg"    # Day01_02: Chiricahua National Park & Organ Pipe
-      - "20261121_141323.jpg"    # Day01_03: Organ Pipe Close-Ups to China Boy
-      - "20261121_143159.jpg"    # Day01_04: Ancient Stream Beds & Massai Point
-      - "20261121_145241.jpg"    # Day01_05: Massai Point Picnic Lunch & Mexican Jays
-      - "20261121_151810.jpg"    # Day01_06: Bonita Canyon Descent & Sea Captain
+  manual_splits: {}              # Set per-trip in trips/<slug>/trip.yml (or run `cairn sync-splits`)
 
 
 # -----------------------------------------------------------------------------
-# Contact Sheet Rendering (export_units.py)
+# Contact Sheet Rendering (`cairn units --sheets`)
 # -----------------------------------------------------------------------------
 contact_sheet:
-  # Disabled by default so export_units.py finishes in a fraction of a second
-  # when working directly from DayXX_YY/ folders. Override per run with
-  # --sheets or --no-sheets.
-  enabled: false
-  cols: 4                        # Columns per sheet (4 cols x up to 6 rows = 24 tiles)
-  cell_img_w: 560                # Inner thumbnail width (px)
-  cell_img_h: 420                # Inner thumbnail height (px; 4:3 letterboxed frame)
-  jpeg_quality: 88               # JPEG quality (1-95; balances crispness & upload size)
+  enabled: false                 # Fast default; override per run with --sheets / --no-sheets
+  cols: 4
+  cell_img_w: 560
+  cell_img_h: 420
+  jpeg_quality: 88
 
 
 # -----------------------------------------------------------------------------
-# Annotated Topo Map Cards (export_maps.py)
+# Annotated Topo Map Cards (`cairn maps`)
 # -----------------------------------------------------------------------------
 maps:
-  # Subfolder inside output/<YYYY-MM-DD>/ for map cards and annotated GPX files
-  # (kept separate from _review/ so export_units.py re-runs never wipe maps,
-  # and outside DayXX_YY/ so media_metadata_tagger.py file counts stay exact).
   output_subdir: "_maps"
-
-  # Automatically copy each exported day's original source .gpx file from
-  # data/gpx/ into output/<YYYY-MM-DD>/_maps/ (preserving filename & timestamps,
-  # matching how media_metadata_tagger.py syncs descriptions into _review/).
-  # Override per run with --no-archive-gpx.
   archive_source_gpx: true
-
-  # Automatically regroup a day's GPX-aligned media to match existing
-  # output/<YYYY-MM-DD>/DayXX_YY/ folders on disk (captures manual folder splits
-  # and photo moves/culls even before updating story_units.manual_splits).
-  # Override per run with --no-sync-output.
   sync_units_from_output: true
-
-  # Basemap preset for 2D map cards (all free, no API keys required):
-  #   - "Esri.TopoHybrid" : High-res Esri World Imagery (up to z18) + pale ice cyan
-  #                         USGS 3DEP Contours + Esri reference labels + vector
-  #                         USGS GNIS feature names (default; sharpest zoomed views)
-  #   - "USGS.Hybrid"     : USGS Satellite (USGSImageryOnly, up to z16) + live
-  #                         USGS 3DEP Contours + vector GNIS feature names
-  #   - "USGS.USTopo"     : Classic USGS US Topo quad maps (contours & labels)
-  #   - "USGS.USImagery"  : Pure USGS satellite orthoimagery
-  #   - "Esri.Hybrid"     : Esri World Imagery + Boundaries & Places labels (no contours)
-  #   - "OpenTopoMap"     : Worldwide topographic tiles (best for non-US trips)
-  # Note: Legacy "USGS.USImageryTopo" is automatically aliased to "USGS.Hybrid".
-  basemap: "Esri.TopoHybrid"
-
-  # Query USGS GNIS vector feature names (buttes, points, temples, springs,
-  # rapids, basins, creeks, historic camps) and render them with crisp dark-haloed
-  # typography deconflicted against photo badges and HUD elements (US trips;
-  # cached locally in .cache/map_tiles/gnis/; disable per run with --no-features)
+  basemap: "Esri.TopoHybrid"     # Esri.TopoHybrid | USGS.Hybrid | USGS.USTopo | USGS.USImagery | Esri.Hybrid | OpenTopoMap
   show_gnis_features: true
-
-  # Contour rendering engine (applies to Esri.TopoHybrid & USGS.Hybrid):
-  #   - "3dep_dem"    : Fetches USGS 3DEP 32-bit float elevation grids (cached in
-  #                     .cache/map_tiles/dem/) and renders crisp vector contours
-  #                     with adaptive intervals and dynamic collision-free elevation
-  #                     labels across both index and intermediate contours (default;
-  #                     automatically falls back to usgs_raster if unavailable)
-  #   - "usgs_raster" : Uses USGS contours/MapServer PNG32 raster overlay directly
-  contour_source: "3dep_dem"
-
-  # USGS 3DEP contour detail mode (override via --contours):
-  #   - "auto"  : Index contours only on Day Overview maps, wide frames (>= 1.25 mi),
-  #               and any zoomed steep-canyon map where full contours exceed
-  #               contour_max_density; full contours on gentle/tight zooms
-  #   - "index" : Index contours only on every map (cleanest over cliffs)
-  #   - "full"  : All contours (index + intermediate) on every map
-  #   - "off"   : No contour overlay (keeps satellite imagery + feature labels)
-  contour_mode: "auto"
-
-  # Dynamic contour label density controls (used by contour_source: "3dep_dem"):
-  # Minimum screen-pixel separation between neighboring contour labels and max
-  # total labels per card (prevents crowding while ensuring every open contour
-  # and both sides of wide maps get labeled cleanly).
+  contour_source: "3dep_dem"     # 3dep_dem | usgs_raster
+  contour_mode: "auto"           # auto | index | full | off
   contour_label_spacing_px: 56
   contour_max_labels: 36
-
-  # Recolor USGS earth-brown contour ink client-side for crisp contrast against
-  # red-rock/desert satellite imagery (override per run via --contour-color):
-  #   - "#BAE6FD"  : Pale ice cyan (default; pops over tan/red rock without clashing
-  #                  with the orange trail, royal-blue pins, or yellow view wedges)
-  #   - "#F1F5F9"  : Cool off-white / soft cream (classic Gaia/CalTopo hybrid look)
-  #   - "original" : Keep native USGS brown contours unchanged
-  # When recoloring is active, USGS white elevation-label halos automatically
-  # convert to dark charcoal (#0F172A) for clean label legibility.
-  contour_color: "#BAE6FD"
-
-  # Add a subtle 1-pixel dark (#0F172A) casing outside contour lines so light
-  # contours remain legible across both sunlit sandstone and deep canyon shadows
+  contour_color: "#BAE6FD"       # Pale ice cyan; "#F1F5F9" off-white; or "original"
   contour_casing: true
   contour_casing_opacity: 0.45
-
-  # Base opacity (0.0-1.0) of the USGS contour overlay (GNIS labels stay at 1.0).
-  # Density-aware scaling automatically boosts sparse gentle-bench zooms slightly
-  # and softens steep dense cliffs so flat benches never fade out.
   contour_opacity: 0.78
-
-  # Max fraction (0.01-1.0) of map pixels covered by full contours before "auto"
-  # mode switches a zoomed map to Index Contours only (prevents dense cliff clutter)
   contour_max_density: 0.12
-
-  # Local disk cache for downloaded map tiles & overlays (listed in .gitignore)
   tile_cache_dir: ".cache/map_tiles"
-
-  # Generate one full-day DayXX_overview_map.jpg showing all unit Start/Stop markers
   include_day_overview: true
-
-  # Include paired full-day elevation profile strip at the bottom of every card
   include_elevation_profile: true
-
-  # Pull polished unit titles (and Tier 2 viewing directions) from data/descriptions/
   use_descriptions: true
-
-  # 3-Tier camera-facing direction lookup for zoomed story-unit maps:
-  #   Tier 1: Native EXIF GPSImgDirection (always checked first)
-  #   Tier 2: Explicit viewing verbs in DayXX_YY_descriptions.md (toggled below)
-  #   Tier 3: Clean numbered pin with no wedge when neither source has a bearing
   parse_caption_directions: true
-
-  # Exclude *_GPS Status.jpg telemetry screenshots from photo pins (preserves
-  # original manifest.md #NN numbering on all remaining pins)
   include_gps_status_pins: false
-
-  # Minimum horizontal map span (miles) on zoomed unit maps so tiles stay sharp
   min_unit_span_mi: 0.35
-
-  # Screen-space clustering radius (pixels) grouping colocated photo pins into
-  # one compact badge (e.g., "4–7") with angularly merged FOV wedges
   pin_cluster_px: 28
-
-  # Output card resolution (pixels), DPI, and JPEG quality (1-95)
   width_px: 1600
   height_px: 1200
   dpi: 150
   jpeg_quality: 90
-
-  # Route & marker colors (hex)
-  track_context_color: "#CBD5E1"   # Muted full-day context track on zoomed unit maps
-  track_highlight_color: "#FF6B2B" # High-contrast active story-unit track segment
-  pin_photo_color: "#2563EB"       # Numbered photo pin fill
-  pin_video_color: "#9333EA"       # Pin fill when a cluster contains an .mp4 clip
-  wedge_color: "#FACC15"           # Translucent camera-facing FOV wedge color
+  track_context_color: "#CBD5E1"
+  track_highlight_color: "#FF6B2B"
+  pin_photo_color: "#2563EB"
+  pin_video_color: "#9333EA"
+  wedge_color: "#FACC15"
 
 
 # -----------------------------------------------------------------------------
-# Annotated GPX Exports for onX Backcountry (export_maps.py)
+# Annotated GPX Exports for onX Backcountry (`cairn maps --gpx`)
 # -----------------------------------------------------------------------------
 annotated_gpx:
-  # Set to true to export DayXX_YYYY-MM-DD_annotated.gpx on every export_maps.py
-  # run (or pass --gpx / --gpx-only anytime without changing this setting)
   enabled: false
-
-  # Include the complete unaltered daily track as a context <trk>
   include_full_day_track: true
-
-  # Include one sliced <trk> per active story unit (selectable & recolorable in onX)
   include_unit_tracks: true
-
-  # Include Start/End <wpt> boundary pins (single Camp pin for stationary units)
   include_unit_waypoints: true
-
-  # Also export one combined output/trip_annotated.gpx covering all target days
   combine_trip_file: false
 
 
 # -----------------------------------------------------------------------------
-# Photo-to-GPX Synthesis (photos_to_gpx.py)
+# Photo-to-GPX Synthesis & Google Timeline Fusion (`cairn synth`)
 # -----------------------------------------------------------------------------
 photo_gpx:
-  # Default synthesis mode for trips without a recorded GPS tracker:
-  #   - "breadcrumb" : Offline, zero-key point-to-point tracks from geotagged
-  #                    photos (renders with distinct dashed styling in export_maps.py)
-  #   - "routed"     : Snaps legs to OSM trails/roads via OpenRouteService v2
-  #                    with speed/grade-weighted monotonic timestamps
-  mode: "breadcrumb"
-
-  # Routing profile used in "routed" mode (override per run via --profile):
-  #   - "auto"  : Per-leg auto-detection between foot-hiking and driving-car
-  #   - "hike"  : Force OpenRouteService foot-hiking on all legs
-  #   - "drive" : Force OpenRouteService driving-car on all legs
-  profile: "auto"
-
-  # Elevation backfill source (override per run via --elevation):
-  #   - "auto" : USGS 3DEP 10m DEM (US) -> ORS 3D elevation (worldwide) -> EXIF
-  #   - "3dep" : USGS 3DEP DEM only (falls back to EXIF if outside US/offline)
-  #   - "ors"  : OpenRouteService elevation only (falls back to EXIF if offline)
-  #   - "exif" : Photo EXIF GPS altitude only (100% offline)
-  #   - "none" : Omit <ele> tags
-  elevation_source: "auto"
-
-  # Destination folder for generated photo-YYYYMMDD-*.gpx files (auto-skips any
-  # date that already has a recorded non-photo GPX file unless --force is passed)
-  output_dir: "data/gpx"
-
-  # Local disk cache for OpenRouteService leg responses (listed in .gitignore)
+  mode: "breadcrumb"             # breadcrumb (offline zero-key) | routed (api.heigit.org ORS v2)
+  profile: "auto"                # auto | hike | drive
+  elevation_source: "auto"       # auto (3dep -> ors -> exif) | 3dep | ors | exif | none
+  output_dir: null               # null = inherit active trip's gpx/ directory
   cache_dir: ".cache/ors_routes"
-
-  # Stop collapse & GPS glitch filtering
-  stop_radius_ft: 50.0           # Collapse colocated shots into one Arrival/Departure stop
-  min_dwell_sec: 30.0            # Emit both arrival & departure points when dwell >= this
-  teleport_speed_mph: 150.0      # Drop isolated single-frame GPS spikes exceeding this speed
-
-  # Mixed-day auto-profile thresholds & off-trail safety guards (routed mode)
-  drive_speed_threshold_mph: 8.0 # Implied leg speed >= this triggers driving-car
-  drive_dist_threshold_mi: 10.0  # Straight-line leg >= this triggers driving-car
-  max_detour_ratio: 3.5          # Fall back to breadcrumb if routed leg > 3.5x straight-line
-  snap_radius_hike_m: 350        # Max OSM trail snap search radius (meters)
-  snap_radius_drive_m: 500       # Max OSM road snap search radius (meters)
-
-  # Optional photo inclusion & waypoint embedding
-  include_gps_status_photos: false  # Skip *_GPS Status.jpg screenshots by default
-  include_stop_waypoints: false     # Embed Stop 01..NN <wpt> pins inside generated GPX
-
-  # Optional Google Maps Timeline JSON fusion (auto-used when paths.timeline_json
-  # exists, or pass --timeline <path> / --no-timeline on photos_to_gpx.py)
-  timeline_max_accuracy_m: 100.0      # Drop rawSignals / Records fixes coarser than this (m)
-  timeline_include_raw_signals: true  # Include accuracy-filtered Android rawSignals pings
-  timeline_photo_priority_sec: 120.0  # Suppress Timeline points within +/- this window of a photo
-  timeline_use_activity_profiles: true # Use Timeline walking/driving modes in routed auto profile
-  timeline_allow_photo_free_days: false # Only build photo-free Timeline days if explicitly requested via --day
-  timeline_clip_to_photos_min: null     # Optional padding (minutes) around first/last photo to clip Timeline
-                                        # (e.g., 30 clips Timeline to [first_photo-30m, last_photo+30m];
-                                        # override per run with --clip-to-photos [MIN] or --time-window HH:MM-HH:MM)
+  stop_radius_ft: 50.0
+  min_dwell_sec: 30.0
+  teleport_speed_mph: 150.0
+  drive_speed_threshold_mph: 8.0
+  drive_dist_threshold_mi: 10.0
+  max_detour_ratio: 3.5
+  snap_radius_hike_m: 350
+  snap_radius_drive_m: 500
+  include_gps_status_photos: false
+  include_stop_waypoints: false
+  timeline_max_accuracy_m: 100.0
+  timeline_include_raw_signals: true
+  timeline_photo_priority_sec: 120.0
+  timeline_use_activity_profiles: true
+  timeline_allow_photo_free_days: false
+  timeline_clip_to_photos_min: null
 
 
 # -----------------------------------------------------------------------------
-# Google Drive & Google Sheets Sync Defaults (gpx_to_excel.py)
+# Google Drive & Google Sheets Sync Defaults (`cairn excel`)
 # -----------------------------------------------------------------------------
 google_drive:
-  # Default title for the uploaded Google Sheet (null = filename stem of output_xlsx)
   default_sheet_title: null
-
-  # Default Google Drive folder name under My Drive (null = My Drive root)
   default_drive_folder: null
 
 
 # -----------------------------------------------------------------------------
-# Media Metadata Tagging & Review Sync (media_metadata_tagger.py)
+# Media Metadata Tagging & Review Sync (`cairn tag`)
 # -----------------------------------------------------------------------------
 tagging:
-  # Automatically copy validated DayXX_YY_descriptions.md files into
-  # output/<YYYY-MM-DD>/_review/ alongside contact sheets and manifest.md
   sync_to_review: true
-
-  # Character & UTF-8 byte validation thresholds
-  google_photos_warn_chars: 1000   # Soft warning above Google Photos caption comfort zone
-  iptc_max_bytes: 2000             # IPTC Caption-Abstract byte limit (error under --strict)
-  instagram_story_max_chars: 2200  # Instagram caption limit for ## Story (error under --strict)
+  google_photos_warn_chars: 1000
+  iptc_max_bytes: 2000
+  instagram_story_max_chars: 2200
 
 
 # -----------------------------------------------------------------------------
-# Pre-Flight Alignment Diagnostics (check_alignment.py)
+# Pre-Flight Alignment Diagnostics (`cairn check`)
 # -----------------------------------------------------------------------------
 alignment:
-  outlier_threshold_ft: 100.0    # Flag geotagged photos > this distance from GPX track
-  gpx_gap_warn_min: 15.0         # Flag GPX pauses/dropouts >= this duration (minutes)
-  max_outliers_per_track: 10     # Max outlier detail lines printed per track
+  outlier_threshold_ft: 100.0
+  gpx_gap_warn_min: 15.0
+  max_outliers_per_track: 10

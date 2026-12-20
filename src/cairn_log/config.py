@@ -1,34 +1,25 @@
-"""
-cairn-log :: Central YAML Configuration Loader & Typed Settings Schema
-======================================================================
+r"""
+cairn-log :: Central Configuration Loader, Multi-Trip Resolver & Snapshot Writer
+================================================================================
 
-Purpose
--------
-Provides a single, validated configuration loader shared across all six
-``cairn-log`` pipeline scripts:
+Layers configuration cleanly in order of precedence (highest to lowest):
 
-- ``photos_to_gpx.py``
-- ``check_alignment.py``
-- ``export_units.py``
-- ``export_maps.py``
-- ``gpx_to_excel.py``
-- ``media_metadata_tagger.py``
+1. Command-line flags passed to each ``cairn`` subcommand
+2. Per-trip overrides in ``<trip_root>/trip.yml`` (when a trip workspace is active)
+3. Global tool defaults in root ``config.yml`` (or an explicit ``--config`` path)
+4. Built-in defaults in ``DEFAULT_CONFIG`` below
 
-Loads ``config.yml`` from the project root (or a custom path supplied via
-``--config``), deep-merges user overrides onto built-in defaults, warns about
-unknown keys (catching typos early), resolves the trip timezone (supporting
-both IANA zone names via ``zoneinfo`` and fixed UTC offsets), and returns a
-strongly typed ``CairnConfig`` dataclass.
+Multi-Trip Workspace Resolution
+-------------------------------
+``--trip <target>`` accepts **either**:
+  - A trip slug inside ``paths.trips_dir`` (e.g., ``--trip 2026-11-21_chiricahua``), OR
+  - Any direct filesystem or NAS path (e.g., ``--trip Z:\Archives\2026-11-21_chiricahua``).
 
-Precedence Order (Highest to Lowest)
-------------------------------------
-1. Command-line flags passed to each script (e.g., ``--day``, ``--output``, ``--basemap``)
-2. Values in ``config.yml`` (or ``--config path/to/trip.yml``)
-3. Built-in defaults defined in ``DEFAULT_CONFIG`` below
-
-If ``config.yml`` is absent when no explicit ``--config`` path was requested,
-``load_config()`` silently falls back to the built-in defaults so every script
-remains runnable out of the box.
+When ``--trip`` is omitted:
+  - If ``trips/`` contains **exactly one** trip directory, it is auto-selected.
+  - If ``trips/`` contains **multiple** trip directories, raises a helpful error
+    listing available slugs.
+  - If ``trips/`` is absent or empty, falls back cleanly to legacy ``data/`` + ``output/``.
 """
 
 from __future__ import annotations
@@ -42,17 +33,9 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-try:
-    import yaml
+from cairn_log import __version__
+from cairn_log.core.yaml_io import dump_yaml_text, load_yaml_file
 
-    YAML_AVAILABLE = True
-except ImportError:
-    YAML_AVAILABLE = False
-
-
-# =============================================================================
-# Default Configuration Values (Fallback When config.yml or a Key Is Omitted)
-# =============================================================================
 
 DEFAULT_CONFIG_PATH = Path("config.yml")
 
@@ -64,13 +47,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "default_days": ["1"],
     },
     "paths": {
+        "trips_dir": "trips",
+        "shared_timeline_json": "shared/Timeline.json",
         "gpx_dir": "data/gpx",
         "photos_dir": "data/photos",
         "descriptions_dir": "data/descriptions",
         "waypoints_csv": "data/waypoints.csv",
-        "timeline_json": "data/Timeline.json",
+        "timeline_json": None,
         "output_dir": "output",
         "review_subdir": "_review",
+        "bundles_subdir": "_bundles",
         "output_xlsx": "output/gpx_tracks.xlsx",
         "credentials_path": "credentials/client_secret.json",
         "token_path": "credentials/token.json",
@@ -152,7 +138,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "mode": "breadcrumb",
         "profile": "auto",
         "elevation_source": "auto",
-        "output_dir": "data/gpx",
+        "output_dir": None,
         "cache_dir": ".cache/ors_routes",
         "stop_radius_ft": 50.0,
         "min_dwell_sec": 30.0,
@@ -188,10 +174,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
 }
 
-# Fixed-offset regex: matches "-7", "+5", "-07:00", "UTC-7", "UTC+05:30"
 FIXED_OFFSET_RE = re.compile(r"^(?:UTC)?\s*([+-]?)(\d{1,2})(?::(\d{2}))?$", re.IGNORECASE)
 
-# Year-round fixed-offset IANA zones safe to fall back without tzdata on Windows
 KNOWN_NO_DST_OFFSETS: dict[str, float] = {
     "america/phoenix": -7.0,
     "us/arizona": -7.0,
@@ -201,10 +185,8 @@ KNOWN_NO_DST_OFFSETS: dict[str, float] = {
     "pacific/honolulu": -10.0,
 }
 
+FREEFORM_DICT_KEYS: frozenset[str] = frozenset({"story_units.manual_splits"})
 
-# =============================================================================
-# Typed Configuration Dataclasses
-# =============================================================================
 
 @dataclass(frozen=True)
 class TripConfig:
@@ -214,12 +196,15 @@ class TripConfig:
     tz: tzinfo
     tz_label: str
     default_days: list[str] | None
+    timezone_fallback_offset_hours: float = -7.0
 
 
 @dataclass(frozen=True)
 class PathsConfig:
-    """Shared input, output, credential, and ExifTool paths."""
+    """Shared and trip-scoped input, output, credential, and ExifTool paths."""
 
+    trips_dir: Path
+    shared_timeline_json: Path | None
     gpx_dir: Path
     photos_dir: Path
     descriptions_dir: Path
@@ -227,6 +212,7 @@ class PathsConfig:
     timeline_json: Path | None
     output_dir: Path
     review_subdir: str
+    bundles_subdir: str
     output_xlsx: Path
     credentials_path: Path
     token_path: Path
@@ -262,7 +248,7 @@ class TelemetryConfig:
 
 @dataclass(frozen=True)
 class StoryUnitsConfig:
-    """Dynamic programming (DP) story-unit partitioning knobs."""
+    """Dynamic programming (DP) and manual story-unit partitioning knobs."""
 
     max_items_per_unit: int
     min_unit_size: int
@@ -336,7 +322,7 @@ class AnnotatedGpxConfig:
 
 @dataclass(frozen=True)
 class PhotoGpxConfig:
-    """Photo-to-GPX breadcrumb and OpenRouteService routed synthesis knobs."""
+    """Photo-to-GPX breadcrumb, Google Timeline, and OpenRouteService routed knobs."""
 
     mode: str
     profile: str
@@ -393,6 +379,9 @@ class CairnConfig:
     """Complete, validated ``cairn-log`` configuration object."""
 
     source_path: Path | None
+    trip_root: Path | None
+    trip_config_path: Path | None
+    trip_auto_selected: bool
     trip: TripConfig
     paths: PathsConfig
     media: MediaConfig
@@ -406,10 +395,6 @@ class CairnConfig:
     tagging: TaggingConfig
     alignment: AlignmentConfig
 
-
-# =============================================================================
-# Timezone & Helper Functions
-# =============================================================================
 
 def format_utc_offset(dt_or_delta: datetime | timedelta | None) -> str:
     """Format a UTC offset (from a ``datetime`` or ``timedelta``) as ``±HH:MM``."""
@@ -427,18 +412,7 @@ def resolve_timezone(
     fallback_offset_hours: float = -7.0,
     explicit_label: str | None = None,
 ) -> tuple[str, tzinfo, str]:
-    """Resolve an IANA timezone name or fixed UTC offset into ``(name, tzinfo, label)``.
-
-    Handles three input styles cleanly:
-      1. Numeric hours (e.g., ``-7``, ``-6.5``)
-      2. Fixed-offset strings (e.g., ``"-07:00"``, ``"UTC-7"``, ``"+05:30"``)
-      3. IANA timezone names (e.g., ``"America/Phoenix"``, ``"America/Denver"``)
-
-    On Windows machines without ``tzdata`` installed, falls back cleanly for
-    fixed-offset zones like ``America/Phoenix`` (UTC-7) and warns before using
-    ``fallback_offset_hours`` for DST-observing zones.
-    """
-    # 1. Numeric UTC offset (e.g., -7)
+    """Resolve an IANA timezone name or fixed UTC offset into ``(name, tzinfo, label)``."""
     if isinstance(tz_spec, (int, float)) and not isinstance(tz_spec, bool):
         delta = timedelta(hours=float(tz_spec))
         tz_obj: tzinfo = timezone(delta)
@@ -450,7 +424,6 @@ def resolve_timezone(
     if not raw:
         raise ValueError("trip.timezone cannot be empty.")
 
-    # 2. Fixed-offset string (e.g., "-07:00", "UTC-7", "+02:00")
     m = FIXED_OFFSET_RE.match(raw)
     if m:
         sign_ch, hrs_s, mins_s = m.groups()
@@ -465,7 +438,6 @@ def resolve_timezone(
         label = explicit_label or f"UTC{off_str}"
         return raw, tz_obj, label
 
-    # 3. IANA timezone name via stdlib zoneinfo
     try:
         tz_obj = ZoneInfo(raw)
         derived = datetime.now(tz_obj).tzname() or "Local"
@@ -489,9 +461,6 @@ def resolve_timezone(
             file=sys.stderr,
         )
         return raw, timezone(delta), (explicit_label or f"UTC{off_str}")
-
-
-FREEFORM_DICT_KEYS: frozenset[str] = frozenset({"story_units.manual_splits"})
 
 
 def _deep_merge_config(
@@ -544,133 +513,6 @@ def _optional_path(val: Any) -> Path | None:
     return Path(s) if s is not None else None
 
 
-def _strip_inline_yaml_comment(raw: str) -> str:
-    """Strip an unquoted trailing ``# comment`` from a YAML value string."""
-    in_single = False
-    in_double = False
-    escaped = False
-    for idx, ch in enumerate(raw):
-        if escaped:
-            escaped = False
-            continue
-        if ch == "\\" and in_double:
-            escaped = True
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-        elif ch == "#" and not in_single and not in_double:
-            if idx == 0 or raw[idx - 1].isspace():
-                return raw[:idx].rstrip()
-    return raw.strip()
-
-
-def _parse_yaml_scalar(raw: str) -> Any:
-    """Parse a YAML scalar value (str, int, float, bool, None, or inline list)."""
-    val = _strip_inline_yaml_comment(raw).strip()
-    if not val or val.lower() in {"null", "~"}:
-        return None
-    if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
-        inner = val[1:-1]
-        if val[0] == '"':
-            return inner.replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\")
-        return inner.replace("''", "'")
-    if val == "{}":
-        return {}
-    if val.startswith("[") and val.endswith("]"):
-        inner = val[1:-1].strip()
-        if not inner:
-            return []
-        return [_parse_yaml_scalar(part) for part in inner.split(",") if part.strip()]
-    low = val.lower()
-    if low == "true":
-        return True
-    if low == "false":
-        return False
-    if re.fullmatch(r"[+-]?\d+", val):
-        return int(val)
-    if re.fullmatch(r"[+-]?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?", val):
-        return float(val)
-    return val
-
-
-def _parse_yaml_fallback(yaml_text: str) -> dict[str, Any]:
-    """Pure-Python fallback parser for cairn-log's section-based ``config.yml``.
-
-    Supports nested mappings, block lists, inline lists, empty ``{}`` dicts,
-    comments, quoted strings, booleans, ints, floats, and ``null`` so
-    ``config.py`` works cleanly even before ``pip install PyYAML``.
-    """
-    lines: list[tuple[int, str]] = []
-    for raw_line in yaml_text.splitlines():
-        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
-            continue
-        indent = len(raw_line) - len(raw_line.lstrip(" "))
-        lines.append((indent, raw_line.strip()))
-
-    root: dict[str, Any] = {}
-    stack: list[tuple[int, Any]] = [(-1, root)]
-
-    for idx, (indent, stripped) in enumerate(lines):
-        is_list_item = stripped.startswith("- ") or stripped == "-"
-        while len(stack) > 1:
-            top_indent, top_obj = stack[-1]
-            if isinstance(top_obj, list) and is_list_item and indent >= top_indent:
-                break
-            if indent <= top_indent:
-                stack.pop()
-            else:
-                break
-
-        parent = stack[-1][1]
-
-        if is_list_item:
-            if not isinstance(parent, list):
-                raise ValueError(f"Unexpected YAML list item without parent key: {stripped}")
-            item_raw = stripped[2:] if stripped.startswith("- ") else ""
-            parent.append(_parse_yaml_scalar(item_raw))
-            continue
-
-        if ":" not in stripped:
-            raise ValueError(f"Invalid YAML line in config file: {stripped}")
-
-        key_part, _, val_part = stripped.partition(":")
-        raw_key = key_part.strip()
-        if len(raw_key) >= 2 and (
-            (raw_key[0] == '"' and raw_key[-1] == '"')
-            or (raw_key[0] == "'" and raw_key[-1] == "'")
-        ):
-            key = raw_key[1:-1]
-        else:
-            key = raw_key
-
-        val_clean = _strip_inline_yaml_comment(val_part).strip()
-        if not isinstance(parent, dict):
-            raise ValueError(f"YAML key '{key}' cannot appear directly inside a list.")
-
-        if not val_clean:
-            if idx + 1 < len(lines):
-                next_indent, next_stripped = lines[idx + 1]
-                next_is_list = next_stripped.startswith("- ") or next_stripped == "-"
-                if next_is_list and next_indent >= indent:
-                    new_list: list[Any] = []
-                    parent[key] = new_list
-                    stack.append((indent, new_list))
-                elif next_indent > indent:
-                    new_dict: dict[str, Any] = {}
-                    parent[key] = new_dict
-                    stack.append((indent, new_dict))
-                else:
-                    parent[key] = None
-            else:
-                parent[key] = None
-        else:
-            parent[key] = _parse_yaml_scalar(val_clean)
-
-    return root
-
-
 def _normalize_manual_splits(raw: Any) -> dict[str, list[str]]:
     """Validate and normalize ``story_units.manual_splits`` into ``{day_key: [filenames]}``."""
     if raw is None:
@@ -692,51 +534,327 @@ def _normalize_manual_splits(raw: Any) -> dict[str, list[str]]:
     return out
 
 
-# =============================================================================
-# Public Loader Entry Point
-# =============================================================================
+def list_trip_dirs(trips_dir: Path) -> list[Path]:
+    """Return sorted non-hidden trip directories inside ``trips_dir``."""
+    if not trips_dir.is_dir():
+        return []
+    return sorted(
+        p for p in trips_dir.iterdir()
+        if p.is_dir() and not p.name.startswith(".")
+    )
 
-def load_config(config_path: Path | str | None = None) -> CairnConfig:
-    """Load, merge, and validate ``cairn-log`` settings from ``config.yml``.
 
-    Args:
-        config_path: Optional path to a YAML configuration file. When ``None``,
-            looks for ``config.yml`` in the current working directory (and next
-            to ``config.py``), falling back cleanly to built-in defaults if no
-            file exists. If an explicit path is supplied and missing, raises
-            ``FileNotFoundError``.
+def resolve_trip_workspace(
+    trip_spec: str | Path | None,
+    trips_dir: Path,
+    allow_auto_select: bool = True,
+) -> tuple[Path | None, bool]:
+    """Resolve ``--trip`` (slug under ``trips/`` OR full/NAS path) or auto-select a sole trip."""
+    if trip_spec is not None:
+        spec_str = str(trip_spec).strip()
+        if not spec_str:
+            return None, False
 
-    Returns:
-        Validated ``CairnConfig`` dataclass.
-    """
-    resolved_path: Path | None = None
+        direct = Path(spec_str).expanduser()
+        if direct.is_dir():
+            return direct, False
+
+        under_trips = trips_dir / spec_str
+        if under_trips.is_dir():
+            return under_trips, False
+
+        avail = [p.name for p in list_trip_dirs(trips_dir)]
+        avail_hint = f"\nAvailable trips in '{trips_dir}': {', '.join(avail)}" if avail else (
+            f"\nNo trips found in '{trips_dir}'. Create one with: python cairn.py init {spec_str}"
+        )
+        raise FileNotFoundError(
+            f"Trip workspace not found: '{spec_str}' "
+            f"(checked direct path '{direct}' and '{under_trips}').{avail_hint}"
+        )
+
+    if not allow_auto_select:
+        return None, False
+
+    trip_dirs = list_trip_dirs(trips_dir)
+    if len(trip_dirs) == 1:
+        return trip_dirs[0], True
+    if len(trip_dirs) > 1:
+        names = ", ".join(p.name for p in trip_dirs)
+        raise ValueError(
+            f"Multiple trip workspaces found in '{trips_dir}': {names}\n"
+            "Specify which trip to target with --trip <slug> (or --trip <full/path>)."
+        )
+    return None, False
+
+
+def _find_trip_config_file(trip_root: Path) -> Path | None:
+    """Locate ``trip.yml``, ``trip.yaml``, or a legacy ``config.yml`` inside ``trip_root``."""
+    for name in ("trip.yml", "trip.yaml", "config.yml"):
+        cand = trip_root / name
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _resolve_trip_relative_path(raw_val: Any, trip_root: Path, default_path: Path) -> Path:
+    """Resolve an optional path from ``trip.yml`` relative to ``trip_root``."""
+    s = _optional_str(raw_val)
+    if s is None:
+        return default_path
+    p = Path(s).expanduser()
+    return p if p.is_absolute() else (trip_root / p)
+
+
+def _discover_trip_photos_source(trip_root: Path) -> Path:
+    """Locate ``sources.yml``/``sources.yaml`` or ``photos/`` inside ``trip_root``."""
+    for name in ("sources.yml", "sources.yaml"):
+        cand = trip_root / name
+        if cand.is_file():
+            return cand
+    photos_sub = trip_root / "photos"
+    if photos_sub.is_dir():
+        return photos_sub
+    return trip_root / "sources.yml"
+
+
+def _resolve_effective_timeline_path(
+    explicit_timeline: Path | None,
+    trip_root: Path | None,
+    shared_timeline: Path | None,
+) -> Path | None:
+    """Resolve active Google Timeline JSON path across trip, shared, and legacy locations."""
+    if explicit_timeline is not None:
+        return explicit_timeline
+    if trip_root is not None:
+        local_tl = trip_root / "Timeline.json"
+        if local_tl.is_file():
+            return local_tl
+    if shared_timeline is not None and shared_timeline.is_file():
+        return shared_timeline
+    legacy_tl = Path("data/Timeline.json")
+    if legacy_tl.is_file():
+        return legacy_tl
+    return shared_timeline
+
+
+def config_to_serializable_dict(cfg: CairnConfig) -> dict[str, Any]:
+    """Convert a resolved ``CairnConfig`` into a clean, secret-free YAML-ready dictionary."""
+    def _p(path_val: Path | None) -> str | None:
+        return path_val.as_posix() if path_val is not None else None
+
+    return {
+        "cairn_log_version": __version__,
+        "resolved_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "trip_root": _p(cfg.trip_root),
+        "trip": {
+            "timezone": cfg.trip.timezone_name,
+            "timezone_fallback_offset_hours": cfg.trip.timezone_fallback_offset_hours,
+            "timezone_label": cfg.trip.tz_label,
+            "default_days": list(cfg.trip.default_days) if cfg.trip.default_days is not None else None,
+        },
+        "paths": {
+            "trips_dir": _p(cfg.paths.trips_dir),
+            "shared_timeline_json": _p(cfg.paths.shared_timeline_json),
+            "gpx_dir": _p(cfg.paths.gpx_dir),
+            "photos_dir": _p(cfg.paths.photos_dir),
+            "descriptions_dir": _p(cfg.paths.descriptions_dir),
+            "waypoints_csv": _p(cfg.paths.waypoints_csv),
+            "timeline_json": _p(cfg.paths.timeline_json),
+            "output_dir": _p(cfg.paths.output_dir),
+            "review_subdir": cfg.paths.review_subdir,
+            "bundles_subdir": cfg.paths.bundles_subdir,
+            "output_xlsx": _p(cfg.paths.output_xlsx),
+            "credentials_path": _p(cfg.paths.credentials_path),
+            "token_path": _p(cfg.paths.token_path),
+            "ors_api_key_path": _p(cfg.paths.ors_api_key_path),
+            "exiftool_path": _p(cfg.paths.exiftool_path),
+        },
+        "media": {
+            "image_exts": sorted(cfg.media.image_exts),
+            "video_exts": sorted(cfg.media.video_exts),
+        },
+        "telemetry": {
+            "ele_smooth_window": cfg.telemetry.ele_smooth_window,
+            "ele_deadband_ft": cfg.telemetry.ele_deadband_ft,
+            "off_site_threshold_mi": cfg.telemetry.off_site_threshold_mi,
+            "moving_min_speed_mph": cfg.telemetry.moving_min_speed_mph,
+            "max_moving_gap_sec": cfg.telemetry.max_moving_gap_sec,
+            "min_grade_step_ft": cfg.telemetry.min_grade_step_ft,
+            "max_abs_grade_pct": cfg.telemetry.max_abs_grade_pct,
+        },
+        "story_units": {
+            "max_items_per_unit": cfg.story_units.max_items_per_unit,
+            "min_unit_size": cfg.story_units.min_unit_size,
+            "large_gap_min_unit_size": cfg.story_units.large_gap_min_unit_size,
+            "large_gap_min": cfg.story_units.large_gap_min,
+            "large_gap_mi": cfg.story_units.large_gap_mi,
+            "unit_base_cost": cfg.story_units.unit_base_cost,
+            "phase_change_bonus": cfg.story_units.phase_change_bonus,
+            "large_gap_bonus": cfg.story_units.large_gap_bonus,
+            "manual_splits": {k: list(v) for k, v in cfg.story_units.manual_splits.items()},
+        },
+        "contact_sheet": {
+            "enabled": cfg.contact_sheet.enabled,
+            "cols": cfg.contact_sheet.cols,
+            "cell_img_w": cfg.contact_sheet.cell_img_w,
+            "cell_img_h": cfg.contact_sheet.cell_img_h,
+            "jpeg_quality": cfg.contact_sheet.jpeg_quality,
+        },
+        "maps": {
+            "output_subdir": cfg.maps.output_subdir,
+            "archive_source_gpx": cfg.maps.archive_source_gpx,
+            "sync_units_from_output": cfg.maps.sync_units_from_output,
+            "basemap": cfg.maps.basemap,
+            "show_gnis_features": cfg.maps.show_gnis_features,
+            "contour_source": cfg.maps.contour_source,
+            "contour_mode": cfg.maps.contour_mode,
+            "contour_label_spacing_px": cfg.maps.contour_label_spacing_px,
+            "contour_max_labels": cfg.maps.contour_max_labels,
+            "contour_color": cfg.maps.contour_color,
+            "contour_casing": cfg.maps.contour_casing,
+            "contour_casing_opacity": cfg.maps.contour_casing_opacity,
+            "contour_opacity": cfg.maps.contour_opacity,
+            "contour_max_density": cfg.maps.contour_max_density,
+            "tile_cache_dir": _p(cfg.maps.tile_cache_dir),
+            "include_day_overview": cfg.maps.include_day_overview,
+            "include_elevation_profile": cfg.maps.include_elevation_profile,
+            "use_descriptions": cfg.maps.use_descriptions,
+            "parse_caption_directions": cfg.maps.parse_caption_directions,
+            "include_gps_status_pins": cfg.maps.include_gps_status_pins,
+            "min_unit_span_mi": cfg.maps.min_unit_span_mi,
+            "pin_cluster_px": cfg.maps.pin_cluster_px,
+            "width_px": cfg.maps.width_px,
+            "height_px": cfg.maps.height_px,
+            "dpi": cfg.maps.dpi,
+            "jpeg_quality": cfg.maps.jpeg_quality,
+            "track_context_color": cfg.maps.track_context_color,
+            "track_highlight_color": cfg.maps.track_highlight_color,
+            "pin_photo_color": cfg.maps.pin_photo_color,
+            "pin_video_color": cfg.maps.pin_video_color,
+            "wedge_color": cfg.maps.wedge_color,
+        },
+        "annotated_gpx": {
+            "enabled": cfg.annotated_gpx.enabled,
+            "include_full_day_track": cfg.annotated_gpx.include_full_day_track,
+            "include_unit_tracks": cfg.annotated_gpx.include_unit_tracks,
+            "include_unit_waypoints": cfg.annotated_gpx.include_unit_waypoints,
+            "combine_trip_file": cfg.annotated_gpx.combine_trip_file,
+        },
+        "photo_gpx": {
+            "mode": cfg.photo_gpx.mode,
+            "profile": cfg.photo_gpx.profile,
+            "elevation_source": cfg.photo_gpx.elevation_source,
+            "output_dir": _p(cfg.photo_gpx.output_dir),
+            "cache_dir": _p(cfg.photo_gpx.cache_dir),
+            "stop_radius_ft": cfg.photo_gpx.stop_radius_ft,
+            "min_dwell_sec": cfg.photo_gpx.min_dwell_sec,
+            "teleport_speed_mph": cfg.photo_gpx.teleport_speed_mph,
+            "drive_speed_threshold_mph": cfg.photo_gpx.drive_speed_threshold_mph,
+            "drive_dist_threshold_mi": cfg.photo_gpx.drive_dist_threshold_mi,
+            "max_detour_ratio": cfg.photo_gpx.max_detour_ratio,
+            "snap_radius_hike_m": cfg.photo_gpx.snap_radius_hike_m,
+            "snap_radius_drive_m": cfg.photo_gpx.snap_radius_drive_m,
+            "include_gps_status_photos": cfg.photo_gpx.include_gps_status_photos,
+            "include_stop_waypoints": cfg.photo_gpx.include_stop_waypoints,
+            "timeline_max_accuracy_m": cfg.photo_gpx.timeline_max_accuracy_m,
+            "timeline_include_raw_signals": cfg.photo_gpx.timeline_include_raw_signals,
+            "timeline_photo_priority_sec": cfg.photo_gpx.timeline_photo_priority_sec,
+            "timeline_use_activity_profiles": cfg.photo_gpx.timeline_use_activity_profiles,
+            "timeline_allow_photo_free_days": cfg.photo_gpx.timeline_allow_photo_free_days,
+            "timeline_clip_to_photos_min": cfg.photo_gpx.timeline_clip_to_photos_min,
+        },
+        "google_drive": {
+            "default_sheet_title": cfg.google_drive.default_sheet_title,
+            "default_drive_folder": cfg.google_drive.default_drive_folder,
+        },
+        "tagging": {
+            "sync_to_review": cfg.tagging.sync_to_review,
+            "google_photos_warn_chars": cfg.tagging.google_photos_warn_chars,
+            "iptc_max_bytes": cfg.tagging.iptc_max_bytes,
+            "instagram_story_max_chars": cfg.tagging.instagram_story_max_chars,
+        },
+        "alignment": {
+            "outlier_threshold_ft": cfg.alignment.outlier_threshold_ft,
+            "gpx_gap_warn_min": cfg.alignment.gpx_gap_warn_min,
+            "max_outliers_per_track": cfg.alignment.max_outliers_per_track,
+        },
+    }
+
+
+def save_resolved_config(cfg: CairnConfig, command_name: str | None = None) -> Path:
+    """Save an archival snapshot of the effective configuration to ``<output_dir>/_resolved_config.yml``."""
+    out_path = cfg.paths.output_dir / "_resolved_config.yml"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    header = [
+        "# =============================================================================",
+        "# cairn-log :: Auto-Saved Resolved Configuration Snapshot",
+        "# =============================================================================",
+        "# Captures the exact effective settings (global config.yml + trip.yml + CLI)",
+        "# used to generate outputs in this folder so archived trips on a NAS drive",
+        "# remain reproducible years later even if global config.yml defaults evolve.",
+        f"# Last updated by command: {command_name or 'cairn'}",
+        "# =============================================================================",
+        "",
+    ]
+    yaml_body = dump_yaml_text(config_to_serializable_dict(cfg))
+    out_path.write_text("\n".join(header) + yaml_body, encoding="utf-8")
+    return out_path
+
+
+def load_config(
+    config_path: Path | str | None = None,
+    trip: str | Path | None = None,
+    allow_auto_trip: bool = True,
+) -> CairnConfig:
+    """Load, layer (global ``config.yml`` + per-trip ``trip.yml``), and validate ``CairnConfig``."""
+    resolved_global: Path | None = None
     if config_path is not None:
         candidate = Path(config_path)
         if not candidate.is_file():
             raise FileNotFoundError(f"Configuration file not found: {candidate.resolve()}")
-        resolved_path = candidate
+        resolved_global = candidate
     else:
-        for cand in (DEFAULT_CONFIG_PATH, Path(__file__).resolve().parent / DEFAULT_CONFIG_PATH.name):
+        repo_root_cfg = Path(__file__).resolve().parents[2] / DEFAULT_CONFIG_PATH.name
+        for cand in (DEFAULT_CONFIG_PATH, repo_root_cfg):
             if cand.is_file():
-                resolved_path = cand
+                resolved_global = cand
                 break
 
-    raw_overrides: dict[str, Any] = {}
-    if resolved_path is not None:
-        raw_text = resolved_path.read_text(encoding="utf-8-sig")
-        loaded = yaml.safe_load(raw_text) if YAML_AVAILABLE else _parse_yaml_fallback(raw_text)
+    global_overrides: dict[str, Any] = {}
+    if resolved_global is not None:
+        loaded = load_yaml_file(resolved_global)
         if loaded is not None:
             if not isinstance(loaded, dict):
-                raise ValueError(f"{resolved_path}: Root YAML structure must be a mapping (key: value).")
-            raw_overrides = loaded
+                raise ValueError(f"{resolved_global}: Root YAML structure must be a mapping.")
+            global_overrides = loaded
 
-    merged = _deep_merge_config(DEFAULT_CONFIG, raw_overrides)
+    merged = _deep_merge_config(DEFAULT_CONFIG, global_overrides)
+    trips_dir = Path(str(merged["paths"]["trips_dir"]))
 
-    # --- Validate & construct typed sections ---
+    effective_auto_trip = allow_auto_trip and (config_path is None)
+    trip_root, auto_selected = resolve_trip_workspace(
+        trip_spec=trip,
+        trips_dir=trips_dir,
+        allow_auto_select=effective_auto_trip,
+    )
+
+    trip_config_path: Path | None = None
+    trip_overrides: dict[str, Any] = {}
+    if trip_root is not None:
+        trip_config_path = _find_trip_config_file(trip_root)
+        if trip_config_path is not None:
+            loaded_trip = load_yaml_file(trip_config_path)
+            if loaded_trip is not None:
+                if not isinstance(loaded_trip, dict):
+                    raise ValueError(f"{trip_config_path}: Root YAML structure must be a mapping.")
+                trip_overrides = loaded_trip
+                merged = _deep_merge_config(merged, trip_overrides)
+
     t_sec = merged["trip"]
+    fb_offset = float(t_sec["timezone_fallback_offset_hours"])
     tz_name, tz_obj, tz_label = resolve_timezone(
         t_sec["timezone"],
-        fallback_offset_hours=float(t_sec["timezone_fallback_offset_hours"]),
+        fallback_offset_hours=fb_offset,
         explicit_label=_optional_str(t_sec.get("timezone_label")),
     )
     raw_days = t_sec.get("default_days")
@@ -752,18 +870,59 @@ def load_config(config_path: Path | str | None = None) -> CairnConfig:
         tz=tz_obj,
         tz_label=tz_label,
         default_days=default_days,
+        timezone_fallback_offset_hours=fb_offset,
     )
 
     p_sec = merged["paths"]
+    trip_path_overrides = trip_overrides.get("paths") if isinstance(trip_overrides.get("paths"), dict) else {}
+    shared_tl_path = _optional_path(p_sec.get("shared_timeline_json"))
+
+    if trip_root is not None:
+        gpx_dir = _resolve_trip_relative_path(trip_path_overrides.get("gpx_dir"), trip_root, trip_root / "gpx")
+        photos_dir = _resolve_trip_relative_path(
+            trip_path_overrides.get("photos_dir"), trip_root, _discover_trip_photos_source(trip_root)
+        )
+        descriptions_dir = _resolve_trip_relative_path(
+            trip_path_overrides.get("descriptions_dir"), trip_root, trip_root / "descriptions"
+        )
+        waypoints_csv = _resolve_trip_relative_path(
+            trip_path_overrides.get("waypoints_csv"), trip_root, trip_root / "waypoints.csv"
+        )
+        output_dir = _resolve_trip_relative_path(
+            trip_path_overrides.get("output_dir"), trip_root, trip_root / "output"
+        )
+        output_xlsx = _resolve_trip_relative_path(
+            trip_path_overrides.get("output_xlsx"), trip_root, output_dir / "gpx_tracks.xlsx"
+        )
+        explicit_tl = (
+            _resolve_trip_relative_path(trip_path_overrides.get("timeline_json"), trip_root, trip_root / "Timeline.json")
+            if trip_path_overrides.get("timeline_json") is not None
+            else _optional_path(p_sec.get("timeline_json"))
+        )
+        timeline_json = _resolve_effective_timeline_path(explicit_tl, trip_root, shared_tl_path)
+    else:
+        gpx_dir = Path(str(p_sec["gpx_dir"]))
+        photos_dir = Path(str(p_sec["photos_dir"]))
+        descriptions_dir = Path(str(p_sec["descriptions_dir"]))
+        waypoints_csv = Path(str(p_sec["waypoints_csv"]))
+        output_dir = Path(str(p_sec["output_dir"]))
+        output_xlsx = Path(str(p_sec["output_xlsx"]))
+        timeline_json = _resolve_effective_timeline_path(
+            _optional_path(p_sec.get("timeline_json")), None, shared_tl_path
+        )
+
     paths_cfg = PathsConfig(
-        gpx_dir=Path(str(p_sec["gpx_dir"])),
-        photos_dir=Path(str(p_sec["photos_dir"])),
-        descriptions_dir=Path(str(p_sec["descriptions_dir"])),
-        waypoints_csv=Path(str(p_sec["waypoints_csv"])),
-        timeline_json=_optional_path(p_sec.get("timeline_json")),
-        output_dir=Path(str(p_sec["output_dir"])),
+        trips_dir=trips_dir,
+        shared_timeline_json=shared_tl_path,
+        gpx_dir=gpx_dir,
+        photos_dir=photos_dir,
+        descriptions_dir=descriptions_dir,
+        waypoints_csv=waypoints_csv,
+        timeline_json=timeline_json,
+        output_dir=output_dir,
         review_subdir=str(p_sec["review_subdir"] or "").strip(),
-        output_xlsx=Path(str(p_sec["output_xlsx"])),
+        bundles_subdir=str(p_sec["bundles_subdir"] or "_bundles").strip(),
+        output_xlsx=output_xlsx,
         credentials_path=Path(str(p_sec["credentials_path"])),
         token_path=Path(str(p_sec["token_path"])),
         ors_api_key_path=_optional_path(p_sec.get("ors_api_key_path")),
@@ -948,11 +1107,20 @@ def load_config(config_path: Path | str | None = None) -> CairnConfig:
         raise ValueError("photo_gpx.timeline_photo_priority_sec must be >= 0.")
     if pg_tl_clip is not None and pg_tl_clip < 0.0:
         raise ValueError("photo_gpx.timeline_clip_to_photos_min must be >= 0 or null.")
+
+    raw_pg_out = _optional_path(pg_sec.get("output_dir"))
+    if raw_pg_out is None:
+        pg_out_dir = paths_cfg.gpx_dir
+    elif trip_root is not None and not raw_pg_out.is_absolute():
+        pg_out_dir = trip_root / raw_pg_out
+    else:
+        pg_out_dir = raw_pg_out
+
     photo_gpx_cfg = PhotoGpxConfig(
         mode=pg_mode,
         profile=pg_profile,
         elevation_source=pg_ele,
-        output_dir=Path(str(pg_sec["output_dir"])),
+        output_dir=pg_out_dir,
         cache_dir=Path(str(pg_sec["cache_dir"])),
         stop_radius_ft=pg_stop_r,
         min_dwell_sec=pg_dwell,
@@ -994,7 +1162,10 @@ def load_config(config_path: Path | str | None = None) -> CairnConfig:
     )
 
     return CairnConfig(
-        source_path=resolved_path,
+        source_path=resolved_global,
+        trip_root=trip_root,
+        trip_config_path=trip_config_path,
+        trip_auto_selected=auto_selected,
         trip=trip_cfg,
         paths=paths_cfg,
         media=media_cfg,

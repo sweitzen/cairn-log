@@ -1,58 +1,9 @@
-r"""
+"""
 cairn-log :: Unified Non-Destructive Media Source Discovery
 ===========================================================
 
-Purpose
--------
-Provides a single, shared media-discovery layer used across all ``cairn-log``
-photo-reading scripts:
-
-- ``check_alignment.py``
-- ``export_units.py`` (and transitively ``export_maps.py``)
-- ``photos_to_gpx.py``
-
-Allows ``data/photos/`` to house a single lightweight **``sources.yml``**
-pointer file listing your existing master photo directories on disk—eliminating
-multi-gigabyte duplicate photo copies—while staying 100% backward-compatible
-with the legacy layout where photo folders live directly inside ``data/photos/``.
-
-Strictly Read-Only
-------------------
-This module never moves, renames, tags, or modifies any file inside listed
-photo directories. Every downstream script only reads EXIF metadata or copies
-selected story units into disposable ``output/`` subfolders.
-
-``data/photos/sources.yml`` Schema
-----------------------------------
-Minimal example::
-
-    directories:
-      - C:\Users\scott\Pictures\Personal\Android\2026\2026-11-22
-      - C:\Users\scott\Pictures\Personal\Android\2026\2026-11-23
-
-Full example with optional global/per-directory knobs::
-
-    recursive: false
-    exclude_dirs:
-      - Edited
-      - RAW
-      - Rejects
-      - Trash
-    date_range:
-      - "2026-11-22"
-      - "2026-11-29"
-    directories:
-      - C:\Users\scott\Pictures\Personal\Android\2026\2026-11-22
-      - path: C:\Users\scott\Pictures\Personal\Camera\2026
-        recursive: true
-        exclude_dirs: ["RAW", "Rejects"]
-        label: "Mirrorless"
-
-Windows Path Note
------------------
-In YAML, double-quoted strings like ``"C:\Users\..."`` treat ``\U`` as a
-Unicode escape and fail to parse. Always use **unquoted paths**, **single
-quotes** (``'C:\Users\...'``), or **forward slashes** (``C:/Users/...``).
+Provides a single, strictly read-only media discovery layer used across
+``check``, ``units``, ``maps``, and ``synth``.
 """
 
 from __future__ import annotations
@@ -63,31 +14,20 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from config import CairnConfig, _parse_yaml_scalar, _strip_inline_yaml_comment
+from cairn_log.core.geo import extract_date_str
+from cairn_log.core.yaml_io import load_yaml_file
 
-try:
-    import yaml
+if TYPE_CHECKING:
+    from cairn_log.config import CairnConfig
 
-    YAML_AVAILABLE = True
-except ImportError:
-    YAML_AVAILABLE = False
-
-
-# =============================================================================
-# Constants
-# =============================================================================
 
 DEFAULT_SOURCES_FILENAMES: tuple[str, ...] = ("sources.yml", "sources.yaml")
 IGNORED_OS_FILES: frozenset[str] = frozenset({"thumbs.db", "desktop.ini", ".ds_store"})
 DEFAULT_EXCLUDE_DIR_NAMES: frozenset[str] = frozenset({".git", ".thumbnails", "@eadir", "__pycache__"})
 ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 
-
-# =============================================================================
-# Data Models
-# =============================================================================
 
 @dataclass(frozen=True)
 class SourceDirSpec:
@@ -103,12 +43,12 @@ class SourceDirSpec:
 class PhotoSourcePlan:
     """Resolved media source plan from ``sources.yml`` or legacy local folder scan."""
 
-    mode: str                                           # "sources_yml" or "local_dir"
-    manifest_path: Path | None                          # Path to sources.yml when mode == "sources_yml"
-    root_path: Path                                     # Configured paths.photos_dir
-    directories: tuple[SourceDirSpec, ...]              # Validated directories to scan
-    date_range: tuple[str | None, str | None] | None    # Optional inclusive (start_iso, end_iso)
-    duplicate_dirs_skipped: tuple[str, ...] = ()        # Duplicate directory entries collapsed
+    mode: str
+    manifest_path: Path | None
+    root_path: Path
+    directories: tuple[SourceDirSpec, ...]
+    date_range: tuple[str | None, str | None] | None
+    duplicate_dirs_skipped: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -116,9 +56,9 @@ class DiscoveredFile:
     """One non-destructively discovered media file with folder provenance."""
 
     path: Path
-    source_dir: Path                # Configured top-level directory this file came from
-    parent_folder_name: str         # Immediate parent folder name
-    folder_date: str | None         # Validated YYYY-MM-DD if parent_folder_name encodes a date
+    source_dir: Path
+    parent_folder_name: str
+    folder_date: str | None
 
 
 @dataclass
@@ -131,23 +71,6 @@ class MediaScanResult:
     other_exts_by_dir: dict[str, Counter[str]] = field(default_factory=dict)
     skipped_subdirs: list[str] = field(default_factory=list)
     duplicate_files_skipped: int = 0
-
-
-# =============================================================================
-# Date, Path & Collision Helpers
-# =============================================================================
-
-def extract_date_from_name(name: str) -> str | None:
-    """Extract a validated ``YYYY-MM-DD`` calendar date from a folder or filename, if present."""
-    m = re.search(r"(20\d{2})[-_]?(\d{2})[-_]?(\d{2})", name)
-    if not m:
-        return None
-    y, mo, d = m.groups()
-    try:
-        datetime(int(y), int(mo), int(d))
-        return f"{y}-{mo}-{d}"
-    except ValueError:
-        return None
 
 
 def _normalize_iso_date(val: Any, field_name: str) -> str | None:
@@ -230,7 +153,7 @@ def _expand_source_path(raw_path: str, base_dir: Path) -> Path:
 
 
 def _normalize_exclude_dirs(raw: Any) -> frozenset[str]:
-    """Normalize an exclude_dirs list into lowercased folder names."""
+    """Normalize an ``exclude_dirs`` list into lowercased folder names."""
     if raw is None:
         return frozenset()
     if isinstance(raw, str):
@@ -245,12 +168,7 @@ def _normalize_exclude_dirs(raw: Any) -> frozenset[str]:
 def find_filename_collisions(
     items_by_date: dict[str, list[dict]],
 ) -> dict[str, list[tuple[str, list[Path]]]]:
-    """Detect distinct source files sharing the same filename (case-insensitive) on the same date.
-
-    Returns:
-        Mapping ``date_str -> [(display_filename, [path1, path2, ...]), ...]``
-        containing only dates with at least one collision.
-    """
+    """Detect distinct source files sharing the same filename (case-insensitive) on the same date."""
     collisions: dict[str, list[tuple[str, list[Path]]]] = {}
     for date_str, items in sorted(items_by_date.items()):
         by_low: dict[str, list[Path]] = defaultdict(list)
@@ -266,7 +184,6 @@ def find_filename_collisions(
 
         day_dups: list[tuple[str, list[Path]]] = []
         for low, paths in sorted(by_low.items()):
-            # Only flag if at least two distinct resolved paths share the filename
             uniq_keys = {_canonical_path_key(p) for p in paths}
             if len(uniq_keys) > 1:
                 day_dups.append((display_name[low], paths))
@@ -290,150 +207,30 @@ def format_source_summary(scan: MediaScanResult) -> str:
     return f"local directory {plan.root_path} ({len(plan.directories)} folder(s), {n_files} media file(s))"
 
 
-# =============================================================================
-# YAML Manifest Parsing (PyYAML + Pure-Python Fallback)
-# =============================================================================
-
-def _parse_sources_yaml_fallback(yaml_text: str) -> dict[str, Any]:
-    """Pure-Python fallback parser for ``sources.yml`` when PyYAML is not installed.
-
-    Supports top-level scalars, simple block lists (``exclude_dirs``, ``date_range``),
-    and ``directories`` containing plain path strings or nested mappings
-    (``- path: ...``, ``recursive: ...``, ``exclude_dirs: ...``, ``label: ...``).
-    """
-    root: dict[str, Any] = {}
-    current_key: str | None = None
-    current_dict_item: dict[str, Any] | None = None
-    nested_list_key: str | None = None
-
-    for raw_line in yaml_text.splitlines():
-        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
-            continue
-        indent = len(raw_line) - len(raw_line.lstrip(" "))
-        stripped = raw_line.strip()
-
-        if indent == 0 and not stripped.startswith("-"):
-            current_dict_item = None
-            nested_list_key = None
-            if ":" not in stripped:
-                raise ValueError(f"Invalid YAML line in sources.yml: {raw_line}")
-            k, _, v = stripped.partition(":")
-            key = k.strip()
-            val_clean = _strip_inline_yaml_comment(v).strip()
-            if not val_clean:
-                root[key] = []
-                current_key = key
-            else:
-                root[key] = _parse_yaml_scalar(val_clean)
-                current_key = None
-            continue
-
-        if current_key is None:
-            raise ValueError(f"Unexpected indented line in sources.yml: {raw_line}")
-
-        # List item under current_key (or nested list inside a directory mapping)
-        if stripped.startswith("- ") or stripped == "-":
-            item_body = stripped[2:].strip() if stripped.startswith("- ") else ""
-            if current_dict_item is not None and nested_list_key is not None and indent >= 4:
-                current_dict_item[nested_list_key].append(_parse_yaml_scalar(item_body))
-                continue
-
-            current_dict_item = None
-            nested_list_key = None
-
-            # Check if this list item starts a mapping (e.g., "- path: C:\Photos")
-            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*:(?:\s|$)", item_body):
-                mk, _, mv = item_body.partition(":")
-                mk = mk.strip()
-                mv_clean = _strip_inline_yaml_comment(mv).strip()
-                entry: dict[str, Any] = {}
-                if not mv_clean:
-                    entry[mk] = []
-                    nested_list_key = mk
-                else:
-                    entry[mk] = _parse_yaml_scalar(mv_clean)
-                root[current_key].append(entry)
-                current_dict_item = entry
-            else:
-                root[current_key].append(_parse_yaml_scalar(item_body))
-            continue
-
-        # Additional key: value inside a mapping item under directories
-        if current_dict_item is not None and ":" in stripped:
-            mk, _, mv = stripped.partition(":")
-            mk = mk.strip()
-            mv_clean = _strip_inline_yaml_comment(mv).strip()
-            if not mv_clean:
-                current_dict_item[mk] = []
-                nested_list_key = mk
-            else:
-                current_dict_item[mk] = _parse_yaml_scalar(mv_clean)
-                nested_list_key = None
-            continue
-
-        raise ValueError(f"Could not parse line in sources.yml: {raw_line}")
-
-    return root
-
-
 def _load_sources_yaml_data(manifest_path: Path) -> dict[str, Any]:
-    """Read and parse a ``sources.yml`` manifest file with helpful Windows path diagnostics."""
-    raw_text = manifest_path.read_text(encoding="utf-8-sig")
-    if YAML_AVAILABLE:
-        try:
-            loaded = yaml.safe_load(raw_text)
-        except Exception as exc:
-            hint = ""
-            if re.search(r'"[^"\n]*\\[A-Za-z0-9]', raw_text):
-                hint = (
-                    "\n\nHint: Windows paths inside double quotes (e.g. \"C:\\Users\\...\") "
-                    "fail in YAML because \\U is parsed as a Unicode escape.\n"
-                    "Use unquoted paths (C:\\Users\\...), single quotes ('C:\\Users\\...'), "
-                    "or forward slashes (C:/Users/...)."
-                )
-            raise ValueError(f"Failed to parse {manifest_path}: {exc}{hint}") from exc
-    else:
-        loaded = _parse_sources_yaml_fallback(raw_text)
-
+    """Read and parse a ``sources.yml`` manifest file."""
+    loaded = load_yaml_file(manifest_path)
     if loaded is None:
         return {}
     if isinstance(loaded, list):
-        # Convenience: allow a bare YAML list of directory paths
         return {"directories": loaded}
     if not isinstance(loaded, dict):
-        raise ValueError(
-            f"{manifest_path}: Expected a YAML mapping with a 'directories:' list."
-        )
+        raise ValueError(f"{manifest_path}: Expected a YAML mapping with a 'directories:' list.")
     return loaded
 
 
-# =============================================================================
-# Source Resolution & Unified Non-Destructive Scanning
-# =============================================================================
-
 def resolve_photo_sources(photos_dir: Path) -> PhotoSourcePlan:
-    """Resolve ``paths.photos_dir`` into a validated ``PhotoSourcePlan``.
-
-    Resolution rules:
-      1. If ``photos_dir`` is itself a ``.yml`` / ``.yaml`` file, load it as a
-         sources manifest.
-      2. Else if ``photos_dir`` is a directory containing ``sources.yml`` (or
-         ``sources.yaml``), load that manifest.
-      3. Otherwise, fall back to scanning ``photos_dir`` directly (legacy
-         layout of per-day subfolders and/or loose files inside ``data/photos/``).
-
-    Raises:
-        FileNotFoundError: If ``photos_dir`` or any directory listed in
-            ``sources.yml`` does not exist on disk.
-        ValueError: If ``sources.yml`` is malformed or lists zero directories.
-    """
+    """Resolve ``paths.photos_dir`` (manifest file or folder) into a validated ``PhotoSourcePlan``."""
     manifest_path: Path | None = None
 
     if photos_dir.is_file() and photos_dir.suffix.lower() in {".yml", ".yaml"}:
         manifest_path = photos_dir
     else:
         if not photos_dir.exists():
-            raise FileNotFoundError(f"Photos directory not found: {photos_dir.resolve()}")
+            raise FileNotFoundError(
+                f"Photo source not found: {photos_dir.resolve()}\n"
+                "Add external photo directory paths to sources.yml (or place photos in the folder)."
+            )
         if not photos_dir.is_dir():
             raise ValueError(f"Configured photos_dir is not a directory or YAML manifest: {photos_dir}")
         for fname in DEFAULT_SOURCES_FILENAMES:
@@ -442,7 +239,6 @@ def resolve_photo_sources(photos_dir: Path) -> PhotoSourcePlan:
                 manifest_path = cand
                 break
 
-    # --- Mode A: External directories listed in sources.yml ---
     if manifest_path is not None:
         data = _load_sources_yaml_data(manifest_path)
 
@@ -524,7 +320,6 @@ def resolve_photo_sources(photos_dir: Path) -> PhotoSourcePlan:
             duplicate_dirs_skipped=tuple(dup_dirs),
         )
 
-    # --- Mode B: Backward-compatible local scan of data/photos/ ---
     subdirs = sorted(p for p in photos_dir.iterdir() if p.is_dir() and not p.name.startswith("."))
     specs_local = [SourceDirSpec(path=sd, recursive=False, exclude_dirs=DEFAULT_EXCLUDE_DIR_NAMES) for sd in subdirs]
     return PhotoSourcePlan(
@@ -542,18 +337,7 @@ def scan_media_files(
     cfg: CairnConfig,
     extensions: frozenset[str] | None = None,
 ) -> MediaScanResult:
-    """Scan all resolved photo/video sources non-destructively and return deduplicated files.
-
-    Args:
-        photos_dir: ``paths.photos_dir`` (directory or direct ``sources.yml`` path).
-        cfg: Loaded ``CairnConfig`` providing supported image/video extensions.
-        extensions: Optional explicit set of lowercased dotted extensions to keep
-            (defaults to ``cfg.media.all_media_exts``).
-
-    Returns:
-        ``MediaScanResult`` containing deduplicated ``DiscoveredFile`` entries,
-        non-media extension counts, skipped subdirectories, and source metadata.
-    """
+    """Scan all resolved photo/video sources non-destructively and return deduplicated files."""
     plan = resolve_photo_sources(photos_dir)
     keep_exts = extensions if extensions is not None else cfg.media.all_media_exts
     manifest_key = _canonical_path_key(plan.manifest_path) if plan.manifest_path else None
@@ -582,7 +366,7 @@ def scan_media_files(
                     path=file_path,
                     source_dir=source_dir,
                     parent_folder_name=parent_name,
-                    folder_date=extract_date_from_name(parent_name),
+                    folder_date=extract_date_str(parent_name),
                 )
             )
         else:
@@ -605,7 +389,6 @@ def scan_media_files(
                         result.skipped_subdirs.append(disp)
             return
 
-        # Recursive walk with exclude_dirs pruning
         for root_str, dirnames, filenames in os.walk(spec.path):
             root_p = Path(root_str)
             kept_dirs: list[str] = []
@@ -622,7 +405,6 @@ def scan_media_files(
                 _record_file(root_p / fn, spec.path)
 
     if plan.mode == "local_dir":
-        # Legacy mode: scan loose files directly in photos_dir AND 1-level day subdirectories
         for entry in sorted(plan.root_path.iterdir()):
             if entry.is_file():
                 _record_file(entry, plan.root_path)

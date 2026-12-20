@@ -1,273 +1,79 @@
 """
-cairn-log :: Annotated Topo Map Cards & onX Backcountry GPX Exporter
-====================================================================
-
-Purpose
--------
-Generates publication-ready 2D annotated topographic/satellite-hybrid map cards
-and optional onX Backcountry-ready annotated GPX files from your ``cairn-log``
-trip data:
-
-1. **Full-Day Overview Map (``DayXX_overview_map.jpg``):**
-   Frames the entire day's GPX route with distinct alternating colors for each
-   story unit, clean numbered Start/Stop annotations (``01``, ``02``, ...),
-   optional named route waypoints, scale bar, North arrow, and a paired
-   full-day smoothed elevation profile with shaded unit bands.
-2. **Zoomed Story-Unit Maps (``DayXX_YY_map.jpg``):**
-   Zooms tightly onto each story unit (with a configurable minimum map span so
-   basemap tiles stay sharp), overlaying the muted full-day track, bold active
-   unit segment, screen-space clustered numbered photo/video pins (matching
-   ``manifest.md`` ``#01``..``#NN`` 1-to-1 while excluding ``*_GPS Status.jpg``
-   telemetry screenshots), translucent camera-facing FOV wedges resolved via a
-   3-tier bearing lookup, and a paired full-day elevation profile highlighting
-   the active unit.
-3. **Annotated GPX Exports for onX Backcountry (``DayXX_YYYY-MM-DD_annotated.gpx``):**
-   Opt-in via ``--gpx`` / ``--gpx-only`` (or ``annotated_gpx.enabled: true`` in
-   ``config.yml``). Exports valid GPX 1.1 containing the unaltered full-day
-   context ``<trk>``, one sliced selectable ``<trk>`` per active trail story
-   unit (so you can recolor a single unit's segment in onX), and Start/End
-   ``<wpt>`` pins (merging stationary camp units into a single pin). Pass
-   ``--combine-gpx`` to also build one master ``output/trip_annotated.gpx``.
-
-This module is strictly non-destructive: original files in ``data/`` are never
-modified, and all generated maps, archived copies of each day's source ``.gpx``
-track (enabled by default via ``maps.archive_source_gpx``; override with
-``--no-archive-gpx``), and optional annotated GPX files are written into a
-dedicated ``output/<YYYY-MM-DD>/_maps/`` folder—keeping them isolated from both
-``export_units.py``'s ``_review/`` rebuilds and ``media_metadata_tagger.py``'s
-strict 1-to-1 ``DayXX_YY/`` file count checks.
-
-Basemap Note (USGS 2026 Retirement Handled Automatically)
----------------------------------------------------------
-USGS retired its pre-flattened ``USGSImageryTopo`` service on November 16, 2026.
-``cairn-log``'s default ``USGS.Hybrid`` preset (also aliased as
-``USGS.USImageryTopo``) reconstructs the exact USGS Satellite + Topo Hybrid
-client-side using USGS's active National Map services:
-  - Base tiles: ``USGSImageryOnly`` (cached Web Mercator XYZ tiles, z <= 16)
-  - Overlay 1 : ``carto.nationalmap.gov`` 3DEP ``contours`` (transparent PNG32)
-  - Overlay 2 : ``carto.nationalmap.gov`` GNIS ``geonames`` (transparent PNG32)
-
-All downloaded tiles and overlays are cached locally in ``.cache/map_tiles/``
-so tweaking styling or regenerating maps takes only a few seconds.
-
-3-Tier Camera Bearing Lookup
-----------------------------
-1. **Tier 1 — Native EXIF:** Reads ``EXIF:GPSImgDirection`` (and ref ``T``/``M``).
-2. **Tier 2 — Description Captions:** When EXIF bearing is absent and a matching
-   ``DayXX_YY_descriptions.md`` exists, parses explicit viewing-verb phrases
-   (e.g., *"looking NNW"*, *"facing east-southeast"*, *"panning from WNW to NNE"*)
-   while ignoring proper nouns like *"South Rim"* or *"North Rim"*.
-3. **Tier 3 — Pin Only:** Plots a clean numbered pin with no directional wedge
-   when neither source provides a bearing (never guesses from travel heading).
-
-Dependencies
-------------
-- Standard ``cairn-log`` core packages (``gpxpy``, ``Pillow``, ``PyYAML``)
-- ``matplotlib>=3.8.0`` (only required when rendering map cards; ``--gpx-only``
-  and ``--dry-run`` work without ``matplotlib`` installed)
-
-Usage Examples
---------------
-Render Day 1 overview + zoomed story-unit map cards (uses ``config.yml`` defaults)::
-
-    python export_maps.py --day 1
-
-Render map cards AND export annotated GPX files for Days 1–4::
-
-    python export_maps.py --day 1 2 3 4 --gpx
-
-Render all days + per-day GPX + one combined master GPX for onX Backcountry::
-
-    python export_maps.py --all --gpx --combine-gpx
-
-Export annotated GPX files only (no tile downloads or matplotlib required)::
-
-    python export_maps.py --all --gpx-only --combine-gpx
-
-Spot-render specific story units with a different basemap preset::
-
-    python export_maps.py --unit Day01_01 Day01_03 --basemap USGS.USTopo
-
-Preview planned outputs without downloading tiles or writing files::
-
-    python export_maps.py --all --gpx --dry-run
+cairn-log :: Annotated Topo Map Cards & onX Backcountry GPX Pipeline Stage
+==========================================================================
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import io
-import json
 import math
 import re
-import shutil
 import sys
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-import gpxpy.gpx
-from PIL import ExifTags, Image, ImageFilter
+from PIL import ExifTags, Image
 
-from config import CairnConfig, DEFAULT_CONFIG_PATH, load_config
-from export_units import (
-    build_trip_plan,
-    compute_unit_summary,
-    effective_coords,
-    extract_media_item,
-    format_duration,
-    gap_metrics,
-    haversine_m,
-    interpolate_gpx,
-    load_optional_waypoints,
-    m_to_ft,
-    m_to_mi,
-    select_target_days,
-)
-from media_metadata_tagger import (
+from cairn_log.config import CairnConfig, DEFAULT_CONFIG_PATH, load_config, save_resolved_config
+from cairn_log.core.descriptions import (
     StoryUnitDescription,
     discover_description_files,
     parse_description_file,
 )
-
-
-# =============================================================================
-# Basemap Presets & Cartographic Palette
-# =============================================================================
-
-EARTH_MERCATOR_RADIUS_M = 6_378_137.0
-INITIAL_RES_M_PER_PX = 2.0 * math.pi * EARTH_MERCATOR_RADIUS_M / 256.0  # 156543.0339...
-USER_AGENT = "cairn-log/1.0 (+https://github.com/cairn-log; local hiking map tool)"
-# Leaf layer IDs on USGS 3DEP contours/MapServer for Index Contours + Index Labels only
-# (omits dense intermediate/supplemental lines that obscure steep canyon walls at wide zoom)
-USGS_CONTOUR_INDEX_LAYERS = "show:1,2,3,4,5,6,7,8,10,11,15,16,21,25,29,33"
-
-
-@dataclass(frozen=True)
-class BasemapPreset:
-    """Tile and dynamic-overlay definition for a 2D map basemap."""
-
-    name: str
-    slug: str
-    base_url: str
-    max_zoom: int
-    attribution: str
-    overlay_xyz_urls: tuple[tuple[str, str], ...] = ()
-    overlay_export_urls: tuple[tuple[str, str], ...] = ()
-
-
-# USGS GNIS ArcGIS REST query endpoint for prominent vector feature names
-USGS_GNIS_QUERY_BASE = "https://carto.nationalmap.gov/arcgis/rest/services/geonames/MapServer"
-# USGS 3DEP Elevation ImageServer endpoint for 32-bit float GeoTIFF DEM grids (zero GDAL)
-USGS_3DEP_DEM_EXPORT_URL = "https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage"
-# GNIS layers: 5=Landforms, 7=Other Hydrographic (Springs/Rapids/Falls), 6=Streams (Mouth), 12=Historical Cultural
-USGS_GNIS_QUERY_LAYERS: tuple[tuple[int, str], ...] = (
-    (5, "landforms"),
-    (7, "hydro"),
-    (6, "streams"),
-    (12, "historical"),
+from cairn_log.core.geo import (
+    compute_framed_mercator_bounds,
+    format_duration,
+    lonlat_to_mercator,
+    mercator_to_lonlat,
+)
+from cairn_log.core.gpx_io import (
+    interpolate_gpx,
+    is_breadcrumb_gpx,
+    load_optional_waypoints,
+    slice_gpx_points_for_unit,
+)
+from cairn_log.core.media_io import extract_media_item
+from cairn_log.pipeline.annotated_gpx import (
+    archive_source_gpx,
+    build_gpx_objects_for_day,
+    write_annotated_gpx_file,
+)
+from cairn_log.pipeline.story_units import (
+    build_trip_plan,
+    compute_unit_summary,
+    effective_coords,
+    gap_metrics,
+    select_target_days,
+)
+from cairn_log.terrain.dem import (
+    draw_dem_contours,
+    draw_dynamic_contour_labels,
+    fetch_cached_dem_grid,
+)
+from cairn_log.terrain.gnis import fetch_gnis_features
+from cairn_log.terrain.tiles import (
+    BASEMAP_PRESETS,
+    BasemapPreset,
+    fetch_basemap_image,
+    preset_supports_usgs_contours,
+    resolve_basemap_preset,
 )
 
-BASEMAP_PRESETS: dict[str, BasemapPreset] = {
-    "Esri.TopoHybrid": BasemapPreset(
-        name="Esri.TopoHybrid",
-        slug="esri_world_imagery",
-        base_url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-        max_zoom=18,
-        attribution="Basemap: Esri World Imagery + USGS 3DEP Contours & GNIS",
-        overlay_xyz_urls=(
-            (
-                "esri_ref_labels",
-                "https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
-            ),
-        ),
-        overlay_export_urls=(
-            ("usgs_contours", "https://carto.nationalmap.gov/arcgis/rest/services/contours/MapServer/export"),
-        ),
-    ),
-    "USGS.Hybrid": BasemapPreset(
-        name="USGS.Hybrid",
-        slug="usgs_imagery_only",
-        base_url="https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}",
-        max_zoom=16,
-        attribution="Basemap: USGS National Map (Imagery + 3DEP Contours & GNIS)",
-        overlay_export_urls=(
-            ("usgs_contours", "https://carto.nationalmap.gov/arcgis/rest/services/contours/MapServer/export"),
-        ),
-    ),
-    "USGS.USTopo": BasemapPreset(
-        name="USGS.USTopo",
-        slug="usgs_topo",
-        base_url="https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}",
-        max_zoom=16,
-        attribution="Basemap: USGS The National Map (US Topo)",
-    ),
-    "USGS.USImagery": BasemapPreset(
-        name="USGS.USImagery",
-        slug="usgs_imagery_only",
-        base_url="https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}",
-        max_zoom=16,
-        attribution="Basemap: USGS The National Map (Orthoimagery)",
-    ),
-    "Esri.Hybrid": BasemapPreset(
-        name="Esri.Hybrid",
-        slug="esri_world_imagery",
-        base_url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-        max_zoom=18,
-        attribution="Basemap: Esri World Imagery & Boundaries/Places",
-        overlay_xyz_urls=(
-            (
-                "esri_ref_labels",
-                "https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
-            ),
-        ),
-    ),
-    "OpenTopoMap": BasemapPreset(
-        name="OpenTopoMap",
-        slug="opentopomap",
-        base_url="https://tile.opentopomap.org/{z}/{x}/{y}.png",
-        max_zoom=17,
-        attribution="Basemap: OpenTopoMap (CC-BY-SA) / OpenStreetMap contributors",
-    ),
-}
-
-# Friendly aliases (including retired USGS.USImageryTopo -> live USGS.Hybrid)
-BASEMAP_ALIASES: dict[str, str] = {
-    "esri.topohybrid": "Esri.TopoHybrid",
-    "esri.topo": "Esri.TopoHybrid",
-    "usgs.usimagerytopo": "USGS.Hybrid",
-    "usgs.imagerytopo": "USGS.Hybrid",
-    "usgs.hybrid": "USGS.Hybrid",
-    "usgs.ustopo": "USGS.USTopo",
-    "usgs.topo": "USGS.USTopo",
-    "usgs.usimagery": "USGS.USImagery",
-    "usgs.imagery": "USGS.USImagery",
-    "esri.hybrid": "Esri.Hybrid",
-    "opentopomap": "OpenTopoMap",
-}
-
-# High-contrast alternating unit colors for Day Overview maps
 OVERVIEW_UNIT_PALETTE: list[str] = [
-    "#FF6B2B",  # Coral orange
-    "#22D3EE",  # Cyan
-    "#FACC15",  # Gold
-    "#34D399",  # Emerald
-    "#F472B6",  # Rose/magenta
-    "#60A5FA",  # Sky blue
-    "#FB923C",  # Amber
-    "#A3E635",  # Lime
-    "#C084FC",  # Violet
-    "#2DD4BF",  # Teal
+    "#FF6B2B",
+    "#22D3EE",
+    "#FACC15",
+    "#34D399",
+    "#F472B6",
+    "#60A5FA",
+    "#FB923C",
+    "#A3E635",
+    "#C084FC",
+    "#2DD4BF",
 ]
 
-# Dark card theme colors (matches export_units.py visual style)
 CARD_BG_HEX = "#11151C"
 PANEL_BG_HEX = "#1A202C"
 BORDER_HEX = "#334155"
@@ -276,1333 +82,6 @@ TEXT_MUTED_HEX = "#CBD5E1"
 START_PIN_HEX = "#22C55E"
 END_PIN_HEX = "#EF4444"
 CAMP_PIN_HEX = "#F59E0B"
-
-
-def resolve_basemap_preset(name: str) -> BasemapPreset:
-    """Resolve a basemap preset name or alias into a ``BasemapPreset``."""
-    raw = name.strip()
-    if raw in BASEMAP_PRESETS:
-        return BASEMAP_PRESETS[raw]
-    low = raw.lower()
-    if low in BASEMAP_ALIASES:
-        canonical = BASEMAP_ALIASES[low]
-        if low in {"usgs.usimagerytopo", "usgs.imagerytopo"}:
-            print(
-                "[MAP NOTE] USGS retired USGSImageryTopo on Nov 16, 2026; "
-                "using live composite preset 'USGS.Hybrid' (USGSImageryOnly + Contours + Geonames)."
-            )
-        return BASEMAP_PRESETS[canonical]
-    valid = ", ".join(BASEMAP_PRESETS.keys())
-    raise ValueError(f"Unknown basemap preset '{name}'. Available presets: {valid}")
-
-
-# =============================================================================
-# Web Mercator (EPSG:3857) Projection & Tile Stitcher
-# =============================================================================
-
-def lonlat_to_mercator(lon: float, lat: float) -> tuple[float, float]:
-    """Project WGS84 ``(lon, lat)`` in degrees to Web Mercator ``(x, y)`` meters."""
-    clamped_lat = max(-85.05112878, min(85.05112878, lat))
-    x = math.radians(lon) * EARTH_MERCATOR_RADIUS_M
-    y = math.log(math.tan(math.pi / 4.0 + math.radians(clamped_lat) / 2.0)) * EARTH_MERCATOR_RADIUS_M
-    return x, y
-
-
-def mercator_to_lonlat(x: float, y: float) -> tuple[float, float]:
-    """Convert Web Mercator ``(x, y)`` meters back to WGS84 ``(lon, lat)`` degrees."""
-    lon = math.degrees(x / EARTH_MERCATOR_RADIUS_M)
-    lat = math.degrees(2.0 * math.atan(math.exp(y / EARTH_MERCATOR_RADIUS_M)) - math.pi / 2.0)
-    return lon, lat
-
-
-def _lonlat_to_tile_xy(lon: float, lat: float, zoom: int) -> tuple[int, int]:
-    """Convert WGS84 ``(lon, lat)`` to integer XYZ tile indices at ``zoom``."""
-    clamped_lat = max(-85.05112878, min(85.05112878, lat))
-    n = 1 << zoom
-    x = int(math.floor((lon + 180.0) / 360.0 * n))
-    lat_rad = math.radians(clamped_lat)
-    y = int(math.floor((1.0 - math.asinh(math.tan(lat_rad)) / math.pi) / 2.0 * n))
-    return max(0, min(n - 1, x)), max(0, min(n - 1, y))
-
-
-def _tile_xy_to_mercator_bounds(tx: int, ty: int, zoom: int) -> tuple[float, float, float, float]:
-    """Return ``(xmin, ymin, xmax, ymax)`` in Web Mercator meters for tile ``(tx, ty, zoom)``."""
-    n = float(1 << zoom)
-    world_span = 2.0 * math.pi * EARTH_MERCATOR_RADIUS_M
-    tile_span = world_span / n
-    xmin = -world_span / 2.0 + tx * tile_span
-    xmax = xmin + tile_span
-    ymax = world_span / 2.0 - ty * tile_span
-    ymin = ymax - tile_span
-    return xmin, ymin, xmax, ymax
-
-
-def compute_framed_mercator_bounds(
-    points_lonlat: list[tuple[float, float]],
-    aspect_w_over_h: float,
-    pad_frac: float = 0.18,
-    min_span_mi: float = 0.35,
-) -> tuple[float, float, float, float]:
-    """Compute padded Web Mercator bounds ``(xmin, xmax, ymin, ymax)`` matching ``aspect_w_over_h``.
-
-    Enforces a minimum ground span (corrected for Mercator latitude scale
-    ``1 / cos(lat)``) so zoomed-in unit maps never over-zoom past crisp tile
-    resolution.
-    """
-    if not points_lonlat:
-        raise ValueError("Cannot compute map bounds from an empty coordinate list.")
-
-    xs, ys = zip(*(lonlat_to_mercator(lon, lat) for lon, lat in points_lonlat))
-    xmin, xmax = min(xs), max(xs)
-    ymin, ymax = min(ys), max(ys)
-
-    cx = 0.5 * (xmin + xmax)
-    cy = 0.5 * (ymin + ymax)
-    _, mid_lat = mercator_to_lonlat(cx, cy)
-    merc_scale = 1.0 / max(0.2, math.cos(math.radians(mid_lat)))
-
-    min_span_m = min_span_mi * 1609.344 * merc_scale
-    span_x = max((xmax - xmin) * (1.0 + 2.0 * pad_frac), min_span_m)
-    span_y = max((ymax - ymin) * (1.0 + 2.0 * pad_frac), min_span_m / max(0.5, aspect_w_over_h))
-
-    # Expand the tighter axis so final bounds match the panel's exact aspect ratio
-    if span_x / span_y < aspect_w_over_h:
-        span_x = span_y * aspect_w_over_h
-    else:
-        span_y = span_x / aspect_w_over_h
-
-    return (
-        cx - span_x / 2.0,
-        cx + span_x / 2.0,
-        cy - span_y / 2.0,
-        cy + span_y / 2.0,
-    )
-
-
-def choose_tile_zoom(
-    bounds: tuple[float, float, float, float],
-    target_width_px: int,
-    max_zoom: int,
-    max_tiles: int = 80,
-) -> int:
-    """Choose the sharpest XYZ zoom level within ``max_zoom`` and ``max_tiles``."""
-    xmin, xmax, ymin, ymax = bounds
-    desired_mpp = max(1e-6, (xmax - xmin) / max(1, target_width_px))
-    z = int(math.ceil(math.log2(INITIAL_RES_M_PER_PX / desired_mpp)))
-    z = max(1, min(max_zoom, z))
-
-    lon_min, lat_min = mercator_to_lonlat(xmin, ymin)
-    lon_max, lat_max = mercator_to_lonlat(xmax, ymax)
-
-    # Step down if the tile grid would exceed max_tiles (keeps downloads polite & fast)
-    while z > 1:
-        tx0, ty0 = _lonlat_to_tile_xy(lon_min, lat_max, z)
-        tx1, ty1 = _lonlat_to_tile_xy(lon_max, lat_min, z)
-        if (tx1 - tx0 + 1) * (ty1 - ty0 + 1) <= max_tiles:
-            break
-        z -= 1
-    return z
-
-
-def _download_bytes(url: str, timeout_sec: float = 15.0, retries: int = 2) -> bytes | None:
-    """Fetch raw bytes over HTTPS with a polite User-Agent and retry backoff."""
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    for attempt in range(retries + 1):
-        try:
-            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-                if getattr(resp, "status", 200) == 200:
-                    return resp.read()
-        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError):
-            if attempt < retries:
-                time.sleep(0.35 * (attempt + 1))
-    return None
-
-
-def _fetch_cached_xyz_tile(
-    url_template: str,
-    layer_slug: str,
-    z: int,
-    x: int,
-    y: int,
-    cache_dir: Path,
-    offline: bool = False,
-) -> Image.Image | None:
-    """Load one 256x256 XYZ tile from disk cache, downloading on miss unless ``offline``."""
-    cache_path = cache_dir / layer_slug / str(z) / str(x) / f"{y}.png"
-    if cache_path.is_file():
-        try:
-            with Image.open(cache_path) as im:
-                return im.convert("RGBA")
-        except Exception:
-            pass
-
-    if offline:
-        return None
-
-    url = url_template.format(z=z, x=x, y=y)
-    raw = _download_bytes(url)
-    if not raw:
-        return None
-
-    try:
-        with Image.open(io.BytesIO(raw)) as im:
-            rgba = im.convert("RGBA")
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        rgba.save(cache_path, format="PNG")
-        return rgba
-    except Exception:
-        return None
-
-
-def _stitch_xyz_layer(
-    url_template: str,
-    layer_slug: str,
-    bounds: tuple[float, float, float, float],
-    zoom: int,
-    cache_dir: Path,
-    offline: bool = False,
-    transparent_bg: bool = False,
-) -> tuple[Image.Image, tuple[float, float, float, float], int]:
-    """Download/cache and stitch all XYZ tiles covering ``bounds`` at ``zoom``.
-
-    Returns:
-        Tuple ``(stitched_rgba, stitched_mercator_bounds, tiles_loaded)``.
-    """
-    xmin, xmax, ymin, ymax = bounds
-    lon_min, lat_min = mercator_to_lonlat(xmin, ymin)
-    lon_max, lat_max = mercator_to_lonlat(xmax, ymax)
-
-    tx0, ty0 = _lonlat_to_tile_xy(lon_min, lat_max, zoom)
-    tx1, ty1 = _lonlat_to_tile_xy(lon_max, lat_min, zoom)
-    cols = tx1 - tx0 + 1
-    rows = ty1 - ty0 + 1
-
-    bg_color = (0, 0, 0, 0) if transparent_bg else (30, 36, 46, 255)
-    mosaic = Image.new("RGBA", (cols * 256, rows * 256), bg_color)
-
-    coords = [(tx, ty) for ty in range(ty0, ty1 + 1) for tx in range(tx0, tx1 + 1)]
-    loaded = 0
-
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        future_map = {
-            pool.submit(
-                _fetch_cached_xyz_tile,
-                url_template,
-                layer_slug,
-                zoom,
-                tx,
-                ty,
-                cache_dir,
-                offline,
-            ): (tx, ty)
-            for tx, ty in coords
-        }
-        for fut in as_completed(future_map):
-            tx, ty = future_map[fut]
-            tile_im = fut.result()
-            if tile_im is not None:
-                loaded += 1
-                px = (tx - tx0) * 256
-                py = (ty - ty0) * 256
-                mosaic.paste(tile_im, (px, py))
-
-    # Exact Web Mercator extent covered by the outer tile edges
-    left_x, _, _, top_y = _tile_xy_to_mercator_bounds(tx0, ty0, zoom)
-    _, bot_y, right_x, _ = _tile_xy_to_mercator_bounds(tx1, ty1, zoom)
-    return mosaic, (left_x, right_x, bot_y, top_y), loaded
-
-
-def _measure_overlay_density(rgba_img: Image.Image, alpha_threshold: int = 24) -> float:
-    """Return the fraction [0.0, 1.0] of pixels in ``rgba_img`` above ``alpha_threshold``."""
-    alpha_hist = rgba_img.getchannel("A").histogram()
-    total = sum(alpha_hist)
-    if total <= 0:
-        return 0.0
-    ink = sum(alpha_hist[alpha_threshold + 1 :])
-    return ink / total
-
-
-def _scale_rgba_alpha(rgba_img: Image.Image, opacity: float) -> Image.Image:
-    """Return a copy of ``rgba_img`` with its alpha channel scaled by ``opacity`` (0.0–1.0)."""
-    if opacity >= 0.999:
-        return rgba_img
-    factor = max(0.0, min(1.0, opacity))
-    out = rgba_img.copy()
-    alpha = out.getchannel("A").point(lambda a: int(round(a * factor)))
-    out.putalpha(alpha)
-    return out
-
-
-def _parse_hex_rgb(hex_color: str) -> tuple[int, int, int]:
-    """Parse a 3- or 6-digit hex color string into an ``(R, G, B)`` tuple."""
-    s = hex_color.strip().lstrip("#")
-    if len(s) == 3:
-        s = "".join(ch * 2 for ch in s)
-    if len(s) != 6:
-        raise ValueError(f"Invalid hex color: '{hex_color}'")
-    return int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
-
-
-def _compute_density_aware_contour_opacity(base_opacity: float, density: float) -> float:
-    """Adjust contour opacity smoothly from actual ink density.
-
-    Boosts sparse gentle-terrain zooms (e.g., flat benches with few lines) so
-    contours never fade into bright rock, while gently easing back over dense
-    steep canyon walls so satellite textures remain readable.
-    """
-    base = max(0.0, min(1.0, base_opacity))
-    if base <= 0.0:
-        return 0.0
-
-    sparse_hi = min(0.94, base * 1.15)
-    dense_lo = max(0.30, base * 0.75)
-
-    if density <= 0.04:
-        return sparse_hi
-    if density <= 0.10:
-        frac = (density - 0.04) / 0.06
-        return sparse_hi + frac * (base - sparse_hi)
-    if density < 0.22:
-        frac = (density - 0.10) / 0.12
-        return base + frac * (dense_lo - base)
-    return dense_lo
-
-
-def _style_contour_overlay(
-    rgba_img: Image.Image,
-    contour_color: str = "#BAE6FD",
-    opacity: float = 0.78,
-    casing: bool = True,
-    casing_opacity: float = 0.45,
-    casing_color: str = "#0F172A",
-) -> Image.Image:
-    """Recolor USGS brown contour ink, convert white label halos to dark charcoal,
-    optionally add a 1-px exterior dark casing, and apply target opacity.
-
-    Passing ``contour_color="original"`` keeps native USGS brown colors intact.
-    """
-    import numpy as np
-
-    arr = np.asarray(rgba_img.convert("RGBA"), dtype=np.float32)
-    r, g, b, a = arr[..., 0], arr[..., 1], arr[..., 2], arr[..., 3]
-
-    # Identify bright USGS white elevation-label halos via min(R, G, B)
-    # (USGS warm brown ink has low B <= ~125; white label halos have min >= ~235).
-    min_rgb = np.minimum(np.minimum(r, g), b)
-    halo_w = np.clip((min_rgb - 165.0) / 70.0, 0.0, 1.0)
-
-    recolor = bool(contour_color and contour_color.strip().lower() not in {"original", "none"})
-    if recolor:
-        tr, tg, tb = _parse_hex_rgb(contour_color)
-        hr, hg, hb = _parse_hex_rgb(casing_color)
-        new_r = tr * (1.0 - halo_w) + hr * halo_w
-        new_g = tg * (1.0 - halo_w) + hg * halo_w
-        new_b = tb * (1.0 - halo_w) + hb * halo_w
-    else:
-        new_r, new_g, new_b = r, g, b
-
-    eff_op = max(0.0, min(1.0, opacity))
-    halo_op = min(0.88, max(eff_op, 0.74)) if recolor else eff_op
-    px_op = eff_op * (1.0 - halo_w) + halo_op * halo_w
-    new_a = np.clip(a * px_op, 0.0, 255.0)
-
-    styled = Image.fromarray(
-        np.stack([new_r, new_g, new_b, new_a], axis=-1).astype(np.uint8),
-        mode="RGBA",
-    )
-
-    if not casing or casing_opacity <= 0.0:
-        return styled
-
-    # Build a crisp 1-px exterior dark casing strictly outside the contour ink so
-    # light contour lines stay pure and bright while popping over sunlit rock & shadow.
-    ink_alpha = np.clip(a * (1.0 - halo_w), 0.0, 255.0)
-    dilated = np.asarray(
-        Image.fromarray(ink_alpha.astype(np.uint8), mode="L").filter(ImageFilter.MaxFilter(3)),
-        dtype=np.float32,
-    )
-    ring_alpha = np.maximum(0.0, dilated - ink_alpha)
-    c_op = max(0.0, min(1.0, casing_opacity)) * min(1.0, eff_op / 0.75)
-    ring_u8 = np.clip(ring_alpha * c_op, 0.0, 255.0).astype(np.uint8)
-
-    cr, cg, cb = _parse_hex_rgb(casing_color)
-    casing_img = Image.new("RGBA", rgba_img.size, (cr, cg, cb, 255))
-    casing_img.putalpha(Image.fromarray(ring_u8, mode="L"))
-    return Image.alpha_composite(casing_img, styled)
-
-
-def _fetch_cached_arcgis_export_overlay(
-    export_url: str,
-    layer_slug: str,
-    bounds: tuple[float, float, float, float],
-    width_px: int,
-    height_px: int,
-    cache_dir: Path,
-    offline: bool = False,
-    layers_param: str | None = None,
-) -> Image.Image | None:
-    """Fetch a single pixel-aligned transparent PNG32 overlay from an ArcGIS MapServer."""
-    xmin, xmax, ymin, ymax = bounds
-    req_w = max(256, min(2048, int(width_px)))
-    req_h = max(256, min(2048, int(height_px)))
-
-    layer_key = layers_param or "default"
-    key_str = f"{layer_slug}|{layer_key}|{xmin:.1f},{ymin:.1f},{xmax:.1f},{ymax:.1f}|{req_w}x{req_h}"
-    digest = hashlib.sha1(key_str.encode("utf-8")).hexdigest()[:16]
-    cache_path = cache_dir / "overlays" / layer_slug / f"{digest}.png"
-
-    if cache_path.is_file():
-        try:
-            with Image.open(cache_path) as im:
-                return im.convert("RGBA")
-        except Exception:
-            pass
-
-    if offline:
-        return None
-
-    param_dict: dict[str, str] = {
-        "bbox": f"{xmin:.2f},{ymin:.2f},{xmax:.2f},{ymax:.2f}",
-        "bboxSR": "3857",
-        "imageSR": "3857",
-        "size": f"{req_w},{req_h}",
-        "format": "png32",
-        "transparent": "true",
-        "dpi": "110",
-        "f": "image",
-    }
-    if layers_param:
-        param_dict["layers"] = layers_param
-
-    params = urllib.parse.urlencode(param_dict)
-    raw = _download_bytes(f"{export_url}?{params}", timeout_sec=20.0, retries=2)
-    if not raw:
-        return None
-
-    try:
-        with Image.open(io.BytesIO(raw)) as im:
-            rgba = im.convert("RGBA")
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        rgba.save(cache_path, format="PNG")
-        return rgba
-    except Exception:
-        return None
-
-
-def fetch_basemap_image(
-    preset: BasemapPreset,
-    bounds: tuple[float, float, float, float],
-    target_w_px: int,
-    target_h_px: int,
-    cache_dir: Path,
-    offline: bool = False,
-    is_overview: bool = False,
-    contour_mode: str = "auto",
-    contour_color: str = "#BAE6FD",
-    contour_casing: bool = True,
-    contour_casing_opacity: float = 0.45,
-    contour_opacity: float = 0.78,
-    contour_max_density: float = 0.12,
-    skip_raster_contours: bool = False,
-) -> tuple[Image.Image, bool]:
-    """Fetch, composite, and crop a basemap image exactly aligned to ``bounds``.
-
-    For USGS contour overlays, honors ``contour_mode`` (``auto``, ``index``,
-    ``full``, ``off``), client-side ``contour_color`` recoloring, 1-px dark
-    casing, and density-aware ``contour_opacity`` so contours stay legible over
-    both sunlit desert benches and steep canyon walls.
-
-    Returns:
-        Tuple ``(rgb_image, had_tiles)`` where ``rgb_image`` is cropped and
-        resized to ``(target_w_px, target_h_px)`` matching ``bounds``.
-    """
-    zoom = choose_tile_zoom(bounds, target_w_px, preset.max_zoom)
-    base_mosaic, tile_bounds, loaded = _stitch_xyz_layer(
-        preset.base_url,
-        preset.slug,
-        bounds,
-        zoom,
-        cache_dir,
-        offline=offline,
-        transparent_bg=False,
-    )
-
-    for ov_slug, ov_url in preset.overlay_xyz_urls:
-        ov_mosaic, _, ov_loaded = _stitch_xyz_layer(
-            ov_url,
-            ov_slug,
-            bounds,
-            zoom,
-            cache_dir,
-            offline=offline,
-            transparent_bg=True,
-        )
-        if ov_loaded > 0 and ov_mosaic.size == base_mosaic.size:
-            base_mosaic = Image.alpha_composite(base_mosaic, ov_mosaic)
-
-    xmin, xmax, ymin, ymax = bounds
-    tx0, tx1, ty0, ty1 = tile_bounds
-    mw, mh = base_mosaic.size
-    crop_left = (xmin - tx0) / (tx1 - tx0) * mw
-    crop_right = (xmax - tx0) / (tx1 - tx0) * mw
-    crop_top = (ty1 - ymax) / (ty1 - ty0) * mh
-    crop_bottom = (ty1 - ymin) / (ty1 - ty0) * mh
-
-    cropped = base_mosaic.crop(
-        (
-            max(0, int(round(crop_left))),
-            max(0, int(round(crop_top))),
-            min(mw, int(round(crop_right))),
-            min(mh, int(round(crop_bottom))),
-        )
-    ).resize((target_w_px, target_h_px), Image.Resampling.LANCZOS)
-
-    _, mid_lat = mercator_to_lonlat(0.5 * (xmin + xmax), 0.5 * (ymin + ymax))
-    ground_width_mi = ((xmax - xmin) * max(0.2, math.cos(math.radians(mid_lat)))) / 1609.344
-
-    if loaded > 0:
-        for ov_slug, ov_url in preset.overlay_export_urls:
-            ov_img: Image.Image | None = None
-            eff_opacity = 1.0
-
-            if ov_slug == "usgs_contours":
-                if skip_raster_contours or contour_mode == "off" or contour_opacity <= 0.0:
-                    continue
-
-                use_index_only = (
-                    contour_mode == "index"
-                    or (contour_mode == "auto" and (is_overview or ground_width_mi >= 1.25))
-                )
-                fell_back_offline = False
-                if use_index_only:
-                    ov_img = _fetch_cached_arcgis_export_overlay(
-                        ov_url,
-                        "usgs_contours_index",
-                        bounds,
-                        target_w_px,
-                        target_h_px,
-                        cache_dir,
-                        offline=offline,
-                        layers_param=USGS_CONTOUR_INDEX_LAYERS,
-                    )
-                else:
-                    ov_img = _fetch_cached_arcgis_export_overlay(
-                        ov_url,
-                        "usgs_contours_full",
-                        bounds,
-                        target_w_px,
-                        target_h_px,
-                        cache_dir,
-                        offline=offline,
-                    )
-                    if (
-                        contour_mode == "auto"
-                        and ov_img is not None
-                        and _measure_overlay_density(ov_img) > contour_max_density
-                    ):
-                        idx_img = _fetch_cached_arcgis_export_overlay(
-                            ov_url,
-                            "usgs_contours_index",
-                            bounds,
-                            target_w_px,
-                            target_h_px,
-                            cache_dir,
-                            offline=offline,
-                            layers_param=USGS_CONTOUR_INDEX_LAYERS,
-                        )
-                        if idx_img is not None:
-                            ov_img = idx_img
-                        else:
-                            fell_back_offline = True
-
-                if ov_img is not None:
-                    if ov_img.size != cropped.size:
-                        ov_img = ov_img.resize(cropped.size, Image.Resampling.LANCZOS)
-                    density = _measure_overlay_density(ov_img)
-                    eff_opacity = _compute_density_aware_contour_opacity(contour_opacity, density)
-                    if fell_back_offline:
-                        eff_opacity = min(eff_opacity, 0.45)
-                    ov_img = _style_contour_overlay(
-                        ov_img,
-                        contour_color=contour_color,
-                        opacity=eff_opacity,
-                        casing=contour_casing,
-                        casing_opacity=contour_casing_opacity,
-                    )
-                    cropped = Image.alpha_composite(cropped, ov_img)
-            else:
-                ov_img = _fetch_cached_arcgis_export_overlay(
-                    ov_url,
-                    ov_slug,
-                    bounds,
-                    target_w_px,
-                    target_h_px,
-                    cache_dir,
-                    offline=offline,
-                )
-                if ov_img is not None:
-                    if ov_img.size != cropped.size:
-                        ov_img = ov_img.resize(cropped.size, Image.Resampling.LANCZOS)
-                    if eff_opacity < 0.999:
-                        ov_img = _scale_rgba_alpha(ov_img, eff_opacity)
-                    cropped = Image.alpha_composite(cropped, ov_img)
-
-    return cropped.convert("RGB"), (loaded > 0)
-
-
-
-
-
-
-# =============================================================================
-# 3DEP Vector Contours & Dynamic Collision-Free Contour Labeling
-# =============================================================================
-
-def _preset_supports_usgs_contours(preset: BasemapPreset) -> bool:
-    """Return ``True`` if ``preset`` uses USGS contour overlays."""
-    return any(slug == "usgs_contours" for slug, _ in preset.overlay_export_urls)
-
-
-def _smooth_dem_grid(grid: Any, passes: int = 2) -> Any:
-    """Apply a gentle separable 5-tap Gaussian filter to suppress 10m DEM stair-stepping."""
-    import numpy as np
-
-    z = np.asarray(grid, dtype=np.float32)
-    if z.shape[0] < 5 or z.shape[1] < 5:
-        return z
-    if np.isnan(z).any():
-        valid = z[np.isfinite(z)]
-        if valid.size == 0:
-            return z
-        z = np.where(np.isfinite(z), z, float(np.median(valid)))
-
-    weights = np.array([1.0, 4.0, 6.0, 4.0, 1.0], dtype=np.float32) / 16.0
-    out = z.copy()
-    for _ in range(max(0, passes)):
-        pad_x = np.pad(out, ((0, 0), (2, 2)), mode="edge")
-        out = (
-            weights[0] * pad_x[:, :-4]
-            + weights[1] * pad_x[:, 1:-3]
-            + weights[2] * pad_x[:, 2:-2]
-            + weights[3] * pad_x[:, 3:-1]
-            + weights[4] * pad_x[:, 4:]
-        )
-        pad_y = np.pad(out, ((2, 2), (0, 0)), mode="edge")
-        out = (
-            weights[0] * pad_y[:-4, :]
-            + weights[1] * pad_y[1:-3, :]
-            + weights[2] * pad_y[2:-2, :]
-            + weights[3] * pad_y[3:-1, :]
-            + weights[4] * pad_y[4:, :]
-        )
-    return out
-
-
-def _fetch_cached_dem_grid(
-    bounds: tuple[float, float, float, float],
-    panel_w_px: int,
-    panel_h_px: int,
-    cache_dir: Path,
-    offline: bool = False,
-    max_dim: int = 420,
-) -> Any | None:
-    """Fetch a cached 32-bit float USGS 3DEP DEM grid (in feet) covering ``bounds``.
-
-    Uses pure Pillow + NumPy (zero GDAL). Returns ``None`` if unavailable or
-    outside USGS 3DEP coverage so callers can fall back cleanly to raster contours.
-    """
-    import numpy as np
-
-    xmin, xmax, ymin, ymax = bounds
-    scale = min(1.0, float(max_dim) / max(1, panel_w_px, panel_h_px))
-    dem_w = max(96, int(round(panel_w_px * scale)))
-    dem_h = max(64, int(round(panel_h_px * scale)))
-
-    key_str = f"3dep_f32|{xmin:.1f},{ymin:.1f},{xmax:.1f},{ymax:.1f}|{dem_w}x{dem_h}"
-    digest = hashlib.sha1(key_str.encode("utf-8")).hexdigest()[:16]
-    cache_path = cache_dir / "dem" / f"{digest}.tif"
-
-    raw_bytes: bytes | None = None
-    if cache_path.is_file():
-        try:
-            raw_bytes = cache_path.read_bytes()
-        except Exception:
-            raw_bytes = None
-
-    if raw_bytes is None:
-        if offline:
-            return None
-        params = urllib.parse.urlencode(
-            {
-                "bbox": f"{xmin:.2f},{ymin:.2f},{xmax:.2f},{ymax:.2f}",
-                "bboxSR": "3857",
-                "imageSR": "3857",
-                "size": f"{dem_w},{dem_h}",
-                "format": "tiff",
-                "pixelType": "F32",
-                "noDataInterpretation": "esriNoDataMatchAny",
-                "interpolation": "RSP_BilinearInterpolation",
-                "f": "image",
-            }
-        )
-        raw_bytes = _download_bytes(f"{USGS_3DEP_DEM_EXPORT_URL}?{params}", timeout_sec=20.0, retries=2)
-        if not raw_bytes:
-            return None
-        try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            cache_path.write_bytes(raw_bytes)
-        except Exception:
-            pass
-
-    try:
-        with Image.open(io.BytesIO(raw_bytes)) as im:
-            z_m = np.asarray(im, dtype=np.float32)
-        if z_m.ndim != 2 or z_m.size < 100:
-            return None
-        invalid = (~np.isfinite(z_m)) | (z_m < -500.0) | (z_m > 9000.0)
-        if float(np.mean(invalid)) > 0.25:
-            return None
-        z_clean = np.where(invalid, np.nan, z_m)
-        z_ft = z_clean * np.float32(3.28084)
-        relief = float(np.nanmax(z_ft) - np.nanmin(z_ft))
-        if not math.isfinite(relief) or relief < 5.0:
-            return None
-        return _smooth_dem_grid(z_ft, passes=2)
-    except Exception:
-        return None
-
-
-def _extract_contour_polylines(cs: Any) -> list[tuple[float, Any]]:
-    """Extract ``(level_ft, np.ndarray[N, 2])`` polylines across Matplotlib 3.6–3.10+."""
-    import numpy as np
-
-    out: list[tuple[float, Any]] = []
-    if hasattr(cs, "get_paths"):
-        for lvl, path in zip(cs.levels, cs.get_paths()):
-            verts = path.vertices
-            if len(verts) < 2:
-                continue
-            codes = path.codes
-            if codes is None:
-                out.append((float(lvl), np.asarray(verts, dtype=np.float64)))
-            else:
-                starts = np.where(codes == 1)[0]
-                for i, s in enumerate(starts):
-                    e = int(starts[i + 1]) if i + 1 < len(starts) else len(verts)
-                    if e - int(s) >= 2:
-                        out.append((float(lvl), np.asarray(verts[int(s) : e], dtype=np.float64)))
-        return out
-
-    if hasattr(cs, "allsegs"):
-        for lvl, seg_list in zip(cs.levels, cs.allsegs):
-            for seg in seg_list:
-                arr = np.asarray(seg, dtype=np.float64)
-                if len(arr) >= 2:
-                    out.append((float(lvl), arr))
-        return out
-
-    for lvl, coll in zip(cs.levels, getattr(cs, "collections", [])):
-        for path in coll.get_paths():
-            verts = np.asarray(path.vertices, dtype=np.float64)
-            if len(verts) >= 2:
-                out.append((float(lvl), verts))
-    return out
-
-
-def _apply_contour_path_effects(cs: Any, effects: list[Any]) -> None:
-    """Attach Matplotlib ``patheffects`` to a ``QuadContourSet`` across versions."""
-    if hasattr(cs, "get_paths") and hasattr(cs, "set_path_effects"):
-        cs.set_path_effects(effects)
-    else:
-        for coll in getattr(cs, "collections", []):
-            coll.set_path_effects(effects)
-
-
-def _choose_dem_contour_intervals(
-    relief_ft: float,
-    ground_width_mi: float,
-    is_overview: bool,
-    contour_mode: str,
-) -> tuple[float | None, float]:
-    """Select ``(minor_interval_ft, index_interval_ft)`` adapted to terrain relief and framing."""
-    if contour_mode == "index" or (contour_mode == "auto" and (is_overview or ground_width_mi >= 1.25)):
-        if relief_ft <= 400.0:
-            return None, 100.0
-        if relief_ft <= 2600.0:
-            return None, 200.0
-        if relief_ft <= 5200.0:
-            return None, 400.0
-        return None, 500.0
-
-    # Zoomed full/auto maps: pick crisp USGS-standard 5:1 minor/index pairs
-    if relief_ft <= 320.0:
-        return 20.0, 100.0
-    if relief_ft <= 2400.0:
-        return 40.0, 200.0
-    return 80.0, 400.0
-
-
-def _estimate_contour_ink_density(
-    polylines: list[tuple[float, Any]],
-    bounds: tuple[float, float, float, float],
-    panel_w_px: int,
-    panel_h_px: int,
-    stroke_px: float = 1.6,
-) -> float:
-    """Estimate fraction of map pixels covered by vector contour polylines."""
-    import numpy as np
-
-    xmin, xmax, ymin, ymax = bounds
-    sx = panel_w_px / max(1e-6, xmax - xmin)
-    sy = panel_h_px / max(1e-6, ymax - ymin)
-    total_len_px = 0.0
-    for _, xy in polylines:
-        dx = np.diff(xy[:, 0]) * sx
-        dy = np.diff(xy[:, 1]) * sy
-        total_len_px += float(np.sum(np.hypot(dx, dy)))
-    area = max(1.0, float(panel_w_px * panel_h_px))
-    return (total_len_px * stroke_px) / area
-
-
-def _draw_dem_contours(
-    ax: Any,
-    dem_ft: Any,
-    bounds: tuple[float, float, float, float],
-    panel_w_px: int,
-    panel_h_px: int,
-    cfg: CairnConfig,
-    is_overview: bool = False,
-) -> list[tuple[float, bool, Any]]:
-    """Render crisp vector contours from a 3DEP DEM grid and return polylines for labeling.
-
-    Returns:
-        List of ``(level_ft, is_index, xy_mercator)`` tuples.
-    """
-    import matplotlib.patheffects as pe
-    import numpy as np
-
-    mp = cfg.maps
-    if mp.contour_mode == "off" or mp.contour_opacity <= 0.0:
-        return []
-
-    xmin, xmax, ymin, ymax = bounds
-    _, mid_lat = mercator_to_lonlat(0.5 * (xmin + xmax), 0.5 * (ymin + ymax))
-    ground_width_mi = ((xmax - xmin) * max(0.2, math.cos(math.radians(mid_lat)))) / 1609.344
-
-    z_min = float(np.nanmin(dem_ft))
-    z_max = float(np.nanmax(dem_ft))
-    relief_ft = max(1.0, z_max - z_min)
-
-    minor_step, index_step = _choose_dem_contour_intervals(
-        relief_ft, ground_width_mi, is_overview=is_overview, contour_mode=mp.contour_mode
-    )
-
-    h, w = dem_ft.shape
-    xs = np.linspace(xmin, xmax, w)
-    ys = np.linspace(ymax, ymin, h)  # Row 0 is ymax (top), row h-1 is ymin (bottom)
-
-    def _levels_for_step(step: float) -> list[float]:
-        lo = math.ceil(z_min / step) * step
-        hi = math.floor(z_max / step) * step
-        if hi < lo:
-            return []
-        vals = np.arange(lo, hi + step * 0.5, step)
-        return [float(round(v, 2)) for v in vals]
-
-    index_levels = _levels_for_step(index_step)
-    index_set = {int(round(v)) for v in index_levels}
-    minor_levels = (
-        [v for v in _levels_for_step(minor_step) if int(round(v)) not in index_set]
-        if minor_step is not None
-        else []
-    )
-
-    line_color = mp.contour_color
-    if not line_color or line_color.strip().lower() in {"original", "none"}:
-        line_color = "#C88A52"
-
-    rendered_polylines: list[tuple[float, bool, Any]] = []
-
-    cs_minor = None
-    minor_polys: list[tuple[float, Any]] = []
-    if minor_levels:
-        cs_minor = ax.contour(
-            xs, ys, dem_ft,
-            levels=minor_levels,
-            colors=[line_color],
-            linewidths=0.72,
-            alpha=0.0,
-            zorder=2.0,
-        )
-        minor_polys = _extract_contour_polylines(cs_minor)
-
-    cs_index = None
-    index_polys: list[tuple[float, Any]] = []
-    if index_levels:
-        cs_index = ax.contour(
-            xs, ys, dem_ft,
-            levels=index_levels,
-            colors=[line_color],
-            linewidths=1.35,
-            alpha=0.0,
-            zorder=2.5,
-        )
-        index_polys = _extract_contour_polylines(cs_index)
-
-    combined_density = _estimate_contour_ink_density(
-        minor_polys + index_polys, bounds, panel_w_px, panel_h_px, stroke_px=1.6
-    )
-    if mp.contour_mode == "auto" and cs_minor is not None and combined_density > mp.contour_max_density and index_polys:
-        if hasattr(cs_minor, "remove"):
-            cs_minor.remove()
-        else:
-            for coll in getattr(cs_minor, "collections", []):
-                coll.remove()
-        cs_minor = None
-        minor_polys = []
-        active_density = _estimate_contour_ink_density(
-            index_polys, bounds, panel_w_px, panel_h_px, stroke_px=2.0
-        )
-    else:
-        active_density = combined_density
-
-    eff_index_alpha = _compute_density_aware_contour_opacity(mp.contour_opacity, active_density)
-    eff_minor_alpha = max(0.28, eff_index_alpha * 0.72)
-    casing_alpha = mp.contour_casing_opacity * min(1.0, eff_index_alpha / 0.75) if mp.contour_casing else 0.0
-
-    def _style_cs(cs_obj: Any, alpha_val: float, casing_lw: float) -> None:
-        if cs_obj is None:
-            return
-        if hasattr(cs_obj, "get_paths") and hasattr(cs_obj, "set_alpha"):
-            cs_obj.set_alpha(alpha_val)
-        else:
-            for coll in getattr(cs_obj, "collections", []):
-                coll.set_alpha(alpha_val)
-        if mp.contour_casing and casing_alpha > 0.0:
-            _apply_contour_path_effects(
-                cs_obj,
-                [
-                    pe.withStroke(linewidth=casing_lw, foreground="#0F172A", alpha=min(0.85, casing_alpha * 1.15)),
-                    pe.Normal(),
-                ],
-            )
-
-    _style_cs(cs_minor, eff_minor_alpha, 1.85)
-    _style_cs(cs_index, eff_index_alpha, 2.75)
-
-    for lvl, xy in index_polys:
-        rendered_polylines.append((lvl, True, xy))
-    for lvl, xy in minor_polys:
-        rendered_polylines.append((lvl, False, xy))
-
-    return rendered_polylines
-
-
-def _draw_dynamic_contour_labels(
-    ax: Any,
-    contour_polylines: list[tuple[float, bool, Any]],
-    bounds: tuple[float, float, float, float],
-    panel_w_px: int,
-    panel_h_px: int,
-    avoid_boxes_px: list[tuple[float, float, float, float]],
-    track_pts_px: list[tuple[float, float]],
-    cfg: CairnConfig,
-    is_overview: bool = False,
-) -> int:
-    """Dynamically place tangent-aligned, crowding-free elevation labels along vector contours.
-
-    Pass 1 labels all **index contours** (with automatic repeat labels every
-    ~310 px along long contours spanning wide maps). Pass 2 fills in
-    **intermediate contours** wherever open space clears ``contour_label_spacing_px``
-    without colliding with photo badges, Start/Stop dots, GNIS/waypoint names,
-    the active trail track, or HUD corners.
-    """
-    import matplotlib.patheffects as pe
-    import numpy as np
-
-    mp = cfg.maps
-    max_labels = min(mp.contour_max_labels, 26) if is_overview else mp.contour_max_labels
-    if not contour_polylines or max_labels <= 0:
-        return 0
-
-    xmin, xmax, ymin, ymax = bounds
-    span_x = max(1e-6, xmax - xmin)
-    span_y = max(1e-6, ymax - ymin)
-
-    occupied_boxes: list[tuple[float, float, float, float]] = [
-        (0.0, panel_h_px - 92.0, min(panel_w_px * 0.30, 350.0), float(panel_h_px)),
-        (panel_w_px - 102.0, 0.0, float(panel_w_px), 112.0),
-        (panel_w_px - 440.0, panel_h_px - 36.0, float(panel_w_px), float(panel_h_px)),
-    ]
-    occupied_boxes.extend(avoid_boxes_px)
-
-    if len(track_pts_px) > 120:
-        step = max(1, len(track_pts_px) // 120)
-        sampled_track = track_pts_px[::step]
-    else:
-        sampled_track = track_pts_px
-
-    prepared: list[tuple[bool, float, float, Any, Any]] = []
-    for lvl, is_idx, xy_merc in contour_polylines:
-        px = (xy_merc[:, 0] - xmin) / span_x * panel_w_px
-        py = (ymax - xy_merc[:, 1]) / span_y * panel_h_px
-        pts = np.column_stack([px, py])
-        seg_lens = np.hypot(np.diff(px), np.diff(py))
-        cum_s = np.concatenate([[0.0], np.cumsum(seg_lens)])
-        total_s = float(cum_s[-1])
-        if total_s < 46.0:
-            continue
-        prepared.append((is_idx, total_s, lvl, pts, cum_s))
-
-    prepared.sort(key=lambda item: (0 if item[0] else 1, -item[1]))
-
-    min_sep = float(mp.contour_label_spacing_px)
-    repeat_arc_px = 310.0 if not is_overview else 350.0
-    repeat_euclid_px = 215.0 if not is_overview else 250.0
-    margin_x = 24.0
-    margin_y = 18.0
-
-    if not mp.contour_color or mp.contour_color.strip().lower() in {"original", "none"}:
-        idx_lbl_color = "#F5D0A9"
-        min_lbl_color = "#E2B486"
-    elif mp.contour_color.strip().upper() == "#BAE6FD":
-        idx_lbl_color = "#E0F2FE"
-        min_lbl_color = "#BAE6FD"
-    else:
-        idx_lbl_color = mp.contour_color
-        min_lbl_color = mp.contour_color
-
-    placed_centers: list[tuple[float, float]] = []
-    placed_count = 0
-
-    for is_idx, total_s, lvl, pts, cum_s in prepared:
-        if placed_count >= max_labels:
-            break
-
-        text_str = f"{int(round(lvl))}"
-        font_sz = 7.4 if is_idx else 6.6
-        txt_w_px = max(22.0, len(text_str) * (font_sz * 0.78) + 5.0)
-        txt_h_px = font_sz * 1.45 + 2.0
-
-        end_pad = min(26.0, total_s * 0.22)
-        if total_s - 2.0 * end_pad < 8.0:
-            sample_s = [total_s * 0.5]
-        else:
-            n_cand = max(2, int((total_s - 2.0 * end_pad) / 16.0) + 1)
-            sample_s = np.linspace(end_pad, total_s - end_pad, n_cand).tolist()
-
-        poly_cands: list[dict[str, Any]] = []
-        for s_val in sample_s:
-            idx_pt = max(0, min(len(pts) - 1, int(np.searchsorted(cum_s, s_val))))
-            cx, cy = float(pts[idx_pt, 0]), float(pts[idx_pt, 1])
-
-            if not (margin_x <= cx <= panel_w_px - margin_x and margin_y <= cy <= panel_h_px - margin_y):
-                continue
-
-            lo_s = max(0.0, s_val - 18.0)
-            hi_s = min(total_s, s_val + 18.0)
-            lo_i = max(0, min(len(pts) - 1, int(np.searchsorted(cum_s, lo_s))))
-            hi_i = max(0, min(len(pts) - 1, int(np.searchsorted(cum_s, hi_s))))
-            if hi_i == lo_i:
-                lo_i = max(0, idx_pt - 1)
-                hi_i = min(len(pts) - 1, idx_pt + 1)
-            dx = float(pts[hi_i, 0] - pts[lo_i, 0])
-            dy = float(pts[hi_i, 1] - pts[lo_i, 1])
-            chord = math.hypot(dx, dy)
-            arc = max(1e-6, float(cum_s[hi_i] - cum_s[lo_i]))
-            if chord < 6.0:
-                continue
-            straightness = min(1.0, chord / arc)
-            if straightness < 0.88:
-                continue
-
-            angle_deg = math.degrees(math.atan2(-dy, dx))
-            if angle_deg > 90.0:
-                angle_deg -= 180.0
-            elif angle_deg < -90.0:
-                angle_deg += 180.0
-
-            rad = math.radians(angle_deg)
-            hw = 0.5 * (txt_w_px * abs(math.cos(rad)) + txt_h_px * abs(math.sin(rad))) + 3.0
-            hh = 0.5 * (txt_w_px * abs(math.sin(rad)) + txt_h_px * abs(math.cos(rad))) + 2.5
-            box = (cx - hw, cy - hh, cx + hw, cy + hh)
-
-            if (
-                box[0] < margin_x - 4.0
-                or box[2] > panel_w_px - margin_x + 4.0
-                or box[1] < margin_y - 4.0
-                or box[3] > panel_h_px - margin_y + 4.0
-            ):
-                continue
-
-            if sampled_track:
-                if min(_point_to_box_dist_px(tx0, ty0, box) for tx0, ty0 in sampled_track) < 13.0:
-                    continue
-
-            poly_cands.append(
-                {
-                    "s": s_val,
-                    "cx": cx,
-                    "cy": cy,
-                    "angle": angle_deg,
-                    "straight": straightness,
-                    "box": box,
-                }
-            )
-
-        if not poly_cands:
-            continue
-
-        max_on_this_poly = (
-            min(3, max(1, int(total_s // repeat_arc_px) + 1))
-            if is_idx
-            else min(2, max(1, int(total_s // (repeat_arc_px * 1.25)) + 1))
-        )
-        placed_on_poly: list[tuple[float, float, float]] = []
-
-        for _ in range(max_on_this_poly):
-            if placed_count >= max_labels:
-                break
-
-            best_cand = None
-            best_score = -1e9
-
-            for cand in poly_cands:
-                cx, cy, s_val, box = cand["cx"], cand["cy"], cand["s"], cand["box"]
-
-                if any(
-                    abs(s_val - ps) < repeat_arc_px or math.hypot(cx - pcx, cy - pcy) < repeat_euclid_px
-                    for ps, pcx, pcy in placed_on_poly
-                ):
-                    continue
-
-                if placed_centers:
-                    min_other_d = min(math.hypot(cx - ox, cy - oy) for ox, oy in placed_centers)
-                    req_sep = min_sep * (0.86 if is_idx else 1.0)
-                    if min_other_d < req_sep:
-                        continue
-                else:
-                    min_other_d = 240.0
-
-                if any(_boxes_overlap(box, ob, pad=3.0) for ob in occupied_boxes):
-                    continue
-
-                edge_dist = min(cx, panel_w_px - cx, cy, panel_h_px - cy)
-                score = (
-                    min(min_other_d, 220.0) * 1.35
-                    + cand["straight"] * 90.0
-                    + min(edge_dist, 90.0) * 0.45
-                    - abs(cand["angle"]) * 0.25
-                )
-                if score > best_score:
-                    best_score = score
-                    best_cand = cand
-
-            if best_cand is None:
-                break
-
-            cx, cy = best_cand["cx"], best_cand["cy"]
-            mx = xmin + (cx / panel_w_px) * span_x
-            my = ymax - (cy / panel_h_px) * span_y
-
-            ax.text(
-                mx,
-                my,
-                text_str,
-                color=idx_lbl_color if is_idx else min_lbl_color,
-                fontsize=font_sz,
-                fontweight="bold" if is_idx else "normal",
-                alpha=0.95 if is_idx else 0.88,
-                rotation=best_cand["angle"],
-                rotation_mode="anchor",
-                ha="center",
-                va="center",
-                bbox={
-                    "boxstyle": "round,pad=0.08",
-                    "facecolor": "#0F172A",
-                    "edgecolor": "none",
-                    "alpha": 0.58 if is_idx else 0.48,
-                },
-                path_effects=[pe.withStroke(linewidth=2.2 if is_idx else 1.8, foreground="#0F172A")],
-                zorder=9.0 if is_idx else 8.8,
-            )
-
-            occupied_boxes.append(best_cand["box"])
-            placed_centers.append((cx, cy))
-            placed_on_poly.append((best_cand["s"], cx, cy))
-            placed_count += 1
-
-    return placed_count
-
-
-# =============================================================================
-# Prominent Geographic Feature Labels (USGS GNIS Vector Query + Caching)
-# =============================================================================
-
-# Prominence rank (lower = higher priority) and visual category by GNIS feature class
-GNIS_CLASS_PRIORITY: dict[str, tuple[int, str]] = {
-    # Peaks, buttes, temples, points, cliffs, arches, saddles
-    "summit": (1, "peak"),
-    "pillar": (1, "peak"),
-    "arch": (1, "peak"),
-    "cape": (1, "peak"),
-    "cliff": (1, "peak"),
-    "gap": (1, "peak"),
-    "crater": (1, "peak"),
-    # Springs, rapids, falls, water landmarks
-    "spring": (2, "water"),
-    "rapids": (2, "water"),
-    "falls": (2, "water"),
-    "lake": (2, "water"),
-    "reservoir": (2, "water"),
-    "bend": (2, "water"),
-    "bar": (3, "water"),
-    "stream": (3, "stream"),
-    # Valleys, canyons, basins, ridges, benches
-    "ridge": (2, "landform"),
-    "bench": (2, "landform"),
-    "basin": (2, "landform"),
-    "valley": (3, "landform"),
-    "range": (3, "landform"),
-    "flat": (3, "landform"),
-    "slope": (3, "landform"),
-    "area": (3, "landform"),
-    # Trails, camps, historic cultural sites
-    "trail": (2, "cultural"),
-    "locale": (3, "cultural"),
-    "park": (3, "cultural"),
-    "mine": (4, "cultural"),
-    "building": (4, "cultural"),
-    "populated place": (4, "cultural"),
-}
-
-# Skip noisy non-backcountry GNIS classes (e.g., cemeteries, churches, gauges)
-GNIS_IGNORED_CLASSES: frozenset[str] = frozenset({
-    "cemetery", "church", "school", "post office", "hospital", "tower", "well", "oilfield", "civil",
-})
-
-
-def _clean_gnis_feature_name(raw_name: str) -> str:
-    """Shorten verbose GNIS suffixes like ``'(historical)'`` for compact map labels."""
-    name = raw_name.strip()
-    name = re.sub(r"\s*\(historical\)\s*$", " (Hist.)", name, flags=re.IGNORECASE)
-    return name
-
-
-def _query_cached_gnis_layer(
-    layer_id: int,
-    layer_tag: str,
-    bounds: tuple[float, float, float, float],
-    cache_dir: Path,
-    offline: bool = False,
-) -> list[dict]:
-    """Query one USGS GNIS MapServer layer inside ``bounds`` (cached as JSON on disk)."""
-    xmin, xmax, ymin, ymax = bounds
-    # Quantize bounds to 50 m so slight layout tweaks reuse the same JSON cache
-    q_box = (
-        math.floor(xmin / 50.0) * 50.0,
-        math.floor(ymin / 50.0) * 50.0,
-        math.ceil(xmax / 50.0) * 50.0,
-        math.ceil(ymax / 50.0) * 50.0,
-    )
-    key_str = f"gnis_{layer_id}|{q_box[0]:.0f},{q_box[1]:.0f},{q_box[2]:.0f},{q_box[3]:.0f}"
-    digest = hashlib.sha1(key_str.encode("utf-8")).hexdigest()[:16]
-    cache_path = cache_dir / "gnis" / f"L{layer_id}_{layer_tag}" / f"{digest}.json"
-
-    data: dict[str, Any] | None = None
-    if cache_path.is_file():
-        try:
-            data = json.loads(cache_path.read_text(encoding="utf-8"))
-        except Exception:
-            data = None
-
-    if data is None:
-        if offline:
-            return []
-        params = urllib.parse.urlencode(
-            {
-                "where": "1=1",
-                "geometry": f"{q_box[0]:.1f},{q_box[1]:.1f},{q_box[2]:.1f},{q_box[3]:.1f}",
-                "geometryType": "esriGeometryEnvelope",
-                "inSR": "3857",
-                "spatialRel": "esriSpatialRelIntersects",
-                "outFields": "gaz_name,gaz_featureclass",
-                "returnGeometry": "true",
-                "outSR": "4326",
-                "resultRecordCount": "100",
-                "f": "json",
-            }
-        )
-        raw = _download_bytes(f"{USGS_GNIS_QUERY_BASE}/{layer_id}/query?{params}", timeout_sec=12.0, retries=1)
-        if not raw:
-            return []
-        try:
-            data = json.loads(raw.decode("utf-8", errors="replace"))
-            if isinstance(data, dict) and "features" in data:
-                cache_path.parent.mkdir(parents=True, exist_ok=True)
-                cache_path.write_text(json.dumps(data), encoding="utf-8")
-            else:
-                return []
-        except Exception:
-            return []
-
-    out: list[dict] = []
-    for feat in data.get("features") or []:
-        attrs = feat.get("attributes") or {}
-        geom = feat.get("geometry") or {}
-        raw_name = str(attrs.get("gaz_name") or "").strip()
-        fclass = str(attrs.get("gaz_featureclass") or "").strip().lower()
-        lon = geom.get("x")
-        lat = geom.get("y")
-        if not raw_name or lon is None or lat is None:
-            continue
-        if fclass in GNIS_IGNORED_CLASSES:
-            continue
-        prio, category = GNIS_CLASS_PRIORITY.get(fclass, (3, "landform"))
-        if layer_id == 12:
-            prio = max(prio, 3)
-            category = "cultural"
-        out.append(
-            {
-                "name": _clean_gnis_feature_name(raw_name),
-                "lat": float(lat),
-                "lon": float(lon),
-                "feature_class": fclass,
-                "category": category,
-                "priority": prio,
-                "source": "gnis",
-            }
-        )
-    return out
-
-
-def fetch_gnis_features(
-    bounds: tuple[float, float, float, float],
-    cache_dir: Path,
-    offline: bool = False,
-) -> list[dict]:
-    """Fetch and deduplicate prominent USGS GNIS geographic features within ``bounds``."""
-    all_feats: list[dict] = []
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futs = [
-            pool.submit(_query_cached_gnis_layer, lid, ltag, bounds, cache_dir, offline)
-            for lid, ltag in USGS_GNIS_QUERY_LAYERS
-        ]
-        for fut in as_completed(futs):
-            try:
-                all_feats.extend(fut.result())
-            except Exception:
-                continue
-
-    # Deduplicate by lowercased feature name, keeping highest priority (lowest rank)
-    best_by_name: dict[str, dict] = {}
-    for f in all_feats:
-        key = f["name"].lower()
-        prev = best_by_name.get(key)
-        if prev is None or f["priority"] < prev["priority"]:
-            best_by_name[key] = f
-
-    return sorted(best_by_name.values(), key=lambda x: (x["priority"], x["name"].lower()))
 
 
 # =============================================================================
@@ -2191,47 +670,6 @@ def prepare_unit_for_mapping(
     }
 
 
-def slice_gpx_points_for_unit(gpx: dict, unit: dict) -> list[dict]:
-    """Return GPX trackpoints strictly spanning ``unit`` with interpolated endpoints."""
-    if unit["is_offsite"] or unit["is_stationary"]:
-        return []
-
-    pts = gpx["points"]
-    if not pts:
-        return []
-
-    t0 = max(pts[0]["ts"], unit["ts_start"])
-    t1 = min(pts[-1]["ts"], unit["ts_end"])
-    if t1 <= t0:
-        return []
-
-    start_interp = interpolate_gpx(gpx, t0)
-    end_interp = interpolate_gpx(gpx, t1)
-
-    sliced: list[dict] = [
-        {
-            "ts": t0,
-            "time_utc": datetime.fromtimestamp(t0, tz=timezone.utc),
-            "lat": start_interp["lat"],
-            "lon": start_interp["lon"],
-            "ele_ft": start_interp["ele_ft"],
-            "cum_mi": start_interp["cum_mi"],
-        }
-    ]
-    for p in pts:
-        if t0 < p["ts"] < t1:
-            sliced.append(p)
-    sliced.append(
-        {
-            "ts": t1,
-            "time_utc": datetime.fromtimestamp(t1, tz=timezone.utc),
-            "lat": end_interp["lat"],
-            "lon": end_interp["lon"],
-            "ele_ft": end_interp["ele_ft"],
-            "cum_mi": end_interp["cum_mi"],
-        }
-    )
-    return sliced
 
 
 # =============================================================================
@@ -2568,13 +1006,6 @@ def _draw_offline_grid_fallback(ax: Any, bounds: tuple[float, float, float, floa
     )
 
 
-def _is_breadcrumb_gpx(gpx: dict) -> bool:
-    """Return ``True`` if ``gpx`` was synthesized in point-to-point breadcrumb mode."""
-    if gpx.get("gpx_source_mode") == "breadcrumb":
-        return True
-    name_low = str(gpx.get("name") or "").lower()
-    desc_low = str(gpx.get("gpx_description") or "").lower()
-    return ("mode=breadcrumb" in desc_low) or (name_low.startswith("photo-") and "breadcrumb" in name_low)
 
 
 def _draw_elevation_panel(
@@ -2603,7 +1034,7 @@ def _draw_elevation_panel(
     y_lo = ymin - yrange * 0.14
     y_hi = ymax + yrange * 0.18
 
-    is_breadcrumb = _is_breadcrumb_gpx(gpx)
+    is_breadcrumb = is_breadcrumb_gpx(gpx)
     ele_ls = (0, (4.0, 3.0)) if is_breadcrumb else "-"
 
     # Base full-day elevation curve & subtle fill
@@ -2773,13 +1204,13 @@ def render_day_overview_map(
     )
 
     use_dem_contours = (
-        _preset_supports_usgs_contours(preset)
+        preset_supports_usgs_contours(preset)
         and mp.contour_source == "3dep_dem"
         and mp.contour_mode != "off"
         and mp.contour_opacity > 0.0
     )
     dem_ft = (
-        _fetch_cached_dem_grid(bounds, panel_w_px, panel_h_px, mp.tile_cache_dir, offline=offline)
+        fetch_cached_dem_grid(bounds, panel_w_px, panel_h_px, mp.tile_cache_dir, offline=offline)
         if use_dem_contours
         else None
     )
@@ -2808,12 +1239,12 @@ def render_day_overview_map(
         _draw_offline_grid_fallback(ax_map, bounds)
 
     contour_polylines = (
-        _draw_dem_contours(ax_map, dem_ft, bounds, panel_w_px, panel_h_px, cfg, is_overview=True)
+        draw_dem_contours(ax_map, dem_ft, bounds, panel_w_px, panel_h_px, cfg, is_overview=True)
         if dem_ft is not None
         else []
     )
 
-    is_breadcrumb = _is_breadcrumb_gpx(gpx)
+    is_breadcrumb = is_breadcrumb_gpx(gpx)
 
     # Full-day context track (dark casing + bright muted line; dotted in breadcrumb mode)
     tx, ty = zip(*(lonlat_to_mercator(p["lon"], p["lat"]) for p in pts))
@@ -2912,7 +1343,7 @@ def render_day_overview_map(
             ((mx0 - xmin) / span_x * panel_w_px, (ymax - my0) / span_y * panel_h_px)
             for mx0, my0 in zip(tx, ty)
         ]
-        _draw_dynamic_contour_labels(
+        draw_dynamic_contour_labels(
             ax_map,
             contour_polylines,
             bounds,
@@ -3243,13 +1674,13 @@ def render_unit_map(
     )
 
     use_dem_contours = (
-        _preset_supports_usgs_contours(preset)
+        preset_supports_usgs_contours(preset)
         and mp.contour_source == "3dep_dem"
         and mp.contour_mode != "off"
         and mp.contour_opacity > 0.0
     )
     dem_ft = (
-        _fetch_cached_dem_grid(bounds, panel_w_px, panel_h_px, mp.tile_cache_dir, offline=offline)
+        fetch_cached_dem_grid(bounds, panel_w_px, panel_h_px, mp.tile_cache_dir, offline=offline)
         if use_dem_contours
         else None
     )
@@ -3280,12 +1711,12 @@ def render_unit_map(
         _draw_offline_grid_fallback(ax_map, bounds)
 
     contour_polylines = (
-        _draw_dem_contours(ax_map, dem_ft, bounds, panel_w_px, panel_h_px, cfg, is_overview=False)
+        draw_dem_contours(ax_map, dem_ft, bounds, panel_w_px, panel_h_px, cfg, is_overview=False)
         if dem_ft is not None
         else []
     )
 
-    is_breadcrumb = _is_breadcrumb_gpx(gpx)
+    is_breadcrumb = is_breadcrumb_gpx(gpx)
 
     # 1. Muted full-day context track beneath the zoomed view
     context_pts_px: list[tuple[float, float]] = []
@@ -3447,7 +1878,7 @@ def render_unit_map(
         max_labels=10,
     )
     if contour_polylines:
-        _draw_dynamic_contour_labels(
+        draw_dynamic_contour_labels(
             ax_map,
             contour_polylines,
             bounds,
@@ -3547,295 +1978,50 @@ def render_unit_map(
     return len(clusters), total_wedges
 
 
-# =============================================================================
-# Annotated GPX Exporter (for onX Backcountry)
-# =============================================================================
-
-def _build_gpx_objects_for_day(
-    day_plan: dict,
-    prepared_units: list[dict],
-    cfg: CairnConfig,
-) -> tuple[list[gpxpy.gpx.GPXTrack], list[gpxpy.gpx.GPXWaypoint]]:
-    """Construct GPX 1.1 tracks and waypoints for one trip day."""
-    gpx_data = day_plan["gpx"]
-    ag = cfg.annotated_gpx
-    tz_lbl = cfg.trip.tz_label
-
-    tracks: list[gpxpy.gpx.GPXTrack] = []
-    waypoints: list[gpxpy.gpx.GPXWaypoint] = []
-
-    # 1. Full-day unaltered context track
-    if ag.include_full_day_track and gpx_data["points"]:
-        full_trk = gpxpy.gpx.GPXTrack(
-            name=f"Day {day_plan['day_num']:02d} Full Track — {gpx_data['route_title']}",
-            description=(
-                f"{day_plan['date_str']} | {gpx_data['total_mi']:.2f} mi | "
-                f"+{gpx_data['total_gain_ft']:,.0f}/-{gpx_data['total_loss_ft']:,.0f} ft"
-            ),
-        )
-        seg = gpxpy.gpx.GPXTrackSegment()
-        for p in gpx_data["points"]:
-            ele_m = (p["ele_ft"] / 3.28084) if p["ele_ft"] is not None else None
-            seg.points.append(
-                gpxpy.gpx.GPXTrackPoint(
-                    latitude=p["lat"],
-                    longitude=p["lon"],
-                    elevation=round(ele_m, 2) if ele_m is not None else None,
-                    time=p["time_utc"],
-                )
-            )
-        full_trk.segments.append(seg)
-        tracks.append(full_trk)
-
-    # 2. Per-unit sliced tracks & Start/End (or Camp) waypoints
-    for u in prepared_units:
-        title_suffix = f" — {u['title']}" if u["title"] else ""
-        mile_tag = (
-            f"mi {u['mile_start']:.2f}–{u['mile_end']:.2f}"
-            if u["mile_span"] >= 0.01
-            else f"mi {u['mile_start']:.2f}"
-        )
-        time_tag = f"{u['time_start']:%H:%M}–{u['time_end']:%H:%M} {tz_lbl}"
-
-        # Per-unit selectable <trk> for active trail units
-        if ag.include_unit_tracks and (not u["is_stationary"]) and (not u["is_offsite"]):
-            u_slice = slice_gpx_points_for_unit(gpx_data, u)
-            if len(u_slice) >= 2:
-                u_trk = gpxpy.gpx.GPXTrack(
-                    name=f"{u['unit_id']}{title_suffix} ({mile_tag})",
-                    description=f"{day_plan['date_str']} | {time_tag} | {u['kept_count']} items | {mile_tag}",
-                )
-                u_seg = gpxpy.gpx.GPXTrackSegment()
-                for p in u_slice:
-                    ele_m = (p["ele_ft"] / 3.28084) if p["ele_ft"] is not None else None
-                    u_seg.points.append(
-                        gpxpy.gpx.GPXTrackPoint(
-                            latitude=p["lat"],
-                            longitude=p["lon"],
-                            elevation=round(ele_m, 2) if ele_m is not None else None,
-                            time=p["time_utc"],
-                        )
-                    )
-                u_trk.segments.append(u_seg)
-                tracks.append(u_trk)
-
-        # Boundary <wpt> markers
-        if ag.include_unit_waypoints:
-            if u["is_offsite"]:
-                coords = [(it["pin_lat"], it["pin_lon"]) for it in u["plottable_items"]]
-                if coords:
-                    lat = sum(c[0] for c in coords) / len(coords)
-                    lon = sum(c[1] for c in coords) / len(coords)
-                    waypoints.append(
-                        gpxpy.gpx.GPXWaypoint(
-                            latitude=lat,
-                            longitude=lon,
-                            name=f"{u['unit_id']} Off-Site",
-                            description=f"{u['unit_id']}{title_suffix} | {time_tag} | {u['kept_count']} items",
-                        )
-                    )
-            elif u["is_stationary"]:
-                lat, lon, _ = u["start_coords"]
-                if lat is not None and lon is not None:
-                    ele_m = (u["ele_start"] / 3.28084) if u["ele_start"] is not None else None
-                    waypoints.append(
-                        gpxpy.gpx.GPXWaypoint(
-                            latitude=lat,
-                            longitude=lon,
-                            elevation=round(ele_m, 2) if ele_m is not None else None,
-                            name=f"{u['unit_id']} Camp",
-                            description=f"{u['unit_id']}{title_suffix} | {u['phase_str']} | {time_tag} | {mile_tag}",
-                        )
-                    )
-            else:
-                s_lat, s_lon, _ = u["start_coords"]
-                e_lat, e_lon, _ = u["end_coords"]
-                if s_lat is not None and s_lon is not None:
-                    s_ele_m = (u["ele_start"] / 3.28084) if u["ele_start"] is not None else None
-                    waypoints.append(
-                        gpxpy.gpx.GPXWaypoint(
-                            latitude=s_lat,
-                            longitude=s_lon,
-                            elevation=round(s_ele_m, 2) if s_ele_m is not None else None,
-                            name=f"{u['unit_id']} Start",
-                            description=f"{u['unit_id']} Start{title_suffix} | {u['time_start']:%H:%M} {tz_lbl} | mi {u['mile_start']:.2f}",
-                        )
-                    )
-                if e_lat is not None and e_lon is not None:
-                    e_ele_m = (u["ele_end"] / 3.28084) if u["ele_end"] is not None else None
-                    waypoints.append(
-                        gpxpy.gpx.GPXWaypoint(
-                            latitude=e_lat,
-                            longitude=e_lon,
-                            elevation=round(e_ele_m, 2) if e_ele_m is not None else None,
-                            name=f"{u['unit_id']} End",
-                            description=f"{u['unit_id']} End{title_suffix} | {u['time_end']:%H:%M} {tz_lbl} | mi {u['mile_end']:.2f}",
-                        )
-                    )
-
-    return tracks, waypoints
-
-
-def write_annotated_gpx_file(
-    tracks: list[gpxpy.gpx.GPXTrack],
-    waypoints: list[gpxpy.gpx.GPXWaypoint],
-    out_path: Path,
-    name: str,
-) -> Path:
-    """Serialize tracks and waypoints into a clean GPX 1.1 XML file."""
-    gpx = gpxpy.gpx.GPX()
-    gpx.creator = "cairn-log export_maps.py"
-    gpx.name = name
-    gpx.tracks.extend(tracks)
-    gpx.waypoints.extend(waypoints)
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(gpx.to_xml(version="1.1"), encoding="utf-8")
-    return out_path
-
-
-def archive_source_gpx(source_gpx_path: Path, out_dir: Path) -> Path:
-    """Copy a day's original source ``.gpx`` track into ``output/<date>/_maps/``.
-
-    Preserves original filename and file timestamps via ``shutil.copy2`` while
-    guarding against copying a file onto itself. Never modifies the source file
-    in ``data/gpx/``.
-    """
-    dest_path = out_dir / source_gpx_path.name
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    if source_gpx_path.resolve() != dest_path.resolve():
-        shutil.copy2(source_gpx_path, dest_path)
-    return dest_path
 
 
 # =============================================================================
 # CLI & Orchestration Entry Point
 # =============================================================================
 
-def parse_args() -> argparse.Namespace:
-    """Parse CLI options for target selection, basemap presets, and GPX exports."""
-    parser = argparse.ArgumentParser(
-        description=(
-            "Render full-day overview maps, zoomed story-unit topo/hybrid maps "
-            "(with clustered photo pins & 3-tier camera view wedges), and optional "
-            "onX Backcountry annotated GPX files."
-        )
-    )
-    parser.add_argument(
-        "--config",
-        type=Path,
-        default=None,
-        help=f"Path to YAML configuration file (default: {DEFAULT_CONFIG_PATH}).",
-    )
-    parser.add_argument(
-        "--day",
-        nargs="+",
-        help="Day number(s) (e.g., 1 2) or ISO date(s) (e.g., 2026-11-22) to export.",
-    )
-    parser.add_argument(
-        "--unit",
-        nargs="+",
-        help="Specific story-unit ID(s) to render (e.g., Day01_01 Day01_03).",
-    )
-    parser.add_argument(
-        "--all",
-        action="store_true",
-        help="Export all discovered trip days.",
-    )
-    parser.add_argument(
-        "--basemap",
-        type=str,
-        default=None,
-        help=f"Override maps.basemap ({', '.join(BASEMAP_PRESETS.keys())}).",
-    )
-    parser.add_argument(
-        "--contours",
-        choices=("auto", "index", "full", "off"),
-        default=None,
-        help="Override maps.contour_mode for USGS.Hybrid (auto, index, full, off).",
-    )
-    parser.add_argument(
-        "--contour-color",
-        type=str,
-        default=None,
-        help="Override maps.contour_color (e.g., '#BAE6FD', '#F1F5F9', or 'original').",
-    )
-    parser.add_argument(
-        "--contour-source",
-        choices=("3dep_dem", "usgs_raster"),
-        default=None,
-        help="Override maps.contour_source (3dep_dem vector contours + dynamic labels, or usgs_raster).",
-    )
-
+def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
+    """Register ``maps`` subcommand arguments onto ``parser``."""
+    parser.add_argument("--day", nargs="+", help="Day number(s) (e.g., 1 2) or ISO date(s) (e.g., 2026-11-22).")
+    parser.add_argument("--unit", nargs="+", help="Specific story-unit ID(s) to render (e.g., Day01_01 Day01_03).")
+    parser.add_argument("--all", action="store_true", help="Export all discovered trip days.")
+    parser.add_argument("--basemap", type=str, default=None, help=f"Override maps.basemap ({', '.join(BASEMAP_PRESETS.keys())}).")
+    parser.add_argument("--contours", choices=("auto", "index", "full", "off"), default=None, help="Override maps.contour_mode.")
+    parser.add_argument("--contour-color", type=str, default=None, help="Override maps.contour_color ('#BAE6FD', '#F1F5F9', 'original').")
+    parser.add_argument("--contour-source", choices=("3dep_dem", "usgs_raster"), default=None, help="Override maps.contour_source.")
     mode_group = parser.add_mutually_exclusive_group()
-    mode_group.add_argument(
-        "--gpx-only",
-        action="store_true",
-        help="Export annotated GPX files only (skip rendering map JPEGs and tile downloads).",
-    )
-    mode_group.add_argument(
-        "--maps-only",
-        action="store_true",
-        help="Render map JPEGs only (skip annotated GPX even if enabled in config.yml).",
-    )
-
-    parser.add_argument(
-        "--gpx",
-        action="store_true",
-        help="Also export per-day annotated GPX files for onX Backcountry.",
-    )
-    parser.add_argument(
-        "--combine-gpx",
-        action="store_true",
-        help="Also export one combined output/trip_annotated.gpx across all selected days.",
-    )
-    parser.add_argument(
-        "--no-overview",
-        action="store_true",
-        help="Skip rendering DayXX_overview_map.jpg.",
-    )
-    parser.add_argument(
-        "--no-elevation",
-        action="store_true",
-        help="Omit the bottom elevation profile strip from map cards.",
-    )
-    parser.add_argument(
-        "--no-directions",
-        action="store_true",
-        help="Disable Tier 2 caption-parsed camera directions (keep Tier 1 EXIF only).",
-    )
-    parser.add_argument(
-        "--no-features",
-        action="store_true",
-        help="Disable USGS GNIS geographic feature name labels (keep data/waypoints.csv only).",
-    )
-    parser.add_argument(
-        "--no-archive-gpx",
-        action="store_true",
-        help="Skip archiving each day's source .gpx file into output/<date>/_maps/.",
-    )
-    parser.add_argument(
-        "--no-sync-output",
-        action="store_true",
-        help="Ignore existing output/<date>/DayXX_YY/ folders and use config/DP unit splits directly.",
-    )
-    parser.add_argument(
-        "--offline",
-        action="store_true",
-        help="Use cached tiles only (never attempt network tile/overlay downloads).",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Preview planned map cards, pin clusters, and GPX exports without writing files.",
-    )
-    return parser.parse_args()
+    mode_group.add_argument("--gpx-only", action="store_true", help="Export annotated GPX files only (no matplotlib/tiles).")
+    mode_group.add_argument("--maps-only", action="store_true", help="Render map JPEGs only (skip annotated GPX).")
+    parser.add_argument("--gpx", action="store_true", help="Also export per-day annotated GPX files for onX Backcountry.")
+    parser.add_argument("--combine-gpx", action="store_true", help="Also export combined output/trip_annotated.gpx.")
+    parser.add_argument("--no-overview", action="store_true", help="Skip rendering DayXX_overview_map.jpg.")
+    parser.add_argument("--no-elevation", action="store_true", help="Omit the bottom elevation profile strip.")
+    parser.add_argument("--no-directions", action="store_true", help="Disable Tier 2 caption-parsed camera directions.")
+    parser.add_argument("--no-features", action="store_true", help="Disable USGS GNIS geographic feature name labels.")
+    parser.add_argument("--no-archive-gpx", action="store_true", help="Skip archiving each day's source .gpx into _maps/.")
+    parser.add_argument("--no-sync-output", action="store_true", help="Ignore existing output/<date>/DayXX_YY/ folders.")
+    parser.add_argument("--offline", action="store_true", help="Use cached tiles only (never make network requests).")
+    parser.add_argument("--dry-run", action="store_true", help="Preview planned outputs without writing files.")
 
 
-def main() -> int:
-    """Entry point: load config, build trip plan, and export maps and/or annotated GPX."""
-    args = parse_args()
-    cfg = load_config(args.config)
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse standalone CLI options for annotated map & GPX export."""
+    parser = argparse.ArgumentParser(
+        description="Render annotated topo map cards and optional onX Backcountry GPX files."
+    )
+    parser.add_argument("--config", type=Path, default=None, help=f"Path to YAML config (default: {DEFAULT_CONFIG_PATH}).")
+    parser.add_argument("--trip", type=str, default=None, help="Trip slug inside trips/ or full/NAS path.")
+    add_cli_arguments(parser)
+    return parser.parse_args(argv)
+
+
+def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
+    """Render annotated map cards, archive source GPX tracks, and export optional onX GPX files."""
+    cfg = cfg or load_config(getattr(args, "config", None), trip=getattr(args, "trip", None))
 
     # Apply per-run CLI overrides onto effective runtime flags
     do_maps = not args.gpx_only
@@ -3926,8 +2112,8 @@ def main() -> int:
     # Load descriptions (for polished titles + Tier 2 viewing directions)
     descriptions = load_descriptions_by_unit(cfg)
 
-    combined_tracks: list[gpxpy.gpx.GPXTrack] = []
-    combined_waypoints: list[gpxpy.gpx.GPXWaypoint] = []
+    combined_tracks: list[Any] = []
+    combined_waypoints: list[Any] = []
     maps_written = 0
     gpx_written = 0
     source_gpx_archived = 0
@@ -4000,7 +2186,7 @@ def main() -> int:
 
         # 3. Per-day annotated GPX for onX Backcountry
         if do_gpx:
-            day_trks, day_wpts = _build_gpx_objects_for_day(dp, prepared_selected, cfg)
+            day_trks, day_wpts = build_gpx_objects_for_day(dp, prepared_selected, cfg)
             combined_tracks.extend(day_trks)
             combined_waypoints.extend(day_wpts)
             gpx_path = out_dir / f"Day{day_num:02d}_{date_str}_annotated.gpx"
@@ -4048,6 +2234,10 @@ def main() -> int:
                 f"({len(combined_tracks)} tracks, {len(combined_waypoints)} waypoints)"
             )
 
+    if (not args.dry_run) and (maps_written > 0 or gpx_written > 0 or source_gpx_archived > 0):
+        snap = save_resolved_config(cfg, command_name="maps")
+        print(f"  [OK] config snap -> {snap}")
+
     print("\n" + "=" * 96)
     if args.dry_run:
         print("SUMMARY: Dry-run complete (zero files written).")
@@ -4058,6 +2248,11 @@ def main() -> int:
             f"{gpx_written} annotated GPX file(s) written{archive_note}."
         )
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Standalone entry point for ``python -m cairn_log.pipeline.maps``."""
+    return run(parse_args(argv))
 
 
 if __name__ == "__main__":

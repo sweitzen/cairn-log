@@ -1,0 +1,218 @@
+"""
+cairn-log :: Unified Command-Line Interface (``cairn`` / ``python cairn.py``)
+=============================================================================
+
+Exposes every stage of the ``cairn-log`` workflow behind one consistent CLI.
+``--trip <slug | full/NAS path>`` and ``--config <path>`` are accepted both
+before AND after the subcommand name.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from cairn_log import __version__
+from cairn_log.config import DEFAULT_CONFIG_PATH, load_config
+from cairn_log.core.descriptions import bundle_descriptions, split_descriptions
+from cairn_log.pipeline import (
+    alignment,
+    gpx_excel,
+    maps,
+    story_units,
+    synthesize_gpx,
+    tagger,
+    workspace,
+)
+
+
+def _make_global_parent() -> argparse.ArgumentParser:
+    """Shared parent parser so ``--trip`` and ``--config`` work before OR after subcommands."""
+    parent = argparse.ArgumentParser(add_help=False)
+    parent.add_argument(
+        "--config",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help=f"Path to global YAML configuration file (default: {DEFAULT_CONFIG_PATH}).",
+    )
+    parent.add_argument(
+        "--trip",
+        type=str,
+        default=argparse.SUPPRESS,
+        help="Trip slug inside trips/ OR full filesystem/NAS path to a self-contained trip folder.",
+    )
+    return parent
+
+
+def _run_bundle(args: argparse.Namespace) -> int:
+    """CLI handler for ``cairn bundle``."""
+    cfg = load_config(getattr(args, "config", None), trip=getattr(args, "trip", None))
+    src = args.src or cfg.paths.descriptions_dir
+    out = args.out or (cfg.paths.output_dir / cfg.paths.bundles_subdir)
+    bundle_descriptions(src, out, dry_run=args.dry_run)
+    return 0
+
+
+def _run_unbundle(args: argparse.Namespace) -> int:
+    """CLI handler for ``cairn unbundle``."""
+    cfg = load_config(getattr(args, "config", None), trip=getattr(args, "trip", None))
+    target = args.target or (cfg.paths.output_dir / cfg.paths.bundles_subdir)
+    dst = args.dst or cfg.paths.descriptions_dir
+    split_descriptions(target, dst, dry_run=args.dry_run)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Construct the complete top-level ``cairn`` CLI parser."""
+    global_parent = _make_global_parent()
+
+    parser = argparse.ArgumentParser(
+        prog="cairn",
+        parents=[global_parent],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "cairn-log :: Non-destructive hiking & travel photo/GPX storytelling pipeline.\n\n"
+            "Typical workflow:\n"
+            "  1. cairn init <trip_slug>      Scaffold a self-contained trip folder under trips/\n"
+            "  2. cairn synth --all           (Optional) Synthesize GPX from photos + Google Timeline\n"
+            "  3. cairn check                 Verify EXIF timestamp/GPS alignment against GPX tracks\n"
+            "  4. cairn excel                 Convert GPX tracks to Excel & optional Google Sheet\n"
+            "  5. cairn units --all           Partition into story units, manifest.md & contact sheets\n"
+            "  6. cairn sync-splits           (Optional) Lock manual output/ folder splits into trip.yml\n"
+            "  7. cairn tag --all --verify    Embed titles/tags/captions via ExifTool & sync _review/\n"
+            "  8. cairn maps --all --gpx      Render topo map cards, archive GPX & export onX GPX"
+        ),
+    )
+    parser.add_argument("--version", action="version", version=f"cairn-log {__version__}")
+
+    sub = parser.add_subparsers(dest="command", metavar="<command>", required=True)
+
+    p_init = sub.add_parser(
+        "init",
+        parents=[global_parent],
+        help="Scaffold a new self-contained trip workspace under trips/<slug>/ (or an explicit path).",
+    )
+    p_init.add_argument("name", type=str, help="Trip slug (e.g., 2026-11-21_chiricahua) or explicit directory path.")
+    p_init.add_argument("--tz", type=str, default=None, help="Trip IANA timezone (e.g., America/Phoenix, America/Denver).")
+    p_init.add_argument("--tz-label", type=str, default=None, help="Short timezone label (e.g., MST, MDT).")
+    p_init.add_argument("--photos", nargs="+", default=None, help="Optional master photo directory path(s) to prefill in sources.yml.")
+    p_init.add_argument("--sheet-title", type=str, default=None, help="Optional default Google Sheet title.")
+    p_init.add_argument("--clip-to-photos", type=float, default=None, metavar="MIN", help="Optional default Timeline clip padding (minutes).")
+    p_init.add_argument("--force", action="store_true", help="Write missing template files inside an existing directory.")
+    p_init.set_defaults(handler=workspace.run_init)
+
+    p_status = sub.add_parser(
+        "status",
+        parents=[global_parent],
+        help="Show per-day pipeline progress & file inventory for the active trip.",
+    )
+    p_status.set_defaults(handler=workspace.run_status)
+
+    p_synth = sub.add_parser(
+        "synth",
+        parents=[global_parent],
+        help="Synthesize daily GPX 1.1 tracks from geotagged photos + optional Google Timeline.",
+    )
+    synthesize_gpx.add_cli_arguments(p_synth)
+    p_synth.set_defaults(handler=synthesize_gpx.run)
+
+    p_check = sub.add_parser(
+        "check",
+        parents=[global_parent],
+        help="Read-only pre-flight check verifying photo EXIF vs. GPX track alignment.",
+    )
+    alignment.add_cli_arguments(p_check)
+    p_check.set_defaults(handler=alignment.run)
+
+    p_excel = sub.add_parser(
+        "excel",
+        parents=[global_parent],
+        help="Convert GPX tracks into an AI-friendly Excel workbook & optional Google Sheet.",
+    )
+    gpx_excel.add_cli_arguments(p_excel)
+    p_excel.set_defaults(handler=gpx_excel.run)
+
+    p_units = sub.add_parser(
+        "units",
+        parents=[global_parent],
+        help="Export story-unit subfolders (<= 24 items), manifest.md & optional contact sheets.",
+    )
+    story_units.add_cli_arguments(p_units)
+    p_units.set_defaults(handler=story_units.run)
+
+    p_sync = sub.add_parser(
+        "sync-splits",
+        parents=[global_parent],
+        help="Capture manual output/<date>/DayXX_YY/ folder splits back into trip.yml.",
+    )
+    p_sync.add_argument("--day", nargs="+", help="Specific day number(s) or ISO date(s) to sync.")
+    p_sync.add_argument("--all", action="store_true", help="Sync all exported days under output/ (default).")
+    p_sync.add_argument("--target-config", type=Path, default=None, help="Explicit YAML file to update (default: trip.yml).")
+    p_sync.add_argument("--dry-run", action="store_true", help="Preview captured splits without writing YAML.")
+    p_sync.set_defaults(handler=workspace.run_sync_splits)
+
+    p_bundle = sub.add_parser(
+        "bundle",
+        parents=[global_parent],
+        help="Combine daily DayXX_YY_descriptions.md files into output/_bundles/DayXX_all.md.",
+    )
+    p_bundle.add_argument("--src", type=Path, default=None, help="Override descriptions directory.")
+    p_bundle.add_argument("--out", type=Path, default=None, help="Override bundle output directory (default: output/_bundles).")
+    p_bundle.add_argument("--dry-run", action="store_true", help="Preview bundles without writing files.")
+    p_bundle.set_defaults(handler=_run_bundle)
+
+    p_unbundle = sub.add_parser(
+        "unbundle",
+        parents=[global_parent],
+        help="Split edited DayXX_all.md review bundle(s) back into per-unit description files.",
+    )
+    p_unbundle.add_argument("target", type=Path, nargs="?", default=None, help="Edited DayXX_all.md file or folder (default: output/_bundles).")
+    p_unbundle.add_argument("--dst", type=Path, default=None, help="Override descriptions destination directory.")
+    p_unbundle.add_argument("--dry-run", action="store_true", help="Preview file updates without writing.")
+    p_unbundle.set_defaults(handler=_run_unbundle)
+
+    p_tag = sub.add_parser(
+        "tag",
+        parents=[global_parent],
+        help="Validate descriptions, embed ExifTool metadata into exported media & sync _review/.",
+    )
+    tagger.add_cli_arguments(p_tag)
+    p_tag.set_defaults(handler=tagger.run)
+
+    p_maps = sub.add_parser(
+        "maps",
+        parents=[global_parent],
+        help="Render annotated topo map cards, archive source GPX & export onX Backcountry GPX.",
+    )
+    maps.add_cli_arguments(p_maps)
+    p_maps.set_defaults(handler=maps.run)
+
+    p_cache = sub.add_parser(
+        "clean-cache",
+        parents=[global_parent],
+        help="Inspect or wipe disposable .cache/ map tiles and OpenRouteService route caches.",
+    )
+    p_cache.add_argument("--what", choices=("all", "tiles", "routes"), default="all", help="Which cache to inspect/clean (default: all).")
+    p_cache.add_argument("--yes", action="store_true", help="Actually delete cached files (without --yes, only reports sizes).")
+    p_cache.add_argument("--dry-run", action="store_true", help="Report cache sizes without deleting anything.")
+    p_cache.set_defaults(handler=workspace.run_clean_cache)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Main CLI entry point for both ``python cairn.py`` and installed ``cairn`` command."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not hasattr(args, "config"):
+        args.config = None
+    if not hasattr(args, "trip"):
+        args.trip = None
+
+    rc = args.handler(args)
+    return int(rc) if isinstance(rc, int) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

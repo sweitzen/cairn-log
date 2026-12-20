@@ -54,8 +54,8 @@ from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
 
-from config import CairnConfig
-from export_units import haversine_m, m_to_mi
+from cairn_log.config import CairnConfig
+from cairn_log.core.geo import haversine_m, m_to_mi
 
 
 # =============================================================================

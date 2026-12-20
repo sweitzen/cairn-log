@@ -1,0 +1,404 @@
+"""
+cairn-log :: Tier 3 End-to-End Pipeline & Architecture Verification Suite
+=========================================================================
+
+Run via::
+
+    python -m unittest tests/test_tier3_pipeline.py -v
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+import shutil
+import sys
+import tempfile
+import types
+import unittest
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from pathlib import Path
+
+from PIL import Image
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = REPO_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+
+def _ensure_gpxpy_available() -> None:
+    """Install a lightweight stdlib XML GPX 1.1 mock only if gpxpy is absent."""
+    try:
+        import gpxpy  # noqa: F401
+        import gpxpy.gpx  # noqa: F401
+        return
+    except ImportError:
+        pass
+
+    fake_gpxpy = types.ModuleType("gpxpy")
+    fake_gpx_sub = types.ModuleType("gpxpy.gpx")
+
+    class _GPXTrackPoint:
+        def __init__(self, latitude, longitude, elevation=None, time=None):
+            self.latitude, self.longitude, self.elevation, self.time = latitude, longitude, elevation, time
+
+    class _GPXTrackSegment:
+        def __init__(self, points=None):
+            self.points = list(points or [])
+
+    class _GPXTrack:
+        def __init__(self, name=None, description=None):
+            self.name, self.description = name, description
+            self.segments = []
+
+    class _GPXWaypoint:
+        def __init__(self, latitude, longitude, elevation=None, name=None, description=None):
+            self.latitude, self.longitude, self.elevation = latitude, longitude, elevation
+            self.name, self.description, self.comment = name, description, ""
+
+    class _GPX:
+        def __init__(self):
+            self.creator = self.name = self.description = self.keywords = ""
+            self.tracks, self.waypoints = [], []
+
+        def to_xml(self, version="1.1"):
+            root = ET.Element("gpx", {"version": version, "creator": self.creator})
+            meta = ET.SubElement(root, "metadata")
+            if self.name:
+                ET.SubElement(meta, "name").text = self.name
+            if self.description:
+                ET.SubElement(meta, "desc").text = self.description
+            if self.keywords:
+                ET.SubElement(meta, "keywords").text = self.keywords
+            for w in self.waypoints:
+                we = ET.SubElement(root, "wpt", {"lat": f"{w.latitude:.7f}", "lon": f"{w.longitude:.7f}"})
+                if w.name:
+                    ET.SubElement(we, "name").text = w.name
+                if w.description:
+                    ET.SubElement(we, "desc").text = w.description
+            for t in self.tracks:
+                te = ET.SubElement(root, "trk")
+                if t.name:
+                    ET.SubElement(te, "name").text = t.name
+                if t.description:
+                    ET.SubElement(te, "desc").text = t.description
+                for seg in t.segments:
+                    se = ET.SubElement(te, "trkseg")
+                    for p in seg.points:
+                        pe = ET.SubElement(se, "trkpt", {"lat": f"{p.latitude:.7f}", "lon": f"{p.longitude:.7f}"})
+                        if p.elevation is not None:
+                            ET.SubElement(pe, "ele").text = f"{p.elevation:.2f}"
+                        if p.time is not None:
+                            ET.SubElement(pe, "time").text = p.time.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode")
+
+    def _fake_parse(f):
+        root = ET.fromstring(f.read())
+        g = _GPX()
+        g.creator = root.attrib.get("creator", "")
+        meta = root.find("metadata")
+        if meta is not None:
+            g.name = meta.findtext("name") or ""
+            g.description = meta.findtext("desc") or ""
+            g.keywords = meta.findtext("keywords") or ""
+        for we in root.findall("wpt"):
+            g.waypoints.append(_GPXWaypoint(
+                float(we.attrib["lat"]), float(we.attrib["lon"]),
+                name=we.findtext("name") or "", description=we.findtext("desc") or "",
+            ))
+        for te in root.findall("trk"):
+            trk = _GPXTrack(te.findtext("name") or "", te.findtext("desc") or "")
+            for se in te.findall("trkseg"):
+                seg = _GPXTrackSegment()
+                for pe in se.findall("trkpt"):
+                    ele_t = pe.findtext("ele")
+                    tm_t = pe.findtext("time")
+                    dt = datetime.fromisoformat(tm_t.replace("Z", "+00:00")) if tm_t else None
+                    seg.points.append(_GPXTrackPoint(
+                        float(pe.attrib["lat"]), float(pe.attrib["lon"]),
+                        float(ele_t) if ele_t is not None else None, dt,
+                    ))
+                trk.segments.append(seg)
+            g.tracks.append(trk)
+        return g
+
+    fake_gpx_sub.GPX, fake_gpx_sub.GPXTrack = _GPX, _GPXTrack
+    fake_gpx_sub.GPXTrackSegment, fake_gpx_sub.GPXTrackPoint = _GPXTrackSegment, _GPXTrackPoint
+    fake_gpx_sub.GPXWaypoint = _GPXWaypoint
+    fake_gpxpy.gpx, fake_gpxpy.parse = fake_gpx_sub, _fake_parse
+    sys.modules["gpxpy"] = fake_gpxpy
+    sys.modules["gpxpy.gpx"] = fake_gpx_sub
+
+
+_ensure_gpxpy_available()
+
+
+def _make_geotagged_jpg(path: Path, dt_str: str, lat: float, lon: float, alt_m: float = 1900.0) -> None:
+    """Create a tiny valid JPEG with EXIF DateTimeOriginal, OffsetTimeOriginal, and GPS."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img = Image.new("RGB", (64, 48), (110, 130, 145))
+    exif = Image.Exif()
+    exif[271] = "samsung"
+    exif[272] = "Galaxy S25 Ultra"
+    exif[306] = dt_str
+    exif[0x8769] = {36867: dt_str, 36881: "-07:00"}
+
+    def _dms(v: float) -> tuple[float, float, float]:
+        av = abs(v)
+        d = int(av)
+        mf = (av - d) * 60.0
+        m = int(mf)
+        s = (mf - m) * 60.0
+        return (float(d), float(m), float(s))
+
+    exif[0x8825] = {
+        1: "N" if lat >= 0 else "S",
+        2: _dms(lat),
+        3: "E" if lon >= 0 else "W",
+        4: _dms(lon),
+        5: 0,
+        6: float(alt_m),
+    }
+    img.save(path, format="JPEG", exif=exif)
+
+
+class TestTier3Architecture(unittest.TestCase):
+    """Verify AST validity, docstrings, zero sideways imports, and bug fixes."""
+
+    def test_ast_docstrings_and_layer_discipline(self) -> None:
+        """Every Python file parses cleanly, has module/function docstrings, and respects package layers."""
+        py_files = [REPO_ROOT / "cairn.py", *sorted((SRC_DIR / "cairn_log").rglob("*.py"))]
+        self.assertGreaterEqual(len(py_files), 15)
+
+        for pf in py_files:
+            src = pf.read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(pf))
+            self.assertIsNotNone(ast.get_docstring(tree), f"{pf}: missing module docstring")
+            undoc = [n.name for n in tree.body if isinstance(n, ast.FunctionDef) and not ast.get_docstring(n)]
+            self.assertEqual(undoc, [], f"{pf}: undocumented functions {undoc}")
+
+            rel = pf.relative_to(REPO_ROOT).as_posix()
+            if "/core/" in rel or "/terrain/" in rel:
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.ImportFrom) and node.module:
+                        self.assertFalse(
+                            "cairn_log.pipeline" in node.module,
+                            f"Layer violation: {rel} imports {node.module}",
+                        )
+
+    def test_pretty_route_title_and_photo_sources_bugfix(self) -> None:
+        """Verify unified pretty_route_title strips photo- prefix and photo_sources error message fix."""
+        from cairn_log.core.gpx_io import pretty_route_title
+        from cairn_log.core.photo_sources import resolve_photo_sources
+
+        self.assertEqual(
+            pretty_route_title("photo-20261121-chiricahua-national-monument.gpx"),
+            "Chiricahua National Monument",
+        )
+        self.assertEqual(
+            pretty_route_title("onx-20261122-hermit-rest-th-to-santa-maria-spring.gpx"),
+            "Hermit Rest TH to Santa Maria Spring",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            s_yml = t / "sources.yml"
+            s_yml.write_text("directories:\n  - /nonexistent/cairn_missing_dir\n", encoding="utf-8")
+            with self.assertRaises(FileNotFoundError) as ctx:
+                resolve_photo_sources(s_yml)
+            msg = str(ctx.exception)
+            self.assertIn("Missing or offline directories", msg)
+            self.assertNotIn("Paths that are files instead of directories", msg)
+
+
+class TestTier3EndToEndWorkflow(unittest.TestCase):
+    """Run every Tier 3 CLI command end-to-end including NAS archival & _resolved_config.yml."""
+
+    def test_full_multitrip_and_nas_archival_pipeline(self) -> None:
+        """Exercise init -> synth -> check -> excel -> units -> sync-splits -> bundle/unbundle -> tag -> maps -> NAS."""
+        from cairn_log.cli import main as cli_main
+        from cairn_log.core.yaml_io import load_yaml_file
+
+        orig_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ws = t / "repo_ws"
+            ws.mkdir()
+            shutil.copy2(REPO_ROOT / "config.yml", ws / "config.yml")
+
+            master_photos = t / "master_photos/2026-11-21"
+            coords = [
+                ("20261121_100000.jpg", "2026:11:21 10:00:00", 32.0055, -109.3565, 1636.0),
+                ("20261121_100500.jpg", "2026:11:21 10:05:00", 32.0062, -109.3555, 1645.0),
+                ("20261121_101000.jpg", "2026:11:21 10:10:00", 32.0075, -109.3540, 1665.0),
+                ("20261121_101500.jpg", "2026:11:21 10:15:00", 32.0095, -109.3510, 1710.0),
+                ("20261121_110000.jpg", "2026:11:21 11:00:00", 32.0130, -109.3350, 1850.0),
+                ("20261121_110500.jpg", "2026:11:21 11:05:00", 32.0110, -109.3210, 1980.0),
+                ("20261121_111000.jpg", "2026:11:21 11:10:00", 32.0080, -109.3130, 2060.0),
+                ("20261121_111500.jpg", "2026:11:21 11:15:00", 32.0072, -109.3120, 2080.0),
+            ]
+            for fn, dt_s, lat, lon, alt in coords:
+                _make_geotagged_jpg(master_photos / fn, dt_s, lat, lon, alt)
+
+            shared_tl = ws / "shared/Timeline.json"
+            shared_tl.parent.mkdir(parents=True)
+            shared_tl.write_text(
+                json.dumps(
+                    {
+                        "semanticSegments": [
+                            {
+                                "startTime": "2026-11-21T06:00:00.000-07:00",
+                                "endTime": "2026-11-21T09:00:00.000-07:00",
+                                "timelinePath": [
+                                    {"point": "31.7619°, -106.4850°", "time": "2026-11-21T07:00:00.000-07:00"}
+                                ],
+                            },
+                            {
+                                "startTime": "2026-11-21T10:00:00.000-07:00",
+                                "endTime": "2026-11-21T11:20:00.000-07:00",
+                                "timelinePath": [
+                                    {"point": "32.0115°, -109.3420°", "time": "2026-11-21T10:35:00.000-07:00"}
+                                ],
+                            },
+                        ],
+                        "rawSignals": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            try:
+                os.chdir(ws)
+
+                # 1. `init`
+                self.assertEqual(
+                    cli_main([
+                        "init", "2026-11-21_chiricahua",
+                        "--tz", "America/Phoenix",
+                        "--tz-label", "MST",
+                        "--photos", str(master_photos),
+                        "--clip-to-photos", "15",
+                    ]),
+                    0,
+                )
+                trip_dir = ws / "trips/2026-11-21_chiricahua"
+                self.assertTrue((trip_dir / "trip.yml").is_file())
+                self.assertTrue((trip_dir / "sources.yml").is_file())
+
+                # 2. `synth` (auto-selects sole trip!)
+                self.assertEqual(
+                    cli_main([
+                        "synth", "--all", "--mode", "breadcrumb", "--elevation", "exif",
+                        "--title", "chiricahua-national-monument",
+                    ]),
+                    0,
+                )
+                gpx_out = trip_dir / "gpx/photo-20261121-chiricahua-national-monument.gpx"
+                self.assertTrue(gpx_out.is_file())
+                self.assertTrue((trip_dir / "output/_resolved_config.yml").is_file())
+
+                # 3. `check`
+                self.assertEqual(cli_main(["check"]), 0)
+
+                # 4. `excel --local-only`
+                self.assertEqual(cli_main(["excel", "--local-only"]), 0)
+                self.assertTrue((trip_dir / "output/gpx_tracks.xlsx").is_file())
+
+                # 5. `units --all --sheets`
+                self.assertEqual(cli_main(["units", "--all", "--sheets"]), 0)
+                day_out = trip_dir / "output/2026-11-21"
+                self.assertTrue((day_out / "_review/manifest.md").is_file())
+
+                # Simulate manual folder split (move last 4 photos into Day01_02) and run `sync-splits`!
+                u1_dir = day_out / "Day01_01"
+                u2_dir = day_out / "Day01_02"
+                u2_dir.mkdir(exist_ok=True)
+                for fn in ("20261121_110000.jpg", "20261121_110500.jpg", "20261121_111000.jpg", "20261121_111500.jpg"):
+                    shutil.move(str(u1_dir / fn), str(u2_dir / fn))
+
+                self.assertEqual(cli_main(["sync-splits"]), 0)
+                updated_trip_yml = load_yaml_file(trip_dir / "trip.yml")
+                self.assertEqual(
+                    updated_trip_yml["story_units"]["manual_splits"]["2026-11-21"],
+                    ["20261121_110000.jpg"],
+                )
+
+                # Re-running `units --all` reproduces the exact 2 manual units deterministically!
+                self.assertEqual(cli_main(["units", "--all"]), 0)
+                self.assertTrue((day_out / "Day01_01").is_dir())
+                self.assertTrue((day_out / "Day01_02").is_dir())
+                self.assertEqual(len(list((day_out / "Day01_01").glob("*.jpg"))), 4)
+                self.assertEqual(len(list((day_out / "Day01_02").glob("*.jpg"))), 4)
+
+                # 6. Descriptions, `bundle`, `unbundle`, and `tag --dry-run`
+                desc_day = trip_dir / "descriptions/2026-11-21"
+                desc_day.mkdir(parents=True, exist_ok=True)
+                (desc_day / "Day01_01_descriptions.md").write_text(
+                    '---\nunit: Day01_01\ndate: 2026-11-21\ntitle: "Bonita Canyon Entrance"\n'
+                    'expected_count: 4\ntags:\n  - Chiricahua\n  - Day01_01\n---\n\n'
+                    '## Story\n\nEntered Bonita Canyon.\n\n## Media\n\n'
+                    '- **#01** (`20261121_100000.jpg`): Visitor center looking ENE.\n'
+                    '- **#02** (`20261121_100500.jpg`): Canyon walls facing north.\n'
+                    '- **#03** (`20261121_101000.jpg`): Rhyolite spires.\n'
+                    '- **#04** (`20261121_101500.jpg`): Winding drive up the canyon.\n',
+                    encoding="utf-8",
+                )
+                (desc_day / "Day01_02_descriptions.md").write_text(
+                    '---\nunit: Day01_02\ndate: 2026-11-21\ntitle: "Massai Point Overlook"\n'
+                    'expected_count: 4\ntags:\n  - Chiricahua\n  - Day01_02\n---\n\n'
+                    '## Story\n\nReached Massai Point.\n\n## Media\n\n'
+                    '- **#01** (`20261121_110000.jpg`): Upper canyon switchbacks looking SW.\n'
+                    '- **#02** (`20261121_110500.jpg`): Balanced rocks along the ridge.\n'
+                    '- **#03** (`20261121_111000.jpg`): Massai Point approach.\n'
+                    '- **#04** (`20261121_111500.jpg`): Panoramic view looking NNW from Massai Point.\n',
+                    encoding="utf-8",
+                )
+
+                self.assertEqual(cli_main(["bundle"]), 0)
+                bundle_file = trip_dir / "output/_bundles/Day01_all.md"
+                self.assertTrue(bundle_file.is_file())
+                self.assertFalse((ws / "review_bundles").exists())
+                self.assertEqual(cli_main(["unbundle", "--dry-run"]), 0)
+                self.assertEqual(cli_main(["tag", "--all", "--dry-run"]), 0)
+
+                # 7. `maps --all --gpx --combine-gpx --offline`
+                self.assertEqual(cli_main(["maps", "--all", "--gpx", "--combine-gpx", "--offline"]), 0)
+                maps_dir = day_out / "_maps"
+                self.assertTrue((maps_dir / "Day01_overview_map.jpg").is_file())
+                self.assertTrue((maps_dir / "Day01_01_map.jpg").is_file())
+                self.assertTrue((maps_dir / "Day01_02_map.jpg").is_file())
+                self.assertTrue((maps_dir / "Day01_2026-11-21_annotated.gpx").is_file())
+                self.assertTrue((maps_dir / gpx_out.name).is_file())
+                self.assertTrue((trip_dir / "output/trip_annotated.gpx").is_file())
+
+                snap_data = load_yaml_file(trip_dir / "output/_resolved_config.yml")
+                self.assertEqual(snap_data["trip"]["timezone"], "America/Phoenix")
+                self.assertEqual(
+                    snap_data["story_units"]["manual_splits"]["2026-11-21"],
+                    ["20261121_110000.jpg"],
+                )
+
+                # 8. `status` & `clean-cache`
+                self.assertEqual(cli_main(["status"]), 0)
+                self.assertEqual(cli_main(["clean-cache", "--dry-run"]), 0)
+
+                # 9. Move entire trip directory out to a simulated NAS path & run `--trip <NAS path>`!
+                nas_archive = t / "nas_drive/Archives/2026-11-21_chiricahua"
+                nas_archive.parent.mkdir(parents=True)
+                shutil.move(str(trip_dir), str(nas_archive))
+
+                self.assertEqual(list((ws / "trips").iterdir()), [])
+                self.assertFalse((ws / "output").exists())
+
+                self.assertEqual(cli_main(["--trip", str(nas_archive), "status"]), 0)
+                self.assertEqual(cli_main(["check", "--trip", str(nas_archive)]), 0)
+                self.assertEqual(cli_main(["maps", "--all", "--gpx-only", "--trip", str(nas_archive)]), 0)
+            finally:
+                os.chdir(orig_cwd)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

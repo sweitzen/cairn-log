@@ -1,5 +1,17 @@
+# Self-contained trip workspaces & shared local data (never committed)
+/trips/
+/shared/
 /data/
-/.idea/
 /output/
 /credentials/
 /.cache/
+
+# Python / IDE / build artifacts
+/.idea/
+/.venv/
+/__pycache__/
+*.py[cod]
+*.egg-info/
+/build/
+/dist/
+.pytest_cache/

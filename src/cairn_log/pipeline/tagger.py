@@ -1,165 +1,6 @@
 """
-cairn-log :: Story-Unit Description Parser, Validator & Lossless Media Tagger
-=============================================================================
-
-Purpose
--------
-Reads human-edited, per-story-unit Markdown description files stored in
-``paths.descriptions_dir`` and losslessly embeds each file's individual caption,
-unit title, and frontmatter tags into the exported copies inside
-``paths.output_dir`` using **ExifTool**—then copies each validated Markdown file
-into the day's ``output/<YYYY-MM-DD>/_review/`` bundle alongside ``manifest.md``
-and the numbered contact sheets.
-
-This module is strictly non-destructive toward raw source data: original files
-in ``data/photos/``, ``data/gpx/``, and ``data/descriptions/`` are never moved,
-renamed, or modified. Only the exported story-unit copies under
-``output/<YYYY-MM-DD>/DayXX_YY/`` and synced review copies under
-``output/<YYYY-MM-DD>/_review/`` are written (with original media modification
-timestamps preserved via ExifTool ``-P``).
-
-Configuration
--------------
-Reads paths, ``review_subdir``, optional ``exiftool_path``, supported media
-extensions, length thresholds, and ``sync_to_review`` behavior from
-``config.yml`` via ``config.py`` (overridable via ``--config`` and CLI flags).
-
-Filename-First Matching Guarantee
----------------------------------
-Every entry under ``## Media`` is matched to its target file **strictly by
-filename** (case-insensitive on disk lookup, never by list position or ``#NN``
-index). Even if photos in a Markdown file appear out of chronological order,
-have reordered ``#NN`` numbers, or differ from directory sort order, every
-caption is guaranteed to land on the exact named file.
-
-In addition to tagging local media files, the Markdown parser and data classes
-(``StoryUnitDescription``, ``MediaEntry``, ``parse_description_file``) are
-intentionally self-contained so future apps—such as an Instagram, Facebook, or
-blog publisher—can import this module directly to read each unit's ``## Story``
-narrative, frontmatter metadata (including ``time``, ``location``,
-``trail_mile``, and ``elevation_ft``), and per-item ``## Media`` captions.
-
-Directory Layout
-----------------
-Expected master inputs (per-day subfolders recommended; flat layout also works)::
-
-    cairn-log/
-    ├── config.yml
-    ├── config.py
-    ├── media_metadata_tagger.py
-    ├── data/
-    │   └── descriptions/
-    │       └── 2026-11-22/
-    │           ├── Day01_01_descriptions.md
-    │           ├── Day01_02_descriptions.md
-    │           └── Day01_03_descriptions.md
-    └── output/
-        └── 2026-11-22/
-            ├── _review/                        # Auto-synced copies placed beside sheets & manifest
-            │   ├── manifest.md
-            │   ├── Day01_01_contact_sheet.jpg
-            │   ├── Day01_01_descriptions.md
-            │   └── ...
-            ├── Day01_01/                       # Exported photos, screenshots & .mp4 clips
-            ├── Day01_02/
-            └── Day01_03/
-
-Markdown Schema (One File Per Story Unit)
------------------------------------------
-Each ``.md`` file uses YAML frontmatter followed by ``## Story`` (unit-level
-narrative; NOT written to individual files) and ``## Media`` (1-to-1 per-file
-captions keyed by filename)::
-
-    ---
-    unit: Day01_03
-    date: 2026-11-22
-    title: "Dripping Springs Junction, Sunset Alpenglow & Nightfall"
-    location: "Dripping Springs Junction to Santa Maria Spring, Hermit Trail, Grand Canyon National Park"
-    trail_mile: "1.79–2.37 mi"
-    elevation_ft: "5,108 -> 4,856 ft (net -1,722 ft)"
-    time: "5:14 PM – 7:50 PM MST (2h 36m)"
-    expected_count: 19
-    tags:
-    - Grand Canyon
-    - Hermit Trail
-    - Dripping Springs
-    - Santa Maria Spring
-    - Day01_03
-    ---
-
-    ## Story
-
-    Overall Facebook/Instagram post narrative for this story unit...
-
-    ## Media
-
-    - **#01** (`20261122_171441.jpg`): Caption for this exact filename.
-    - **#02** (`20261122_171449.jpg`): Caption for this exact filename.
-
-Note on Frontmatter ``time``:
-  ``time`` (along with ``location``, ``trail_mile``, and ``elevation_ft``) is
-  parsed as a first-class story-unit attribute for reporting and downstream
-  publishing apps. It is **not** written over individual photos' EXIF capture
-  timestamps (``DateTimeOriginal``), which remain untouched.
-
-Metadata Field Mapping (Cross-App Compatibility)
-------------------------------------------------
-Writes UTF-8 metadata losslessly (without re-compressing image pixels or video
-streams) across overlapping standards so **Windows File Explorer**, **Google
-Photos**, **Adobe Lightroom**, and Apple Photos all display the same values:
-
-- **JPEG (`.jpg`, `.jpeg`, including `*_GPS Status.jpg` screenshots):**
-  - *Description:* ``XMP-dc:Description``, ``IPTC:Caption-Abstract``,
-    ``EXIF:ImageDescription``, ``EXIF:XPComment``, ``EXIF:XPSubject``
-  - *Title (unit title):* ``XMP-dc:Title``, ``IPTC:ObjectName``,
-    ``EXIF:XPTitle``
-  - *Tags (keywords):* ``XMP-dc:Subject`` (list), ``IPTC:Keywords`` (list),
-    ``EXIF:XPKeywords`` (semicolon-delimited for Windows)
-  - *Encoding:* ``IPTC:CodedCharacterSet = "UTF8"``
-- **MP4 / MOV / M4V videos (`.mp4`, `.mov`, `.m4v`):**
-  - *Description:* ``XMP-dc:Description``, ``QuickTime:Description``,
-    ``QuickTime:Comment``, ``ItemList:Description``, ``ItemList:Comment``
-  - *Title (unit title):* ``XMP-dc:Title``, ``QuickTime:Title``,
-    ``ItemList:Title``
-  - *Tags (keywords):* ``XMP-dc:Subject`` (list), ``QuickTime:Keywords``
-    (comma-delimited)
-- **PNG (`.png`):**
-  - *Description:* ``XMP-dc:Description``, ``PNG:Description``
-  - *Title:* ``XMP-dc:Title``, ``PNG:Title``
-  - *Tags:* ``XMP-dc:Subject`` (list)
-- **HEIC / HEIF / TIFF / WebP:**
-  - *Description:* ``XMP-dc:Description``, ``EXIF:ImageDescription``,
-    ``EXIF:XPComment``, ``EXIF:XPSubject`` (+ ``IPTC:Caption-Abstract`` for TIFF)
-  - *Title:* ``XMP-dc:Title``, ``EXIF:XPTitle`` (+ ``IPTC:ObjectName`` for TIFF)
-  - *Tags:* ``XMP-dc:Subject`` (list), ``EXIF:XPKeywords`` (+ ``IPTC:Keywords`` for TIFF)
-
-Usage Examples
---------------
-Validate and preview without modifying any files (safe first run)::
-
-    python media_metadata_tagger.py --dry-run
-
-Tag all story units found in ``data/descriptions/`` (and sync copies to ``_review/``)::
-
-    python media_metadata_tagger.py
-
-Tag one or more specific story units (and verify read-back afterward)::
-
-    python media_metadata_tagger.py --unit Day01_01 --verify
-    python media_metadata_tagger.py --unit Day01_01 Day01_02 Day01_03
-
-Tag every story unit belonging to a specific trip day or date::
-
-    python media_metadata_tagger.py --day 1
-    python media_metadata_tagger.py --day 2026-11-22
-
-Tag without copying Markdown files into ``output/<date>/_review/``::
-
-    python media_metadata_tagger.py --day 1 --no-copy-review
-
-Treat IPTC/Instagram length warnings as hard errors::
-
-    python media_metadata_tagger.py --day 1 --strict
+cairn-log :: Story-Unit Validation Gate & Lossless ExifTool Media Tagger
+========================================================================
 """
 
 from __future__ import annotations
@@ -167,104 +8,29 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
-from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from config import CairnConfig, DEFAULT_CONFIG_PATH, load_config
+from cairn_log.config import CairnConfig, DEFAULT_CONFIG_PATH, load_config, save_resolved_config
+from cairn_log.core.descriptions import (
+    MediaEntry,
+    StoryUnitDescription,
+    discover_description_files,
+    filter_descriptions,
+    find_duplicate_units,
+    parse_description_file,
+)
 
-try:
-    import yaml  # Optional; built-in fallback parser handles standard frontmatter
-
-    YAML_ENABLED = True
-except ImportError:
-    YAML_ENABLED = False
-
-
-# =============================================================================
-# Internal Format-Routing & Parsing Constants
-# =============================================================================
-
-# Format-family groups used to select ExifTool tag sets
 JPEG_EXTS = {".jpg", ".jpeg"}
 TIFF_EXTS = {".tif", ".tiff"}
 PNG_EXTS = {".png"}
 VIDEO_EXTS = {".mp4", ".mov", ".m4v"}
-
-# OS junk files ignored when scanning story-unit folders in output/
 IGNORED_FILENAMES = {"thumbs.db", "desktop.ini", ".ds_store"}
-
-# Regex patterns for parsing Markdown structure
-SECTION_HEADING_RE = re.compile(r"^##\s+(.+?)\s*$")
-# Filename is required and serves as the primary key; #NN index is optional/informational.
-# Supports Samsung burst filenames containing parentheses like 20261123_114954(0).jpg.
-MEDIA_ITEM_RE = re.compile(
-    r"^\s*[-*]\s+"
-    r"(?:(?:\*\*)?#(\d+)(?:\*\*)?\s*)?"
-    r"(?:\(\s*)?`?([^`:\n]+?\.[A-Za-z0-9]{2,5})`?(?:\s*\))?"
-    r"\s*[:—-]\s*(.*?)\s*$"
-)
-UNIT_DAY_RE = re.compile(r"^Day(\d+)_", re.IGNORECASE)
-
-
-# =============================================================================
-# Data Models (Reusable By Future Publishing / Social Apps)
-# =============================================================================
-
-@dataclass
-class MediaEntry:
-    """Single photo or video caption entry parsed from the ``## Media`` section.
-
-    ``filename`` is the primary identifier used to match files on disk.
-    ``index`` (the optional ``#NN`` label) is preserved for display only and is
-    never used to resolve files.
-    """
-
-    filename: str
-    description: str
-    index: int | None = None
-    line_no: int = 0
-
-
-@dataclass
-class StoryUnitDescription:
-    """Structured representation of one ``DayXX_YY_descriptions.md`` file."""
-
-    source_path: Path
-    unit: str
-    date: str | None = None
-    title: str | None = None
-    location: str | None = None
-    trail_mile: str | None = None
-    elevation_ft: str | None = None
-    time: str | None = None
-    expected_count: int | None = None
-    tags: list[str] = field(default_factory=list)
-    extra_frontmatter: dict[str, Any] = field(default_factory=dict)
-    story: str = ""
-    media: list[MediaEntry] = field(default_factory=list)
-
-    @property
-    def day_num(self) -> int | None:
-        """Extract 1-based integer day number from unit ID (e.g., ``Day01_01`` -> ``1``)."""
-        m = UNIT_DAY_RE.match(self.unit)
-        return int(m.group(1)) if m else None
-
-    @property
-    def canonical_filename(self) -> str:
-        """Return the canonical review filename matching contact sheets (``DayXX_YY_descriptions.md``)."""
-        return f"{self.unit}_descriptions.md"
-
-    @property
-    def media_by_filename(self) -> dict[str, MediaEntry]:
-        """Return a case-insensitive filename-keyed lookup of ``## Media`` entries."""
-        return {entry.filename.lower(): entry for entry in self.media}
 
 
 @dataclass
@@ -292,209 +58,6 @@ class ValidationResult:
         return len(self.errors) == 0
 
 
-# =============================================================================
-# YAML Frontmatter & Markdown Parser
-# =============================================================================
-
-def _unquote_yaml_scalar(raw: str) -> Any:
-    """Convert a simple YAML scalar token into a Python str, int, bool, or None."""
-    val = raw.strip()
-    if not val or val.lower() in {"null", "~"}:
-        return None
-    if (len(val) >= 2) and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
-        inner = val[1:-1]
-        if val[0] == '"':
-            inner = inner.replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\")
-        else:
-            inner = inner.replace("''", "'")
-        return inner
-    if val.lower() == "true":
-        return True
-    if val.lower() == "false":
-        return False
-    if re.fullmatch(r"[+-]?\d+", val):
-        return int(val)
-    return val
-
-
-def parse_frontmatter_fallback(yaml_text: str) -> dict[str, Any]:
-    """Pure-Python parser for simple YAML frontmatter (scalars, block & inline lists).
-
-    Supports both indented (``  - Tag``) and unindented (``- Tag``) YAML block
-    lists. Used automatically if ``PyYAML`` is not installed.
-    """
-    data: dict[str, Any] = {}
-    current_list_key: str | None = None
-
-    for raw_line in yaml_text.splitlines():
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-
-        if stripped.startswith("- ") and current_list_key is not None:
-            item_val = _unquote_yaml_scalar(stripped[2:])
-            if item_val is not None:
-                data[current_list_key].append(str(item_val))
-            continue
-
-        if ":" in raw_line:
-            key_part, _, val_part = raw_line.partition(":")
-            key = key_part.strip()
-            val_str = val_part.strip()
-            if not key:
-                continue
-
-            if not val_str:
-                data[key] = []
-                current_list_key = key
-            elif val_str.startswith("[") and val_str.endswith("]"):
-                inner = val_str[1:-1].strip()
-                items = []
-                if inner:
-                    for part in inner.split(","):
-                        parsed = _unquote_yaml_scalar(part)
-                        if parsed is not None and str(parsed).strip():
-                            items.append(str(parsed).strip())
-                data[key] = items
-                current_list_key = None
-            else:
-                data[key] = _unquote_yaml_scalar(val_str)
-                current_list_key = None
-
-    return data
-
-
-def parse_frontmatter(yaml_text: str) -> dict[str, Any]:
-    """Parse YAML frontmatter using PyYAML if available, else the built-in fallback."""
-    if YAML_ENABLED:
-        loaded = yaml.safe_load(yaml_text)
-        return loaded if isinstance(loaded, dict) else {}
-    return parse_frontmatter_fallback(yaml_text)
-
-
-def _clean_optional_str(val: Any) -> str | None:
-    """Convert an optional frontmatter scalar to a trimmed string, or ``None``."""
-    if val is None:
-        return None
-    s = str(val).strip()
-    return s if s else None
-
-
-def parse_description_file(md_path: Path) -> StoryUnitDescription:
-    """Parse one story-unit Markdown file into a ``StoryUnitDescription`` object.
-
-    Splits optional leading YAML frontmatter (delimited by ``---`` lines), then
-    extracts the ``## Story`` narrative block and every filename-keyed bullet
-    entry inside ``## Media`` (including indented continuation lines).
-
-    Args:
-        md_path: Path to a story-unit description Markdown file.
-
-    Returns:
-        Populated ``StoryUnitDescription`` dataclass.
-
-    Raises:
-        ValueError: If frontmatter is malformed or an unparseable bullet line
-            appears inside ``## Media``.
-    """
-    text = md_path.read_text(encoding="utf-8-sig")
-    lines = text.splitlines()
-
-    frontmatter: dict[str, Any] = {}
-    body_start_line = 0
-
-    if lines and lines[0].strip() == "---":
-        end_idx = None
-        for idx in range(1, len(lines)):
-            if lines[idx].strip() == "---":
-                end_idx = idx
-                break
-        if end_idx is None:
-            raise ValueError(f"{md_path.name}: Unclosed YAML frontmatter (missing closing '---').")
-        frontmatter = parse_frontmatter("\n".join(lines[1:end_idx]))
-        body_start_line = end_idx + 1
-
-    current_section: str | None = None
-    story_lines: list[str] = []
-    media_entries: list[MediaEntry] = []
-
-    for offset, line in enumerate(lines[body_start_line:], start=body_start_line + 1):
-        heading_m = SECTION_HEADING_RE.match(line)
-        if heading_m:
-            current_section = heading_m.group(1).strip().lower()
-            continue
-
-        if current_section == "story":
-            story_lines.append(line)
-        elif current_section == "media":
-            stripped = line.strip()
-            if not stripped:
-                continue
-
-            item_m = MEDIA_ITEM_RE.match(line)
-            if item_m:
-                idx_str, filename, desc_text = item_m.groups()
-                clean_name = Path(filename.strip()).name
-                media_entries.append(
-                    MediaEntry(
-                        filename=clean_name,
-                        description=desc_text.strip(),
-                        index=int(idx_str) if idx_str else None,
-                        line_no=offset,
-                    )
-                )
-            elif media_entries and (line.startswith("  ") or line.startswith("\t")):
-                prev = media_entries[-1]
-                prev.description = f"{prev.description} {stripped}".strip()
-            elif stripped.startswith("-") or stripped.startswith("*"):
-                raise ValueError(
-                    f"{md_path.name} (line {offset}): Could not parse ## Media bullet:\n  {line}\n"
-                    "Expected a filename on every entry, e.g.: - **#01** (`filename.jpg`): Description text"
-                )
-
-    unit = _clean_optional_str(frontmatter.get("unit")) or md_path.stem
-
-    raw_tags = frontmatter.get("tags") or []
-    if isinstance(raw_tags, str):
-        tags_list = [t.strip() for t in raw_tags.split(",") if t.strip()]
-    elif isinstance(raw_tags, list):
-        tags_list = [str(t).strip() for t in raw_tags if str(t).strip()]
-    else:
-        tags_list = []
-
-    exp_raw = frontmatter.get("expected_count")
-    expected_count = int(exp_raw) if isinstance(exp_raw, int) else (
-        int(exp_raw) if isinstance(exp_raw, str) and exp_raw.strip().isdigit() else None
-    )
-
-    known_keys = {
-        "unit",
-        "date",
-        "title",
-        "location",
-        "trail_mile",
-        "elevation_ft",
-        "time",
-        "expected_count",
-        "tags",
-    }
-    extra_fm = {k: v for k, v in frontmatter.items() if k not in known_keys}
-
-    return StoryUnitDescription(
-        source_path=md_path,
-        unit=unit,
-        date=_clean_optional_str(frontmatter.get("date")),
-        title=_clean_optional_str(frontmatter.get("title")),
-        location=_clean_optional_str(frontmatter.get("location")),
-        trail_mile=_clean_optional_str(frontmatter.get("trail_mile")),
-        elevation_ft=_clean_optional_str(frontmatter.get("elevation_ft")),
-        time=_clean_optional_str(frontmatter.get("time")),
-        expected_count=expected_count,
-        tags=tags_list,
-        extra_frontmatter=extra_fm,
-        story="\n".join(story_lines).strip(),
-        media=media_entries,
-    )
 
 
 # =============================================================================
@@ -988,141 +551,36 @@ def verify_sample_readback(
     return lines
 
 
-# =============================================================================
-# Discovery, Duplicate Detection, Filtering & CLI Entry Point
-# =============================================================================
-
-def discover_description_files(descriptions_dir: Path) -> list[Path]:
-    """Find all story-unit ``.md`` files under ``descriptions_dir`` (flat or per-day folders)."""
-    if not descriptions_dir.exists():
-        raise FileNotFoundError(
-            f"Descriptions directory not found: {descriptions_dir.resolve()}\n"
-            "Create it and place your edited DayXX_YY_descriptions.md files inside "
-            "(flat or in per-day YYYY-MM-DD/ subfolders)."
-        )
-    return sorted(
-        p for p in descriptions_dir.rglob("*.md")
-        if p.is_file()
-        and not p.name.startswith("_")
-        and p.name.lower() not in {"readme.md", "manifest.md"}
-    )
 
 
-def find_duplicate_units(descriptions: list[StoryUnitDescription]) -> dict[str, list[StoryUnitDescription]]:
-    """Return a map of lowercased unit IDs declared by more than one Markdown file."""
-    by_unit: dict[str, list[StoryUnitDescription]] = defaultdict(list)
-    for desc in descriptions:
-        by_unit[desc.unit.lower()].append(desc)
-    return {uid: items for uid, items in by_unit.items() if len(items) > 1}
+def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
+    """Register ``tag`` subcommand arguments onto ``parser``."""
+    parser.add_argument("--unit", nargs="+", help="Specific story-unit ID(s) to process (e.g., Day01_01 Day01_02).")
+    parser.add_argument("--day", nargs="+", help="Trip day number(s) (e.g., 1 2) or ISO date(s) (e.g., 2026-11-22).")
+    parser.add_argument("--all", action="store_true", help="Process all description files (default if no filter).")
+    parser.add_argument("--dry-run", action="store_true", help="Validate without modifying or copying any files.")
+    parser.add_argument("--strict", action="store_true", help="Treat IPTC and Instagram length warnings as hard errors.")
+    parser.add_argument("--verify", action="store_true", help="Read back written metadata from sample files after tagging.")
+    parser.add_argument("--no-copy-review", action="store_true", help="Skip copying validated descriptions into _review/.")
+    parser.add_argument("--descriptions-dir", type=Path, default=None, help="Override paths.descriptions_dir.")
+    parser.add_argument("--output-dir", type=Path, default=None, help="Override paths.output_dir.")
+    parser.add_argument("--exiftool", type=Path, default=None, help="Override paths.exiftool_path.")
 
 
-def filter_descriptions(
-    descriptions: list[StoryUnitDescription],
-    unit_args: list[str] | None,
-    day_args: list[str] | None,
-) -> list[StoryUnitDescription]:
-    """Filter loaded description files by ``--unit`` and/or ``--day`` selectors."""
-    if not unit_args and not day_args:
-        return descriptions
-
-    want_units = {u.strip().lower().removesuffix(".md") for u in (unit_args or [])}
-    want_day_nums: set[int] = set()
-    want_dates: set[str] = set()
-    for d in (day_args or []):
-        s = d.strip()
-        if re.fullmatch(r"\d+", s):
-            want_day_nums.add(int(s))
-        else:
-            want_dates.add(s)
-
-    selected: list[StoryUnitDescription] = []
-    for desc in descriptions:
-        match_unit = desc.unit.lower() in want_units if want_units else False
-        match_day = (
-            (desc.day_num in want_day_nums)
-            or (desc.date is not None and desc.date in want_dates)
-        ) if (want_day_nums or want_dates) else False
-
-        if match_unit or match_day:
-            selected.append(desc)
-    return selected
-
-
-def parse_args() -> argparse.Namespace:
-    """Parse CLI options for config selection, target filtering, strictness, and ExifTool."""
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse standalone CLI options for metadata tagging."""
     parser = argparse.ArgumentParser(
-        description=(
-            "Validate data/descriptions/**/*.md files, embed titles/tags/descriptions "
-            "into exported media under output/ using ExifTool, and copy validated "
-            "DayXX_YY_descriptions.md files into output/<date>/_review/."
-        )
+        description="Validate descriptions, embed titles/tags/captions via ExifTool, and sync to _review/."
     )
-    parser.add_argument(
-        "--config",
-        type=Path,
-        default=None,
-        help=f"Path to YAML configuration file (default: {DEFAULT_CONFIG_PATH}).",
-    )
-    parser.add_argument(
-        "--unit",
-        nargs="+",
-        help="Specific story-unit ID(s) to process (e.g., Day01_01 Day01_02).",
-    )
-    parser.add_argument(
-        "--day",
-        nargs="+",
-        help="Trip day number(s) (e.g., 1 2) or ISO date(s) (e.g., 2026-11-22).",
-    )
-    parser.add_argument(
-        "--all",
-        action="store_true",
-        help="Process all description files found under descriptions_dir (default if no filter).",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Parse and run all validation checks without modifying or copying any files.",
-    )
-    parser.add_argument(
-        "--strict",
-        action="store_true",
-        help="Treat IPTC and Instagram length warnings as hard errors.",
-    )
-    parser.add_argument(
-        "--verify",
-        action="store_true",
-        help="Read back written metadata from sample files after tagging to confirm success.",
-    )
-    parser.add_argument(
-        "--no-copy-review",
-        action="store_true",
-        help="Skip copying validated DayXX_YY_descriptions.md files into output/<date>/_review/.",
-    )
-    parser.add_argument(
-        "--descriptions-dir",
-        type=Path,
-        default=None,
-        help="Override paths.descriptions_dir from config.yml.",
-    )
-    parser.add_argument(
-        "--output-dir",
-        type=Path,
-        default=None,
-        help="Override paths.output_dir from config.yml.",
-    )
-    parser.add_argument(
-        "--exiftool",
-        type=Path,
-        default=None,
-        help="Override paths.exiftool_path from config.yml.",
-    )
-    return parser.parse_args()
+    parser.add_argument("--config", type=Path, default=None, help=f"Path to YAML config (default: {DEFAULT_CONFIG_PATH}).")
+    parser.add_argument("--trip", type=str, default=None, help="Trip slug inside trips/ or full/NAS path.")
+    add_cli_arguments(parser)
+    return parser.parse_args(argv)
 
 
-def main() -> int:
-    """Entry point: load config, validate, tag story-unit media, and sync copies to _review/."""
-    args = parse_args()
-    cfg = load_config(args.config)
+def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
+    """Validate descriptions, tag exported story-unit media, and sync copies to _review/."""
+    cfg = cfg or load_config(getattr(args, "config", None), trip=getattr(args, "trip", None))
 
     descriptions_dir = args.descriptions_dir or cfg.paths.descriptions_dir
     output_dir = args.output_dir or cfg.paths.output_dir
@@ -1265,8 +723,17 @@ def main() -> int:
             f", {total_review_synced} synced" if copy_to_review else ""
         )
         mode_lbl = f"TAGGED ({total_files_tagged} files{sync_lbl})"
+    if (not args.dry_run) and units_ok > 0:
+        snap = save_resolved_config(cfg, command_name="tag")
+        print(f"Config snap : {snap}")
+
     print(f"SUMMARY: {units_ok} unit(s) {mode_lbl}, {units_failed} failed.")
     return 1 if units_failed > 0 else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Standalone entry point for ``python -m cairn_log.pipeline.tagger``."""
+    return run(parse_args(argv))
 
 
 if __name__ == "__main__":

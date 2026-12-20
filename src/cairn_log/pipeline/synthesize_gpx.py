@@ -96,11 +96,25 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-import gpxpy
-import gpxpy.gpx
-
-from config import CairnConfig, DEFAULT_CONFIG_PATH, load_config
-from google_timeline import (
+from cairn_log.config import CairnConfig, DEFAULT_CONFIG_PATH, load_config, save_resolved_config
+from cairn_log.core.geo import (
+    FT_PER_M,
+    M_PER_MI,
+    compute_framed_mercator_bounds,
+    extract_date_str,
+    format_duration,
+    haversine_m,
+    m_to_ft,
+    m_to_mi,
+)
+from cairn_log.core.media_io import extract_media_item
+from cairn_log.core.photo_sources import (
+    find_filename_collisions,
+    format_source_summary,
+    in_date_range,
+    scan_media_files,
+)
+from cairn_log.pipeline.timeline import (
     TimelineActivity,
     TimelineDayData,
     TimelineLoadResult,
@@ -111,18 +125,10 @@ from google_timeline import (
     parse_local_time_window,
     select_timeline_points_for_fusion,
 )
-from photo_sources import (
-    find_filename_collisions,
-    format_source_summary,
-    in_date_range,
-    scan_media_files,
-)
-from export_units import (
-    extract_media_item,
-    format_duration,
-    haversine_m,
-    m_to_ft,
-    m_to_mi,
+from cairn_log.terrain.dem import (
+    bilinear_sample_dem_ft,
+    coords_in_us_3dep_bounds,
+    fetch_cached_dem_grid,
 )
 
 
@@ -136,8 +142,6 @@ ORS_MAX_BATCH_WAYPOINTS = 45       # Safely under ORS's 50-waypoint free limit
 ORS_MIN_REQUEST_INTERVAL_SEC = 1.6  # Polite pacing under 40 req/min free cap
 USER_AGENT = "cairn-log/1.0 (+https://github.com/cairn-log; local photo-to-gpx tool)"
 
-FT_PER_M = 3.28084
-M_PER_MI = 1609.344
 
 _LAST_ORS_CALL_MONO = 0.0
 
@@ -222,26 +226,8 @@ def _slugify(text: str) -> str:
     return cleaned or "track"
 
 
-def _extract_date_from_name(name: str) -> str | None:
-    """Extract a validated ``YYYY-MM-DD`` date string from a filename, if present."""
-    m = re.search(r"(20\d{2})[-_]?(\d{2})[-_]?(\d{2})", name)
-    if not m:
-        return None
-    y, mo, d = m.groups()
-    try:
-        datetime(int(y), int(mo), int(d))
-        return f"{y}-{mo}-{d}"
-    except ValueError:
-        return None
-
-
-def _coords_in_us_3dep_bounds(pts: list[tuple[float, float]]) -> bool:
-    """Quick bounding check for USGS 3DEP elevation coverage (CONUS, AK, HI, PR/VI)."""
-    if not pts:
-        return False
-    lats = [p[0] for p in pts]
-    lons = [p[1] for p in pts]
-    return (17.5 <= min(lats) and max(lats) <= 72.0) and (-180.0 <= min(lons) and max(lons) <= -64.0)
+_extract_date_from_name = extract_date_str
+_coords_in_us_3dep_bounds = coords_in_us_3dep_bounds
 
 
 # =============================================================================
@@ -850,45 +836,7 @@ def route_stops_ors(
 # Stage 5: 3-Tier Elevation Enrichment (3DEP DEM -> ORS -> EXIF)
 # =============================================================================
 
-def _bilinear_sample_dem_ft(
-    dem_ft: Any,
-    bounds: tuple[float, float, float, float],
-    lat: float,
-    lon: float,
-) -> float | None:
-    """Bilinearly sample elevation (in meters) from a Web Mercator DEM grid in feet."""
-    from export_maps import lonlat_to_mercator
-
-    xmin, xmax, ymin, ymax = bounds
-    mx, my = lonlat_to_mercator(lon, lat)
-    if not (xmin <= mx <= xmax and ymin <= my <= ymax):
-        return None
-
-    h, w = dem_ft.shape
-    fx = (mx - xmin) / max(1e-6, xmax - xmin) * (w - 1)
-    fy = (ymax - my) / max(1e-6, ymax - ymin) * (h - 1)
-
-    x0 = max(0, min(w - 1, int(math.floor(fx))))
-    y0 = max(0, min(h - 1, int(math.floor(fy))))
-    x1 = min(w - 1, x0 + 1)
-    y1 = min(h - 1, y0 + 1)
-    dx = fx - x0
-    dy = fy - y0
-
-    v00 = float(dem_ft[y0, x0])
-    v10 = float(dem_ft[y0, x1])
-    v01 = float(dem_ft[y1, x0])
-    v11 = float(dem_ft[y1, x1])
-    if not all(math.isfinite(v) for v in (v00, v10, v01, v11)):
-        return None
-
-    ele_ft = (
-        v00 * (1.0 - dx) * (1.0 - dy)
-        + v10 * dx * (1.0 - dy)
-        + v01 * (1.0 - dx) * dy
-        + v11 * dx * dy
-    )
-    return ele_ft / FT_PER_M
+_bilinear_sample_dem_ft = bilinear_sample_dem_ft
 
 
 def _enrich_elevations_3dep(
@@ -897,12 +845,7 @@ def _enrich_elevations_3dep(
     offline: bool = False,
 ) -> int:
     """Populate ``ele_m`` from cached chunked USGS 3DEP 10m DEMs (zero GDAL)."""
-    if not pts or not _coords_in_us_3dep_bounds([(p.lat, p.lon) for p in pts]):
-        return 0
-
-    try:
-        from export_maps import _fetch_cached_dem_grid, compute_framed_mercator_bounds
-    except ImportError:
+    if not pts or not coords_in_us_3dep_bounds([(p.lat, p.lon) for p in pts]):
         return 0
 
     chunks: list[list[TrackPointRec]] = []
@@ -936,7 +879,7 @@ def _enrich_elevations_3dep(
     for chunk in chunks:
         lonlats = [(p.lon, p.lat) for p in chunk]
         bounds = compute_framed_mercator_bounds(lonlats, aspect_w_over_h=1.5, pad_frac=0.12, min_span_mi=0.35)
-        dem_ft = _fetch_cached_dem_grid(
+        dem_ft = fetch_cached_dem_grid(
             bounds,
             panel_w_px=420,
             panel_h_px=280,
@@ -1247,6 +1190,8 @@ def inspect_existing_gpx_for_date(
         matches_date = (fn_date == date_str)
         if not matches_date and fn_date is None:
             try:
+                import gpxpy
+
                 with gf.open("r", encoding="utf-8", errors="replace") as f:
                     parsed = gpxpy.parse(f)
                 for trk in parsed.tracks:
@@ -1291,6 +1236,8 @@ def write_synthesized_gpx(
     used_timeline: bool = False,
 ) -> Path:
     """Serialize synthesized trackpoints and provenance metadata into valid GPX 1.1."""
+    import gpxpy.gpx
+
     gpx = gpxpy.gpx.GPX()
     gpx.creator = "cairn-log photos_to_gpx.py"
 
@@ -1397,20 +1344,8 @@ def select_photo_dates(
     return selected
 
 
-def parse_args() -> argparse.Namespace:
-    """Parse command-line options for photo-to-GPX synthesis."""
-    parser = argparse.ArgumentParser(
-        description=(
-            "Synthesize daily GPX 1.1 tracks from geotagged photos in breadcrumb "
-            "(offline zero-key) or OpenRouteService routed mode with elevation."
-        )
-    )
-    parser.add_argument(
-        "--config",
-        type=Path,
-        default=None,
-        help=f"Path to YAML configuration file (default: {DEFAULT_CONFIG_PATH}).",
-    )
+def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
+    """Register ``synth`` subcommand arguments onto ``parser``."""
     parser.add_argument(
         "--photos-dir",
         type=Path,
@@ -1427,7 +1362,7 @@ def parse_args() -> argparse.Namespace:
     tl_group.add_argument(
         "--no-timeline",
         action="store_true",
-        help="Disable Google Timeline fusion even if paths.timeline_json (data/Timeline.json) exists.",
+        help="Disable Google Timeline fusion even if a Timeline.json file exists.",
     )
     parser.add_argument(
         "--timeline-max-accuracy",
@@ -1453,7 +1388,7 @@ def parse_args() -> argparse.Namespace:
     clip_group.add_argument(
         "--no-clip-to-photos",
         action="store_true",
-        help="Disable photo-window Timeline clipping even if configured in config.yml.",
+        help="Disable photo-window Timeline clipping even if configured in config.yml/trip.yml.",
     )
     parser.add_argument(
         "--time-window",
@@ -1494,13 +1429,13 @@ def parse_args() -> argparse.Namespace:
         "--out-dir",
         type=Path,
         default=None,
-        help="Override photo_gpx.output_dir (default: data/gpx).",
+        help="Override photo_gpx.output_dir (default: active trip's gpx/ folder).",
     )
     parser.add_argument(
         "--title",
         type=str,
         default=None,
-        help="Optional route title / filename slug suffix (e.g., 'sedona-loop').",
+        help="Optional route title / filename slug suffix (e.g., 'chiricahua-national-monument').",
     )
     parser.add_argument(
         "--waypoints",
@@ -1528,13 +1463,25 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Preview detected stops, inferred profiles, and target paths without writing files or calling ORS.",
     )
-    return parser.parse_args()
 
 
-def main() -> int:
-    """Entry point: scan geotagged photos, build breadcrumb or ORS routed tracks, and write GPX 1.1."""
-    args = parse_args()
-    cfg = load_config(args.config)
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse standalone CLI options for photo-to-GPX synthesis."""
+    parser = argparse.ArgumentParser(
+        description=(
+            "Synthesize daily GPX 1.1 tracks from geotagged photos in breadcrumb "
+            "(offline zero-key) or OpenRouteService routed mode with elevation."
+        )
+    )
+    parser.add_argument("--config", type=Path, default=None, help=f"Path to YAML config (default: {DEFAULT_CONFIG_PATH}).")
+    parser.add_argument("--trip", type=str, default=None, help="Trip slug inside trips/ or full/NAS path.")
+    add_cli_arguments(parser)
+    return parser.parse_args(argv)
+
+
+def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
+    """Execute photo-to-GPX synthesis using parsed CLI args and optional pre-loaded config."""
+    cfg = cfg or load_config(getattr(args, "config", None), trip=getattr(args, "trip", None))
 
     from dataclasses import replace
 
@@ -1859,12 +1806,21 @@ def main() -> int:
             f"[{len(track_pts):,} pts, {gen_mi:.2f} mi, profile={profile_summary}, ele={ele_used}]"
         )
 
+    if (not args.dry_run) and written_count > 0:
+        snap = save_resolved_config(cfg, command_name="synth")
+        print(f"Config snap  : {snap}")
+
     print("\n" + "=" * 96)
     if args.dry_run:
         print("SUMMARY: Dry-run complete (zero files written).")
     else:
         print(f"SUMMARY: {written_count} GPX file(s) written, {skipped_count} skipped.")
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Standalone entry point for ``python -m cairn_log.pipeline.synthesize_gpx``."""
+    return run(parse_args(argv))
 
 
 if __name__ == "__main__":
