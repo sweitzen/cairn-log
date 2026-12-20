@@ -6,6 +6,28 @@ A local Python pipeline that turns raw multi-day hiking and travel photos, video
 
 ---
 
+## Two Interlocking Workflows
+
+`cairn-log` intentionally splits trip processing into **two distinct workflows** that hand off cleanly at `trips/<slug>/descriptions/`:
+
+```text
+  [1. PYTHON PREP]                     [2. STORYTELLING & EDITING]              [3. PYTHON FINISH]
+  Deterministic geospatial math        Human-written, AI-assisted, or           Validation, tagging & maps
+                                       AI-generated (most of the time!)
+  cairn init
+    └─> cairn synth (optional)         Upload manifest.md + full-res            cairn unbundle --dry-run
+    └─> cairn check                    photos (<= 10/msg) + trail notes           └─> cairn unbundle
+    └─> cairn excel             ───>     └─> Draft DayXX_YY_descriptions.md ───>  └─> cairn tag --all --verify
+    └─> cairn units --all                └─> Manual edits & culling               └─> cairn maps --all --gpx
+                                         └─> cairn bundle -> whole-trip           └─> Move trips/<slug>/ to NAS
+                                             editorial & de-AI audit pass(es)
+```
+
+* **The Python workflow** handles everything computers do best: GPX parsing, elevation smoothing, EXIF/MP4 timestamp alignment, story-unit partitioning, Excel/Google Sheets export, strict filename validation, lossless ExifTool tagging, and annotated topo map rendering.
+* **The Storytelling / LLM workflow** is where you turn raw frames and telemetry into readable unit stories (`## Story`) and per-photo captions (`## Media`). Whether you write descriptions entirely by hand, draft with an LLM and edit manually, or iterate through multi-day editorial audits, this is the creative core—and the most time-consuming part—of the project. See **[Storytelling & LLM Workflow](#storytelling--llm-workflow)** below for the full step-by-step process and copy-paste prompts.
+
+---
+
 ## Quick Start
 
 Requires **Python 3.10+**.
@@ -30,7 +52,8 @@ python cairn.py synth --all --mode routed --clip-to-photos   # Optional: only wh
 python cairn.py check                                        # Read-only EXIF vs. GPX alignment diagnostic
 python cairn.py excel --local-only                           # Build output/gpx_tracks.xlsx (omit --local-only for Google Sheets)
 python cairn.py units --all                                  # Export DayXX_YY/ story units + _review/manifest.md
-python cairn.py sync-splits                                  # Optional: lock manual folder adjustments into trip.yml
+python cairn.py sync-splits --with-excludes                  # Optional: lock manual splits & culled files into trip.yml
+# ---> Author & audit DayXX_YY_descriptions.md in trips/<slug>/descriptions/ (see "Storytelling & LLM Workflow" below)
 python cairn.py tag --all --verify                           # Validate descriptions & embed ExifTool metadata
 python cairn.py maps --all --gpx                             # Render topo map cards & export optional onX GPX
 python cairn.py status                                       # Inspect pipeline completion across all days
@@ -184,13 +207,34 @@ On Android: **Settings → Location → Location services → Timeline → Expor
 
 ---
 
-## Suggested LLM Review Prompt
+## Storytelling & LLM Workflow
 
-Once a day is exported, start an AI chat with `manifest.md` (plus your converted Google Sheet and any optional weather or trail-note logs attached as notebook/project sources), then upload full-resolution photos and videos **one story unit at a time** from `output/<YYYY-MM-DD>/DayXX_YY/`. For very high-volume days (~250+ items), split the day across two chats (attaching `manifest.md` to both) to keep visual recall sharp.
+Once `cairn units` exports a day's `DayXX_YY/` subfolders and `_review/manifest.md`, the workflow shifts from Python to authoring one `DayXX_YY_descriptions.md` file per story unit under `trips/<slug>/descriptions/<YYYY-MM-DD>/`.
 
-Copy, paste, and customize the bracketed placeholders below for your trip:
+These files can be **written purely by hand**, **edited by AI**, or **generated with an LLM from your photos and trail notes**. Because crafting accurate, voice-consistent stories and per-frame annotations across dozens of units is the most time-consuming part of any trip, the two-phase LLM workflow below is designed to keep visual accuracy high during initial drafting and then polish cross-day consistency and human voice in a separate audit pass.
 
-```
+### Phase 1: Unit-by-Unit Initial Drafting
+
+1. **Ground the chat with trip context:** Start a fresh AI chat for each day (or attach these once inside a project/notebook workspace):
+   * `trips/<slug>/output/<YYYY-MM-DD>/_review/manifest.md` (exact unit boundaries, timestamps, mileages, elevations, coordinates, and `#01`..`#NN` filenames).
+   * Optional background sources: your converted Google Sheet from `cairn excel`, `waypoints.csv`, and any trip weather/microclimate or field notes.
+2. **Upload full-resolution media, one unit at a time (≤ 10 files per message):**
+   * Working directly from full-resolution photos and `.mp4` clips in `output/<YYYY-MM-DD>/DayXX_YY/` catches trail-sign text, flora/geology details, viewing directions, and video audio that contact-sheet thumbnails miss (which is why `contact_sheet.enabled` defaults to `false`).
+   * Label each batch clearly (e.g., `Day01_01 — photos 1–10 of 15`) and drop any frame-specific trail notes, dialogue context, or questions right alongside the upload.
+   * Have the LLM **briefly acknowledge each batch and wait** until you say `"done"` / `"last one"` before generating Markdown—those brief recaps also catch accidental wrong-folder uploads immediately.
+3. **Handle large days, tricky frames, and mid-stream adjustments:**
+   * **High-volume days (~250+ items):** Split the day across two chats (Part 1 and Part 2, attaching `manifest.md` to both and passing brief carryover notes into Part 2) to keep visual recall sharp.
+   * **Selective model escalation:** Run a fast multimodal model by default and rely on the prompt's **Model Escalation Check** to flag only the occasional frame with ambiguous flora/fossils, faint sign text, or tricky landmark bearings where switching to a higher-tier reasoning model pays off.
+   * **Mid-stream splits or culling:** If reviewing photos reveals a better unit split (e.g., separating a lunch stop) or shots you want to drop (bursts, blurry or private frames), adjust the folders or add filenames/globs to `media.exclude_files` and `story_units.manual_splits` in `trip.yml` (or run `python cairn.py sync-splits --with-excludes` followed by `python cairn.py units --day <N>`).
+4. **Save, hand-edit, and spot-validate:**
+   * Save each generated code block to `trips/<slug>/descriptions/<YYYY-MM-DD>/DayXX_YY_descriptions.md` and make any manual factual or voice edits while the day is fresh.
+   * Run `python cairn.py tag --day <N> --dry-run` right away to catch filename typos, count mismatches, or length-limit issues before moving on to the next day.
+
+#### Suggested Initial Drafting Prompt (Phase 1)
+
+Copy, paste, and customize the bracketed placeholders below at the start of each day's chat:
+
+````text
 Day [X]: [YYYY-MM-DD] - [Start Location] to [End Location]
 (Optional for split days: Units [A]–[B])
 
@@ -203,7 +247,7 @@ Here is `manifest.md` for Day [X], followed by the full-resolution photos and vi
 2. Wait until I confirm all files for the current story unit are uploaded ("done" / "last one") before generating that
    unit's output. While waiting, acknowledge receipt briefly.
 3. Once a unit is complete, output its finished Markdown file (`Day[XX]_[YY]_descriptions.md`) ready to save into
-   `trips/<slug>/descriptions/[YYYY-MM-DD]/` (or `data/descriptions/[YYYY-MM-DD]/`), then stand by for the next story unit's files.
+   `trips/<slug>/descriptions/[YYYY-MM-DD]/`, then stand by for the next story unit's files.
 4. **Model Escalation Check *(Optional)*:** Before or alongside the generated Markdown, flag any frame with ambiguous
    flora/fauna/geology/fossils, unclear landmark sightlines, faint text, or complex analysis where switching to a
    higher-tier model or deeper thinking mode would noticeably improve accuracy.
@@ -233,11 +277,11 @@ Here is `manifest.md` for Day [X], followed by the full-resolution photos and vi
   both visual action and audible commentary/ambient sound, and vary dialogue verbs across clips.
 - **Viewing Direction & Landmarks:** For **primarily landscape shots**, specify the cardinal/intercardinal viewing
   direction using explicit viewing verbs (e.g., "looking NNW", "facing east-southeast", "panning from WNW to NNE",
-  derived from GPX coordinates, trail bearing, and sun angle—which also powers `export_maps.py` Tier 2 view wedges) and
-  call out named landmarks (peaks, buttes, passes, ridges, drainages, formations). For **non-landscape shots**
-  (portraits, wildlife/flora/rock macros, signs, camp scenes, artifact close-ups), focus on the subject—only include
-  viewing direction or background landmarks if something noteworthy in the background wasn't already covered in another
-  frame of that unit.
+  derived from GPX coordinates, trail bearing, and sun angle—which also powers `cairn maps` Tier 2 view wedges) and call
+  out named landmarks (peaks, buttes, passes, ridges, drainages, formations). For **non-landscape shots** (portraits,
+  wildlife/flora/rock macros, signs, camp scenes, artifact close-ups), focus on the subject—only include viewing
+  direction or background landmarks if something noteworthy in the background wasn't already covered in another frame
+  of that unit.
 - **Flora, Spelling & Units:** Use standard American English (`gray`, `600 mL`) and consistent landform/formation
   capitalization. Include italicized scientific names (*Genus species*) for visually dominant taxa in `## Story`
   (avoiding dense multi-species checklists) and on the **first `## Media` appearance** per unit only; use common names
@@ -262,7 +306,7 @@ Here is `manifest.md` for Day [X], followed by the full-resolution photos and vi
   caught my eye, deadpanning*, and repetitive *prow / ramparts / bastion / tucked / perched / crisp / ribbon / sunlit /
   straight* clusters).
 
-### Output Format (`media_metadata_tagger.py` Schema)
+### Output Format (`cairn tag` Schema)
 Output each finished story unit as a single Markdown code block (`Day[XX]_[YY]_descriptions.md`) matching this exact
 structure:
 - **YAML Frontmatter:** `unit`, `date` (true local date from `manifest.md`), `title` (**strictly ≤ 64 characters** so
@@ -281,7 +325,134 @@ structure:
 ### Day [X] Trail Notes & Commentary
 - [Paste any morning wakeup/condensation notes from the previous night, pacing/nutrition/hydration/gear notes, wildlife
   or ranger/hiker encounters, split-day Part 1 carryover notes, or special context for specific frames here.]
-```
+````
+
+---
+
+### Phase 2: Cross-Day Bundling & Multi-Pass Editorial Audit
+
+On multi-day trips, your prompt naturally sharpens as you work—earlier days may drift from your finalized rules, explain the same geological formation twice, or accumulate subtle AI-writing patterns that look fine in isolation but stand out when 20–80 units sit side by side.
+
+1. **Bundle all days into one file per day:**
+   ```bash
+   python cairn.py bundle
+   ```
+   Writes `trips/<slug>/output/_bundles/Day01_all.md` … `DayNN_all.md`, wrapping each unit in `<!-- BEGIN FILE: ... -->` / `<!-- END FILE: ... -->` markers so an entire trip uploads cleanly into one fresh chat.
+2. **Pass 1 — Whole-Trip Audit Report (Audit First, Do NOT Rewrite Yet):**
+   Upload all `Day*_all.md` bundles into a fresh chat with the **Whole-Trip Editorial Audit Prompt** below. Reviewing the structured report first lets you approve, reject, or tweak proposed changes before any text is rewritten.
+3. **Pass 2 — Day-by-Day Rewrites:**
+   Apply approved fixes **one day at a time** (or in two halves for 14–15 unit days) so the LLM never truncates output, preserves your manual edits and humor, and keeps every `<!-- BEGIN FILE: ... -->` / `<!-- END FILE: ... -->` marker intact.
+4. **Pass 3+ (Optional) — Recursive Deep De-AI Pass (`## Story`-Only):**
+   Once Pass 2 clears surface clichés (*tapestry, cathedral, nestled, bathed*), upload the updated `Day*_all.md` bundles for a second, deeper check targeting **structural AI tells** (`[Participle] + (telemetry)` openers, em-dash chains, quiet replacement crutches like *prow / ramparts / bastion / tucked / perched / crisp / sunlit / ribbon / caught my eye*, trailing `, framing / highlighting / showing` clauses, and neat-bow forward-looking closers). Focusing this pass on **`## Story` only** (leaving utilitarian `## Media` EXIF catalog lines mostly untouched) delivers ~90% of the human-voice payoff for ~20% of the effort. Repeat until the voice reads naturally end-to-end.
+5. **Unbundle back to master descriptions & run strict validation:**
+   * `cairn unbundle` overwrites files in `trips/<slug>/descriptions/` in place—make a quick backup copy of `descriptions/` first if you want a rollback snapshot.
+   * If you saved versioned bundles during recursive passes (e.g., `Day01_all_2.md`, `Day01_all_3.md`), note that passing a folder to `cairn unbundle` only matches `Day*_all.md`—either rename your finals to `DayXX_all.md` or pass each versioned file explicitly.
+   ```bash
+   # Preview target paths & character counts before overwriting
+   python cairn.py unbundle --dry-run
+
+   # Write updated DayXX_YY_descriptions.md files back into descriptions/
+   python cairn.py unbundle
+
+   # Verify 1-to-1 filenames, counts, and strict IPTC/Instagram limits
+   python cairn.py tag --all --dry-run --strict
+
+   # Embed final metadata and render maps
+   python cairn.py tag --all --verify
+   python cairn.py maps --all --gpx
+   ```
+
+#### Suggested Whole-Trip Editorial Audit Prompt (Phase 2 — Pass 1 & Pass 2)
+
+Upload all `Day01_all.md`–`DayNN_all.md` bundles into a fresh chat and paste:
+
+````text
+Attached are all [N] days of my [Trip Name] descriptions (`Day01_all.md` through `Day[NN]_all.md`), bundled from my
+individual `DayXX_YY_descriptions.md` files. Because my drafting prompt evolved across the trip, I want to run a
+whole-trip editorial consistency pass before locking these in for `cairn tag`.
+
+### Workflow (Audit First — Do NOT Rewrite Files Yet)
+1. **Pass 1 (This Response):** Read all [N] files and produce a structured, unit-by-unit **Editorial Audit Report**
+   covering the four checks below. Do not output rewritten files yet.
+2. **Pass 2 (After I Review):** Once I approve or adjust your findings, we will apply edits cleanly one day (or
+   flagged subset of units) at a time, preserving the exact `<!-- BEGIN FILE: ... -->` / `<!-- END FILE: ... -->`
+   markers and `cairn tag` schema.
+
+### What to Audit Across All [N] Days
+
+#### 1. Consistency Against Final Prompt Rules
+Flag any unit (in `## Story` or `## Media`) that drifts from my finalized drafting standards:
+- **First-person POV:** Must use **I / me / my** and **we / us / our** (never third-person `[My Name]`). Refer to
+  companions consistently as **[Partner/Companion Name(s) and pronouns]**.
+- **Minimal gear & clothing details:** Flag unprompted mentions of brands, colors, hats, jackets, packs, pads, or
+  trekking poles unless central to the shot (e.g., camp shelter/condensation or meal break).
+- **Clean frame focus:** Flag mentions of minor framing/camera blemishes (e.g., stray finger edge), unnecessary video
+  clip durations, or extraneous phone telemetry (`lux`, battery %, battery temp on `*_GPS Status.jpg`).
+- **Landscape vs. non-landscape rules:** Landscape shots should note viewing direction (using explicit viewing verbs
+  for `cairn maps` view wedges) and named landmarks; non-landscape shots (portraits, macros, camp scenes) should focus
+  on the subject without forced background recaps.
+- **Weather & field-log placement *(Optional)*:** Overnight lows, humidity, radiative cooling, and shelter setup belong
+  in the evening/night unit; morning wakeup observations belong in the next morning's `DayXX_01`. Flag duplicated
+  daytime temperature/weather mentions across adjacent units.
+- **Flora, geology & spelling consistency:** Flag inconsistent American English spelling, landform capitalization,
+  units, or italicized scientific names (*Genus species* in `## Story` and first `## Media` appearance per unit only).
+
+#### 2. Optimal Placement & Cross-Day Repetition
+- **Best unit fit & recycled explanations:** Flag where a recurring geological formation, historical thread, or weather
+  mechanism is explained in the wrong unit or re-explained from scratch instead of anchored once where visual evidence
+  is strongest and referenced briefly thereafter.
+- **Repeated phrasing & structure:** Flag recurring opening hooks, closing sign-offs, or recycled metaphors across
+  `## Story` entries (and monotonous lead-ins across `## Media` lines).
+
+#### 3. AI-Writing Tells & Voice Drift
+Flag passages that read like generic LLM prose rather than a grounded, field-tested hiker's log:
+- **Stock AI clichés & dramatic filler:** e.g., *testament to, tapestry, symphony, cathedral, stark contrast, golden
+  hour glow, bathed in, carved by time, silent sentinel, dramatic interplay, rugged beauty, breathtaking, awe-inspiring,
+  nestled, etched, igniting, blazing, textbook, showstopper, deadpanning*.
+- **Structural tells:** Overuse of em-dashes (`—`), formulaic "Not just X, but Y" antitheses, rhythmic rule-of-three
+  adjective stacks, trailing `, framing / highlighting / showing` clauses, and neat philosophical or forward-looking
+  wrap-up sentences tacked onto the end of `## Story`.
+- **Voice preservation:** Keep all concrete trail telemetry, GPX/weather numbers, specific geology/history facts, and
+  my personal commentary, manual edits, and dry humor intact—only flag artificial polish.
+
+#### 4. Schema Guardrails (Quick Sanity Check)
+Flag any violations of `cairn tag` constraints:
+- `title` > 64 characters
+- `## Story` > 2,200 characters
+- Any `## Media` entry wrapping onto multiple lines or approaching 1,000 characters
+- Missing `→` in `elevation_ft`, inline backticks outside filenames, raw LaTeX, or missing `DayXX_YY` in `tags`
+
+### Output Format for Pass 1
+1. **Trip-Wide Patterns:** Top 5–10 recurring issues (repeated phrases, AI tells, or over-explained topics) with counts
+   and the units where they appear.
+2. **Day-by-Day Action Table:** A compact table (`Unit | Category | Exact Issue / Quoted Snippet | Proposed Fix`)
+   listing only units that genuinely need edits—skip clean units.
+3. **Recommended Edit Order:** Suggest which days need the heaviest pass vs. light touch-ups so we can knock out
+   Pass 2 efficiently.
+````
+
+#### Suggested Recursive Deep De-AI Follow-Up Prompt (Phase 2 — Pass 3+, `## Story`-Only)
+
+After Pass 2 finishes, upload the updated `Day*_all.md` bundles into a fresh chat (or continue in the same thread) to catch second-layer structural patterns:
+
+````text
+Here are all [N] updated day bundles after Pass 2. First, verify integrity across every file (balanced
+`<!-- BEGIN FILE -->` / `<!-- END FILE -->` markers, matching `expected_count` totals, zero schema violations, and all
+manual edits intact).
+
+Then run a deeper **second-layer AI-tell audit** across all `## Story` blocks (leaving `## Media` cataloging lines
+untouched unless you spot a clear error), specifically flagging:
+1. Repetitive `[Present Participle] + [Location] + (telemetry), we...` openings across units.
+2. Em-dash sandwiches (`Clause A—aside—Clause B`) that can become periods, commas, or parentheses.
+3. Quiet replacement crutches (*prow, ramparts, bastion, tucked, perched, crisp, sweeping, sheer, sunlit, ribbon,
+   caught my eye*).
+4. Trailing participle clauses (`, framing / highlighting / showing / confirming / rewarding...`).
+5. Neat-bow forward-looking closers ("onward to the next camp...") where ending on a concrete image or quote is
+   stronger.
+
+Report what still stands out first; once I approve, apply a focused `## Story`-only polish pass in clean multi-day
+batches.
+````
 
 ---
 
