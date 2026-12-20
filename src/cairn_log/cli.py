@@ -80,8 +80,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  4. cairn excel                 Convert GPX tracks to Excel & optional Google Sheet\n"
             "  5. cairn units --all           Partition into story units, manifest.md & contact sheets\n"
             "  6. cairn sync-splits           (Optional) Lock manual output/ folder splits into trip.yml\n"
-            "  7. cairn tag --all --verify    Embed titles/tags/captions via ExifTool & sync _review/\n"
-            "  8. cairn maps --all --gpx      Render topo map cards, archive GPX & export onX GPX"
+            "  7. cairn tag --all --verify    Validate descriptions & embed ExifTool metadata\n"
+            "  8. cairn maps --all --gpx      Render topo map cards & export onX Backcountry GPX"
         ),
     )
     parser.add_argument("--version", action="version", version=f"cairn-log {__version__}")
@@ -175,7 +175,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tag = sub.add_parser(
         "tag",
         parents=[global_parent],
-        help="Validate descriptions, embed ExifTool metadata into exported media & sync _review/.",
+        help="Validate descriptions & embed ExifTool metadata into exported media.",
     )
     tagger.add_cli_arguments(p_tag)
     p_tag.set_defaults(handler=tagger.run)
@@ -183,7 +183,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_maps = sub.add_parser(
         "maps",
         parents=[global_parent],
-        help="Render annotated topo map cards, archive source GPX & export onX Backcountry GPX.",
+        help="Render annotated topo map cards & export optional onX Backcountry GPX.",
     )
     maps.add_cli_arguments(p_maps)
     p_maps.set_defaults(handler=maps.run)

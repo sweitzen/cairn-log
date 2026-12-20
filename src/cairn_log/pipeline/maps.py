@@ -2002,7 +2002,9 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--no-elevation", action="store_true", help="Omit the bottom elevation profile strip.")
     parser.add_argument("--no-directions", action="store_true", help="Disable Tier 2 caption-parsed camera directions.")
     parser.add_argument("--no-features", action="store_true", help="Disable USGS GNIS geographic feature name labels.")
-    parser.add_argument("--no-archive-gpx", action="store_true", help="Skip archiving each day's source .gpx into _maps/.")
+    arch_group = parser.add_mutually_exclusive_group()
+    arch_group.add_argument("--archive-gpx", dest="archive_gpx", action="store_true", default=None, help="Copy each day's source .gpx into _maps/ (off by default).")
+    arch_group.add_argument("--no-archive-gpx", dest="archive_gpx", action="store_false", help="Skip copying each day's source .gpx into _maps/.")
     parser.add_argument("--no-sync-output", action="store_true", help="Ignore existing output/<date>/DayXX_YY/ folders.")
     parser.add_argument("--offline", action="store_true", help="Use cached tiles only (never make network requests).")
     parser.add_argument("--dry-run", action="store_true", help="Preview planned outputs without writing files.")
@@ -2020,7 +2022,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
-    """Render annotated map cards, archive source GPX tracks, and export optional onX GPX files."""
+    """Render annotated map cards and export optional onX Backcountry GPX files."""
     cfg = cfg or load_config(getattr(args, "config", None), trip=getattr(args, "trip", None))
 
     # Apply per-run CLI overrides onto effective runtime flags
@@ -2028,7 +2030,7 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
     do_gpx = False if args.maps_only else (args.gpx or args.gpx_only or args.combine_gpx or cfg.annotated_gpx.enabled)
     do_combine_gpx = False if args.maps_only else (args.combine_gpx or (do_gpx and cfg.annotated_gpx.combine_trip_file))
     do_overview = False if (args.no_overview or args.unit) else cfg.maps.include_day_overview
-    do_archive_gpx = False if args.no_archive_gpx else cfg.maps.archive_source_gpx
+    do_archive_gpx = cfg.maps.archive_source_gpx if args.archive_gpx is None else args.archive_gpx
     do_sync_output = False if args.no_sync_output else cfg.maps.sync_units_from_output
 
     if (
@@ -2205,7 +2207,7 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
                     f"({len(day_trks)} tracks, {len(day_wpts)} waypoints)"
                 )
 
-        # 4. Archive original source GPX track into _maps/ (mirrors _review/ description sync)
+        # 4. Optional opt-in copy of original source GPX track into _maps/
         if do_archive_gpx:
             src_gpx_path: Path = dp["gpx"]["path"]
             archive_dest = out_dir / src_gpx_path.name

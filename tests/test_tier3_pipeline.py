@@ -371,7 +371,9 @@ class TestTier3EndToEndWorkflow(unittest.TestCase):
                 self.assertTrue((maps_dir / "Day01_01_map.jpg").is_file())
                 self.assertTrue((maps_dir / "Day01_02_map.jpg").is_file())
                 self.assertTrue((maps_dir / "Day01_2026-11-21_annotated.gpx").is_file())
-                self.assertTrue((maps_dir / gpx_out.name).is_file())
+                # No needless duplication into _maps/ or _review/ by default
+                self.assertFalse((maps_dir / gpx_out.name).exists())
+                self.assertEqual(list((day_out / "_review").glob("*_descriptions.md")), [])
                 self.assertTrue((trip_dir / "output/trip_annotated.gpx").is_file())
 
                 snap_data = load_yaml_file(trip_dir / "output/_resolved_config.yml")
@@ -396,6 +398,9 @@ class TestTier3EndToEndWorkflow(unittest.TestCase):
                 self.assertEqual(cli_main(["--trip", str(nas_archive), "status"]), 0)
                 self.assertEqual(cli_main(["check", "--trip", str(nas_archive)]), 0)
                 self.assertEqual(cli_main(["maps", "--all", "--gpx-only", "--trip", str(nas_archive)]), 0)
+                # Opt-in --archive-gpx still works if explicitly requested
+                self.assertEqual(cli_main(["maps", "--all", "--gpx-only", "--archive-gpx", "--trip", str(nas_archive)]), 0)
+                self.assertTrue((nas_archive / "output/2026-11-21/_maps" / gpx_out.name).is_file())
             finally:
                 os.chdir(orig_cwd)
 

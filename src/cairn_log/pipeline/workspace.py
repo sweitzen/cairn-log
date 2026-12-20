@@ -225,7 +225,7 @@ def run_status(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
 
     if day_dirs:
         print("\nEXPORTED DAYS UNDER OUTPUT/")
-        hdr = f"{'Date':<12} {'Units':>6} {'Items':>6} {'Descs':>7} {'Review':>8} {'Maps':>6} {'onX GPX':>8} {'ManualSplit':>12}"
+        hdr = f"{'Date':<12} {'Units':>6} {'Items':>6} {'Descs':>7} {'Manifest':>8} {'Maps':>6} {'onX GPX':>8} {'ManualSplit':>12}"
         print(hdr)
         print("-" * len(hdr))
         for ddir in day_dirs:
@@ -239,14 +239,14 @@ def run_status(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
             )
             n_desc = len(desc_units_by_date.get(d_str, set()))
             rev_dir = ddir / cfg.paths.review_subdir if cfg.paths.review_subdir else ddir
-            rev_mds = len(list(rev_dir.glob("*_descriptions.md"))) if rev_dir.is_dir() else 0
+            has_manifest = "YES" if (rev_dir / "manifest.md").is_file() else "-"
             maps_dir = ddir / cfg.maps.output_subdir if cfg.maps.output_subdir else ddir
             n_maps = len(list(maps_dir.glob("*_map.jpg"))) if maps_dir.is_dir() else 0
             n_onx = len(list(maps_dir.glob("*_annotated.gpx"))) if maps_dir.is_dir() else 0
             has_manual = "YES" if d_str in cfg.story_units.manual_splits else "-"
             print(
                 f"{d_str:<12} {len(u_dirs):>6} {n_items:>6} {f'{n_desc}/{len(u_dirs)}':>7} "
-                f"{rev_mds:>8} {n_maps:>6} {n_onx:>8} {has_manual:>12}"
+                f"{has_manifest:>8} {n_maps:>6} {n_onx:>8} {has_manual:>12}"
             )
     else:
         print("\nNo exported day folders under output/ yet (run `python cairn.py units --all`).")

@@ -96,7 +96,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "maps": {
         "output_subdir": "_maps",
-        "archive_source_gpx": True,
+        "archive_source_gpx": False,
         "sync_units_from_output": True,
         "basemap": "Esri.TopoHybrid",
         "show_gnis_features": True,
@@ -162,7 +162,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "default_drive_folder": None,
     },
     "tagging": {
-        "sync_to_review": True,
+        "sync_to_review": False,
         "google_photos_warn_chars": 1000,
         "iptc_max_bytes": 2000,
         "instagram_story_max_chars": 2200,
@@ -357,7 +357,7 @@ class GoogleDriveConfig:
 
 @dataclass(frozen=True)
 class TaggingConfig:
-    """Metadata length thresholds and ``_review/`` sync controls."""
+    """Metadata length thresholds and optional ``_review/`` copy controls."""
 
     sync_to_review: bool
     google_photos_warn_chars: int

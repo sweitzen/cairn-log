@@ -561,7 +561,9 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--dry-run", action="store_true", help="Validate without modifying or copying any files.")
     parser.add_argument("--strict", action="store_true", help="Treat IPTC and Instagram length warnings as hard errors.")
     parser.add_argument("--verify", action="store_true", help="Read back written metadata from sample files after tagging.")
-    parser.add_argument("--no-copy-review", action="store_true", help="Skip copying validated descriptions into _review/.")
+    rev_group = parser.add_mutually_exclusive_group()
+    rev_group.add_argument("--copy-review", dest="copy_review", action="store_true", default=None, help="Copy validated descriptions into _review/ (off by default).")
+    rev_group.add_argument("--no-copy-review", dest="copy_review", action="store_false", help="Skip copying validated descriptions into _review/.")
     parser.add_argument("--descriptions-dir", type=Path, default=None, help="Override paths.descriptions_dir.")
     parser.add_argument("--output-dir", type=Path, default=None, help="Override paths.output_dir.")
     parser.add_argument("--exiftool", type=Path, default=None, help="Override paths.exiftool_path.")
@@ -570,7 +572,7 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse standalone CLI options for metadata tagging."""
     parser = argparse.ArgumentParser(
-        description="Validate descriptions, embed titles/tags/captions via ExifTool, and sync to _review/."
+        description="Validate descriptions and embed titles/tags/captions into exported media via ExifTool."
     )
     parser.add_argument("--config", type=Path, default=None, help=f"Path to YAML config (default: {DEFAULT_CONFIG_PATH}).")
     parser.add_argument("--trip", type=str, default=None, help="Trip slug inside trips/ or full/NAS path.")
@@ -579,12 +581,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
-    """Validate descriptions, tag exported story-unit media, and sync copies to _review/."""
+    """Validate descriptions and embed metadata into exported story-unit media via ExifTool."""
     cfg = cfg or load_config(getattr(args, "config", None), trip=getattr(args, "trip", None))
 
     descriptions_dir = args.descriptions_dir or cfg.paths.descriptions_dir
     output_dir = args.output_dir or cfg.paths.output_dir
-    copy_to_review = False if args.no_copy_review else cfg.tagging.sync_to_review
+    copy_to_review = cfg.tagging.sync_to_review if args.copy_review is None else args.copy_review
     review_subdir = cfg.paths.review_subdir
 
     print("=" * 96)

@@ -137,7 +137,7 @@ contact_sheet:
 # -----------------------------------------------------------------------------
 maps:
   output_subdir: "_maps"
-  archive_source_gpx: true
+  archive_source_gpx: false      # Opt-in: copy source .gpx into _maps/ (unneeded in trips/<slug>/)
   sync_units_from_output: true
   basemap: "Esri.TopoHybrid"     # Esri.TopoHybrid | USGS.Hybrid | USGS.USTopo | USGS.USImagery | Esri.Hybrid | OpenTopoMap
   show_gnis_features: true
@@ -216,10 +216,10 @@ google_drive:
 
 
 # -----------------------------------------------------------------------------
-# Media Metadata Tagging & Review Sync (`cairn tag`)
+# Media Metadata Tagging (`cairn tag`)
 # -----------------------------------------------------------------------------
 tagging:
-  sync_to_review: true
+  sync_to_review: false          # Opt-in: copy descriptions into _review/ (unneeded in trips/<slug>/)
   google_photos_warn_chars: 1000
   iptc_max_bytes: 2000
   instagram_story_max_chars: 2200

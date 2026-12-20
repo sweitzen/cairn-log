@@ -31,8 +31,8 @@ python cairn.py check                                        # Read-only EXIF vs
 python cairn.py excel --local-only                           # Build output/gpx_tracks.xlsx (omit --local-only for Google Sheets)
 python cairn.py units --all                                  # Export DayXX_YY/ story units + _review/manifest.md
 python cairn.py sync-splits                                  # Optional: lock manual folder adjustments into trip.yml
-python cairn.py tag --all --verify                           # Embed titles/tags/captions via ExifTool & sync _review/
-python cairn.py maps --all --gpx                             # Render topo map cards, archive source GPX & export onX GPX
+python cairn.py tag --all --verify                           # Validate descriptions & embed ExifTool metadata
+python cairn.py maps --all --gpx                             # Render topo map cards & export optional onX GPX
 python cairn.py status                                       # Inspect pipeline completion across all days
 ```
 
@@ -65,15 +65,15 @@ cairn-log/
             ├── trip_annotated.gpx
             ├── _bundles/            # Cross-day LLM review bundles (`cairn bundle` / `unbundle`)
             └── 2026-11-21/
-                ├── _review/         # manifest.md, synced DayXX_YY_descriptions.md, opt. contact sheets
-                ├── _maps/           # Overview + unit map cards, archived source GPX, opt. onX GPX
+                ├── _review/         # manifest.md & optional contact sheets
+                ├── _maps/           # Overview + unit map cards & optional onX annotated GPX
                 ├── Day01_01/        # Copied & ExifTool-tagged media for Story Unit 1
                 └── ...
 ```
 
 ### Archiving & Re-Running Archived Trips Directly on a NAS
 
-* **Zero-trace archival:** When a trip is finished, move `trips/<slug>/` straight to your NAS drive. Every input, description, Excel workbook, tagged media copy, map card, archived GPX, and `_resolved_config.yml` snapshot moves with it—leaving nothing trip-specific inside `cairn-log/`.
+* **Zero-trace archival:** When a trip is finished, move `trips/<slug>/` straight to your NAS drive. Every input GPX, master description, Excel workbook, tagged media copy, map card, and `_resolved_config.yml` snapshot moves with it—with zero needless file duplication between inputs and `output/`—leaving nothing trip-specific inside `cairn-log/`.
 * **Direct NAS path support:** `--trip` accepts **either** a trip slug inside `trips/` (`--trip 2026-11-21_chiricahua`) **or** any full filesystem/NAS path—so you can re-render maps or re-tag an archived trip without moving it back:
   ```bash
   python cairn.py --trip "Z:\Archives\2026-11-21_chiricahua" maps --all --offline
@@ -98,8 +98,8 @@ cairn-log/
 | **`sync-splits`** | Capture manual `output/<date>/DayXX_YY/` folder adjustments back into `trip.yml` (`story_units.manual_splits`) | `python cairn.py sync-splits --dry-run` / `python cairn.py sync-splits` |
 | **`bundle`** | Combine daily `DayXX_YY_descriptions.md` files into `output/_bundles/DayXX_all.md` for cross-day LLM editing | `python cairn.py bundle` |
 | **`unbundle`** | Split edited `DayXX_all.md` review bundle(s) back into per-unit description files | `python cairn.py unbundle --dry-run` / `python cairn.py unbundle` |
-| **`tag`** | Validate 1-to-1 filename alignment, embed UTF-8 EXIF/IPTC/XMP/QuickTime tags via ExifTool & sync to `_review/` | `python cairn.py tag --all --dry-run` / `python cairn.py tag --day 1 --verify` |
-| **`maps`** | Render `Esri.TopoHybrid` / `USGS.Hybrid` map cards (3DEP vector contours + GNIS names + 3-tier camera view wedges), archive source GPX & export onX GPX | `python cairn.py maps --all --gpx --combine-gpx` / `python cairn.py maps --day 1 --offline` |
+| **`tag`** | Validate 1-to-1 filename alignment & embed UTF-8 EXIF/IPTC/XMP/QuickTime tags via ExifTool | `python cairn.py tag --all --dry-run` / `python cairn.py tag --day 1 --verify` |
+| **`maps`** | Render `Esri.TopoHybrid` / `USGS.Hybrid` map cards (3DEP vector contours + GNIS names + 3-tier camera view wedges) & export optional onX GPX | `python cairn.py maps --all --gpx --combine-gpx` / `python cairn.py maps --day 1 --offline` |
 | **`clean-cache`** | Report or wipe disposable `.cache/` map tiles & OpenRouteService routes | `python cairn.py clean-cache` / `python cairn.py clean-cache --yes` |
 
 ---
@@ -280,6 +280,6 @@ structure:
 
 If you already have a trip in the legacy `data/` layout:
 1. Run `python cairn.py init <trip_slug> --tz <Your/Timezone> --tz-label <LBL>`.
-2. Move your existing `data/gpx/*.gpx` into `trips/<trip_slug>/gpx/`, `trips/2026-08-15_colorado/descriptions` into `trips/<trip_slug>/descriptions/`, and `data/photos/sources.yml` into `trips/<trip_slug>/sources.yml` (plus optional `waypoints.csv`).
+2. Move your existing `data/gpx/*.gpx` into `trips/<trip_slug>/gpx/`, `data/descriptions/*` into `trips/<trip_slug>/descriptions/`, and `data/photos/sources.yml` into `trips/<trip_slug>/sources.yml` (plus optional `waypoints.csv`).
 3. Move your multi-year `Timeline.json` (if any) once into `shared/Timeline.json`.
 4. Run `python cairn.py status` to confirm everything is wired cleanly.
