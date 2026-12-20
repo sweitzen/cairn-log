@@ -166,9 +166,9 @@ If `config.yml` is omitted or only defines the keys you want to override, `confi
 | **`paths`** | `gpx_dir`, `photos_dir`, `descriptions_dir`, `waypoints_csv`, `timeline_json`, `output_dir`, `review_subdir`, `output_xlsx`, `credentials_path`, `token_path`, `ors_api_key_path`, `exiftool_path` | `data/*`, `output`, `_review`, `output/gpx_tracks.xlsx`, `credentials/*`, `null` | All scripts |
 | **`media`** | `image_exts`, `video_exts` | `.jpg`/`.jpeg`/`.heic`/`.tif`/`.webp`/`.png`, `.mp4`/`.mov`/`.m4v` | `check_alignment.py`, `export_units.py`, `export_maps.py`, `media_metadata_tagger.py` |
 | **`telemetry`** | `ele_smooth_window`, `ele_deadband_ft`, `off_site_threshold_mi`, `moving_min_speed_mph`, `max_moving_gap_sec`, `min_grade_step_ft`, `max_abs_grade_pct` | `5`, `12.0`, `1.0`, `0.25`, `300.0`, `15.0`, `100.0` | `export_units.py`, `export_maps.py`, `gpx_to_excel.py` |
-| **`story_units`** | `max_items_per_unit`, `min_unit_size`, `large_gap_min_unit_size`, `large_gap_min`, `large_gap_mi`, `unit_base_cost`, `phase_change_bonus`, `large_gap_bonus` | `24`, `6`, `3`, `90.0`, `5.0`, `10.5`, `6.0`, `14.0` | `export_units.py`, `export_maps.py` |
+| **`story_units`** | `max_items_per_unit`, `min_unit_size`, `large_gap_min_unit_size`, `large_gap_min`, `large_gap_mi`, `unit_base_cost`, `phase_change_bonus`, `large_gap_bonus`, `manual_splits` | `24`, `6`, `3`, `90.0`, `5.0`, `10.5`, `6.0`, `14.0`, `{}` | `export_units.py`, `export_maps.py` |
 | **`contact_sheet`** | `enabled`, `cols`, `cell_img_w`, `cell_img_h`, `jpeg_quality` | `false`, `4`, `560`, `420`, `88` | `export_units.py` |
-| **`maps`** | `output_subdir`, `archive_source_gpx`, `basemap`, `show_gnis_features`, `contour_source`, `contour_mode`, `contour_label_spacing_px`, `contour_max_labels`, `contour_color`, `contour_casing`, `contour_casing_opacity`, `contour_opacity`, `contour_max_density`, `tile_cache_dir`, `include_day_overview`, `include_elevation_profile`, `use_descriptions`, `parse_caption_directions`, `include_gps_status_pins`, `min_unit_span_mi`, `pin_cluster_px`, `width_px`, `height_px`, `dpi`, `jpeg_quality`, colors | `"_maps"`, `true`, `"Esri.TopoHybrid"`, `true`, `"3dep_dem"`, `"auto"`, `56`, `36`, `"#BAE6FD"`, `true`, `0.45`, `0.78`, `0.12`, `".cache/map_tiles"`, `true`, `true`, `true`, `true`, `false`, `0.35`, `28`, `1600x1200`, `150`, `90` | `export_maps.py` |
+| **`maps`** | `output_subdir`, `archive_source_gpx`, `sync_units_from_output`, `basemap`, `show_gnis_features`, `contour_source`, `contour_mode`, `contour_label_spacing_px`, `contour_max_labels`, `contour_color`, `contour_casing`, `contour_casing_opacity`, `contour_opacity`, `contour_max_density`, `tile_cache_dir`, `include_day_overview`, `include_elevation_profile`, `use_descriptions`, `parse_caption_directions`, `include_gps_status_pins`, `min_unit_span_mi`, `pin_cluster_px`, `width_px`, `height_px`, `dpi`, `jpeg_quality`, colors | `"_maps"`, `true`, `true`, `"Esri.TopoHybrid"`, `true`, `"3dep_dem"`, `"auto"`, `56`, `36`, `"#BAE6FD"`, `true`, `0.45`, `0.78`, `0.12`, `".cache/map_tiles"`, `true`, `true`, `true`, `true`, `false`, `0.35`, `28`, `1600x1200`, `150`, `90` | `export_maps.py` |
 | **`annotated_gpx`** | `enabled`, `include_full_day_track`, `include_unit_tracks`, `include_unit_waypoints`, `combine_trip_file` | `false`, `true`, `true`, `true`, `false` | `export_maps.py` |
 | **`photo_gpx`** | `mode`, `profile`, `elevation_source`, `output_dir`, `cache_dir`, `stop_radius_ft`, `min_dwell_sec`, `teleport_speed_mph`, `drive_speed_threshold_mph`, `drive_dist_threshold_mi`, `max_detour_ratio`, `snap_radius_hike_m`, `snap_radius_drive_m`, `include_gps_status_photos`, `include_stop_waypoints`, `timeline_max_accuracy_m`, `timeline_include_raw_signals`, `timeline_photo_priority_sec`, `timeline_use_activity_profiles`, `timeline_allow_photo_free_days`, `timeline_clip_to_photos_min` | `"breadcrumb"`, `"auto"`, `"auto"`, `"data/gpx"`, `".cache/ors_routes"`, `50.0`, `30.0`, `150.0`, `8.0`, `10.0`, `3.5`, `350`, `500`, `false`, `false` | `photos_to_gpx.py` |
 | **`google_drive`** | `default_sheet_title`, `default_drive_folder` | `null`, `null` | `gpx_to_excel.py` |
@@ -332,7 +332,7 @@ python export_maps.py --unit Day01_01 Day01_03 --basemap USGS.USTopo
 python export_maps.py --day 1 --offline
 ```
 
-Additional CLI flags: `--config`, `--contours {auto,index,full,off}`, `--contour-source {3dep_dem,usgs_raster}`, `--contour-color <hex|original>`, `--no-features`, `--no-archive-gpx`, `--maps-only`, `--no-overview`, `--no-elevation`, and `--no-directions`.
+Additional CLI flags: `--config`, `--contours {auto,index,full,off}`, `--contour-source {3dep_dem,usgs_raster}`, `--contour-color <hex|original>`, `--no-features`, `--no-archive-gpx`, `--no-sync-output`, `--maps-only`, `--no-overview`, `--no-elevation`, and `--no-directions`.
 
 ---
 
@@ -366,7 +366,7 @@ directories:
 ### `config.py` & `config.yml` — Shared Configuration Loader
 - Deep-merges `config.yml` onto built-in defaults, warns on unrecognized keys, and validates numeric constraints up front.
 - Resolves `trip.timezone` from either an IANA timezone name (via Python's stdlib `zoneinfo`, automatically handling Daylight Saving Time on future trips) or a fixed UTC offset (e.g., `"-07:00"`), with a built-in fallback for fixed-offset zones like `America/Phoenix` on Windows.
-- Keeps shared settings (`telemetry.ele_smooth_window`, `telemetry.ele_deadband_ft`, `paths.*`, `media.*`, and `trip.timezone`) strictly synchronized across all five scripts.
+- Keeps shared settings (`telemetry.ele_smooth_window`, `telemetry.ele_deadband_ft`, `paths.*`, `media.*`, and `trip.timezone`) strictly synchronized across all six scripts.
 
 ---
 
@@ -418,6 +418,7 @@ Instead of slicing blindly every 24 photos or using greedy top-down splits, `par
 - **Target Size:** Prefers cohesive units of 12–24 items while discouraging unnecessary fragmentation (`story_units.unit_base_cost`).
 - **Boundary Rewards:** Rewards splitting at large elapsed time gaps, significant trail distance (or off-track EXIF GPS movement), and `PRE → TRAIL` / `TRAIL → POST` transitions.
 - **Large-Gap Override:** Normal units have a floor of `story_units.min_unit_size`, but if a small set of `large_gap_min_unit_size`–5 items is isolated on both sides by a large gap (≥ `large_gap_min` or ≥ `large_gap_mi`)—such as a brief pre-dawn or late-night starlight shoot—it is preserved as its own standalone story unit.
+- **Manual Split Overrides (`story_units.manual_splits`):** To lock in custom per-day boundaries deterministically (e.g., splitting a lunch break or scenic pullout from an adjacent hike), key a day by ISO date (`"2026-11-21"`, recommended) or 1-based day number in `config.yml` and list the starting filename of each story unit after Unit 01. When present, `export_units.py` bypasses DP for that day, raises an error on any typoed filename, and marks those breaks `[MANUAL]` in `manifest.md` so full `output/` rebuilds reproduce your exact splits.
 
 #### 5. Day Manifest & Optional Contact Sheets
 All review artifacts for a day are collected in `output/<YYYY-MM-DD>/_review/`:
@@ -449,7 +450,7 @@ Reuses `export_units.build_trip_plan()` and `media_metadata_tagger.parse_descrip
 - Pairs the map with a bottom full-day smoothed elevation profile showing color-matched shaded unit bands.
 
 #### 3. Zoomed Story-Unit Maps (`DayXX_YY_map.jpg`)
-- **Smart Framing & Culled-File Parity:** Zooms tightly onto the unit's GPX slice and kept photo coordinates (enforcing `maps.min_unit_span_mi` so z15/z16 tiles stay sharp), displaying the muted full-day track beneath the bold active segment. Automatically filters out any photos you deleted from `output/<date>/DayXX_YY/`.
+- **Smart Framing & Output-Folder Sync (`maps.sync_units_from_output: true`):** Zooms tightly onto the unit's GPX slice and kept photo coordinates (enforcing `maps.min_unit_span_mi` so z15/z16 tiles stay sharp), displaying the muted full-day track beneath the bold active segment. Before `--unit` filtering, `export_maps.py` automatically discovers existing `output/<date>/DayXX_YY/` folders on disk and regroups that day's GPX-aligned media to match each folder's actual contents—seamlessly capturing manual folder splits, moved photos, and culled files even before you record them in `story_units.manual_splits` (pass `--no-sync-output` to force the raw `config.yml`/DP plan instead).
 - **Screen-Space Pin Clustering, Start/Stop Clearance & Telemetry Filtering:** Groups colocated pins within `maps.pin_cluster_px` into compact badges (`3`, `4–7`, `4–6,9`), using purple fill whenever a cluster includes an `.mp4` clip. Displaces every numbered photo/video badge cleanly off the trail with crisp white leader lines—anchored to on-track blue/purple pin dots (and green Start / red Stop dots at unit endpoints)—so the active route, every photo location, and all yellow camera view wedges remain completely unobstructed. Excludes `*_GPS Status.jpg` screenshots from map pins by default while preserving original `manifest.md` `#NN` numbering on all remaining pins.
 - **3-Tier Camera Direction Lookup & Merged FOV Wedges:**
   1. *Tier 1 (EXIF):* Reads native `EXIF:GPSImgDirection` when recorded by the camera.
