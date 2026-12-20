@@ -36,7 +36,7 @@ Replaces noisy phone EXIF altitudes automatically under
 ``photo_gpx.elevation_source: "auto"``:
   1. **USGS 3DEP 10m DEM** (US trips; bilinear sampling from cached F32 TIFFs)
   2. **OpenRouteService 3D elevation** (worldwide coverage via Directions or
-     ``/v2/elevation/line``)
+     ``api.heigit.org/openelevationservice/v0/line``)
   3. **EXIF GPS altitude** (zero-network offline fallback)
 
 Safety & Overwrite Protection
@@ -130,8 +130,8 @@ from export_units import (
 # OpenRouteService v2 & Protocol Constants
 # =============================================================================
 
-ORS_DIRECTIONS_BASE = "https://api.openrouteservice.org/v2/directions"
-ORS_ELEVATION_LINE_URL = "https://api.openrouteservice.org/elevation/line"
+ORS_DIRECTIONS_BASE = "https://api.heigit.org/openrouteservice/v2/directions"
+ORS_ELEVATION_LINE_URL = "https://api.heigit.org/openelevationservice/v0/line"
 ORS_MAX_BATCH_WAYPOINTS = 45       # Safely under ORS's 50-waypoint free limit
 ORS_MIN_REQUEST_INTERVAL_SEC = 1.6  # Polite pacing under 40 req/min free cap
 USER_AGENT = "cairn-log/1.0 (+https://github.com/cairn-log; local photo-to-gpx tool)"
@@ -537,8 +537,9 @@ def _ors_post_json(
         except urllib.error.HTTPError as exc:
             if exc.code in (401, 403):
                 raise PermissionError(
-                    f"OpenRouteService rejected API key (HTTP {exc.code}). "
-                    "Verify your key in credentials/ors_api_key.txt or OPENROUTESERVICE_API_KEY."
+                    f"OpenRouteService (api.heigit.org) returned HTTP {exc.code} "
+                    "(invalid API key or daily quota exceeded). "
+                    "Verify your key/quota in credentials/ors_api_key.txt or https://account.heigit.org/."
                 ) from exc
             if exc.code in (400, 404):
                 return None
@@ -959,7 +960,7 @@ def _enrich_elevations_ors(
     api_key: str | None,
     offline: bool = False,
 ) -> int:
-    """Populate missing ``ele_m`` values via ORS ``/elevation/line`` (cached on disk)."""
+    """Populate missing ``ele_m`` values via HeiGIT ``openelevationservice/v0/line`` (cached on disk)."""
     missing_indices = [i for i, p in enumerate(pts) if p.ele_m is None]
     if not missing_indices:
         return 0
