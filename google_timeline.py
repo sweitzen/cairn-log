@@ -890,10 +890,78 @@ def _filter_timeline_point_teleports(
     return kept, dropped
 
 
+TIME_WINDOW_RE = re.compile(
+    r"^\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(?:-|–|to)\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*$",
+    re.IGNORECASE,
+)
+
+
+def parse_local_time_window(
+    spec: str,
+    date_str: str,
+    local_tz: tzinfo,
+) -> tuple[datetime, datetime]:
+    """Parse a local time window string like ``'08:30-16:30'`` into ``(start_utc, end_utc)``."""
+    m = TIME_WINDOW_RE.match(spec or "")
+    if not m:
+        raise ValueError(
+            f"Invalid --time-window value '{spec}'. Expected 'HH:MM-HH:MM' (e.g., '08:30-16:30')."
+        )
+    h1, m1, s1, h2, m2, s2 = (int(x) if x is not None else 0 for x in m.groups())
+    base_day = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=local_tz)
+
+    if not (0 <= h1 <= 23 and 0 <= m1 <= 59 and 0 <= s1 <= 59):
+        raise ValueError(f"Invalid start time in --time-window '{spec}'.")
+    t0_loc = base_day.replace(hour=h1, minute=m1, second=s1)
+
+    if h2 == 24 and m2 == 0 and s2 == 0:
+        t1_loc = base_day + timedelta(days=1) - timedelta(seconds=1)
+    elif 0 <= h2 <= 23 and 0 <= m2 <= 59 and 0 <= s2 <= 59:
+        t1_loc = base_day.replace(hour=h2, minute=m2, second=s2)
+    else:
+        raise ValueError(f"Invalid end time in --time-window '{spec}'.")
+
+    if t1_loc <= t0_loc:
+        raise ValueError(f"--time-window end must be after start: '{spec}'.")
+    return t0_loc.astimezone(timezone.utc), t1_loc.astimezone(timezone.utc)
+
+
+def filter_timeline_activities_to_window(
+    activities: list[TimelineActivity] | None,
+    window_utc: tuple[datetime, datetime] | None,
+) -> list[TimelineActivity]:
+    """Return activities overlapping ``window_utc`` (clamped to the window bounds)."""
+    if not activities:
+        return []
+    if window_utc is None:
+        return list(activities)
+    w0, w1 = window_utc
+    kept: list[TimelineActivity] = []
+    for act in activities:
+        if act.end_utc < w0 or act.start_utc > w1:
+            continue
+        kept.append(
+            TimelineActivity(
+                start_utc=max(act.start_utc, w0),
+                end_utc=min(act.end_utc, w1),
+                activity_type=act.activity_type,
+                mapped_profile=act.mapped_profile,
+                start_lat=act.start_lat,
+                start_lon=act.start_lon,
+                end_lat=act.end_lat,
+                end_lon=act.end_lon,
+                distance_m=act.distance_m,
+                probability=act.probability,
+            )
+        )
+    return kept
+
+
 def select_timeline_points_for_fusion(
     clean_photos: list[dict],
     day_timeline: TimelineDayData | None,
     cfg: CairnConfig,
+    window_utc: tuple[datetime, datetime] | None = None,
 ) -> tuple[list[TimelinePoint], dict[str, int]]:
     """Select clean Timeline points and genuine visit edges to fuse with ``clean_photos``.
 
@@ -917,6 +985,8 @@ def select_timeline_points_for_fusion(
     stats = {
         "raw_candidates": 0,
         "kept_points": 0,
+        "clipped_points": 0,
+        "clipped_visits": 0,
         "suppressed_near_photo": 0,
         "visits_added": 0,
         "visits_skipped_roaming": 0,
@@ -938,8 +1008,18 @@ def select_timeline_points_for_fusion(
         return False
 
     # Separate primary breadcrumbs from secondary activity endpoints
-    primary_pts = [p for p in day_timeline.points if p.source != "activity_endpoint"]
-    endpoint_pts = [p for p in day_timeline.points if p.source == "activity_endpoint"]
+    all_primary_pts = [p for p in day_timeline.points if p.source != "activity_endpoint"]
+    all_endpoint_pts = [p for p in day_timeline.points if p.source == "activity_endpoint"]
+
+    if window_utc is not None:
+        w0_ts, w1_ts = window_utc[0].timestamp(), window_utc[1].timestamp()
+        primary_pts = [p for p in all_primary_pts if w0_ts <= p.ts <= w1_ts]
+        endpoint_pts = [p for p in all_endpoint_pts if w0_ts <= p.ts <= w1_ts]
+        stats["clipped_points"] = (len(all_primary_pts) - len(primary_pts)) + (len(all_endpoint_pts) - len(endpoint_pts))
+    else:
+        primary_pts = all_primary_pts
+        endpoint_pts = all_endpoint_pts
+
     primary_ts = [p.ts for p in primary_pts]
 
     candidates: list[TimelinePoint] = list(primary_pts)
@@ -960,7 +1040,7 @@ def select_timeline_points_for_fusion(
                     roamed_far = True
                     break
         if not roamed_far:
-            for tp in primary_pts:
+            for tp in all_primary_pts:
                 if v_t0 <= tp.ts <= v_t1:
                     if haversine_m(v.lat, v.lon, tp.lat, tp.lon) > MAX_STATIONARY_VISIT_ROAM_M:
                         roamed_far = True
@@ -970,12 +1050,22 @@ def select_timeline_points_for_fusion(
             stats["visits_skipped_roaming"] += 1
             continue
 
-        # Genuine stationary stay: clamp edges to this local date so midnight stays stay inside day
+        # Genuine stationary stay: clamp edges to local date (and optional clip window)
         day_start_loc = datetime.strptime(day_timeline.date_str, "%Y-%m-%d").replace(tzinfo=cfg.trip.tz)
         day_end_loc = day_start_loc + timedelta(days=1) - timedelta(seconds=1)
-        clamped_start = max(v.start_utc, day_start_loc.astimezone(timezone.utc))
-        clamped_end = min(v.end_utc, day_end_loc.astimezone(timezone.utc))
+        eff_lo = day_start_loc.astimezone(timezone.utc)
+        eff_hi = day_end_loc.astimezone(timezone.utc)
+        if window_utc is not None:
+            if v.end_utc < window_utc[0] or v.start_utc > window_utc[1]:
+                stats["clipped_visits"] += 1
+                continue
+            eff_lo = max(eff_lo, window_utc[0])
+            eff_hi = min(eff_hi, window_utc[1])
+
+        clamped_start = max(v.start_utc, eff_lo)
+        clamped_end = min(v.end_utc, eff_hi)
         if clamped_end < clamped_start:
+            stats["clipped_visits"] += 1
             continue
 
         lbl = v.name or v.semantic_type or "visit"

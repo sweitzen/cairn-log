@@ -105,8 +105,10 @@ from google_timeline import (
     TimelineDayData,
     TimelineLoadResult,
     TimelinePoint,
+    filter_timeline_activities_to_window,
     infer_leg_profile_from_timeline,
     load_google_timeline,
+    parse_local_time_window,
     select_timeline_points_for_fusion,
 )
 from photo_sources import (
@@ -1437,6 +1439,28 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Ignore Android rawSignals pings and use only semanticSegments (visit, timelinePath, activity).",
     )
+    clip_group = parser.add_mutually_exclusive_group()
+    clip_group.add_argument(
+        "--clip-to-photos",
+        nargs="?",
+        const=30.0,
+        default=None,
+        type=float,
+        metavar="MIN",
+        help="Clip Google Timeline points/visits to [first_photo - MIN, last_photo + MIN] (default: 30 min).",
+    )
+    clip_group.add_argument(
+        "--no-clip-to-photos",
+        action="store_true",
+        help="Disable photo-window Timeline clipping even if configured in config.yml.",
+    )
+    parser.add_argument(
+        "--time-window",
+        type=str,
+        default=None,
+        metavar="HH:MM-HH:MM",
+        help="Clip Google Timeline to an explicit local time window (e.g., '08:30-16:30'; overrides --clip-to-photos).",
+    )
     parser.add_argument(
         "--day",
         nargs="+",
@@ -1539,8 +1563,19 @@ def main() -> int:
             timeline_include_raw_signals=(
                 False if args.no_raw_signals else cfg.photo_gpx.timeline_include_raw_signals
             ),
+            timeline_clip_to_photos_min=(
+                None
+                if args.no_clip_to_photos
+                else (
+                    args.clip_to_photos
+                    if args.clip_to_photos is not None
+                    else cfg.photo_gpx.timeline_clip_to_photos_min
+                )
+            ),
         ),
     )
+    if cfg.photo_gpx.timeline_clip_to_photos_min is not None and cfg.photo_gpx.timeline_clip_to_photos_min < 0.0:
+        raise ValueError("--clip-to-photos minutes must be >= 0.")
 
     pg = cfg.photo_gpx
     api_key = resolve_ors_api_key(args.ors_key, cfg)
@@ -1642,8 +1677,39 @@ def main() -> int:
         day_tl: TimelineDayData | None = (
             timeline_res.days_by_date.get(date_str) if timeline_res is not None else None
         )
-        tl_pts, tl_stats = select_timeline_points_for_fusion(clean_photos, day_tl, cfg)
-        day_activities = day_tl.activities if day_tl is not None else None
+
+        # Resolve optional Timeline clip window (--time-window overrides --clip-to-photos)
+        tl_window_utc: tuple[datetime, datetime] | None = None
+        tl_window_label: str | None = None
+        if day_tl is not None:
+            if args.time_window:
+                tl_window_utc = parse_local_time_window(args.time_window, date_str, cfg.trip.tz)
+                w0_l = tl_window_utc[0].astimezone(cfg.trip.tz)
+                w1_l = tl_window_utc[1].astimezone(cfg.trip.tz)
+                tl_window_label = f"{w0_l:%H:%M}–{w1_l:%H:%M} {cfg.trip.tz_label} (--time-window)"
+            elif pg.timeline_clip_to_photos_min is not None and clean_photos:
+                pad_delta = timedelta(minutes=pg.timeline_clip_to_photos_min)
+                day_lo_utc = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=cfg.trip.tz).astimezone(timezone.utc)
+                day_hi_utc = (
+                    datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=cfg.trip.tz)
+                    + timedelta(days=1)
+                    - timedelta(seconds=1)
+                ).astimezone(timezone.utc)
+                w0_u = max(day_lo_utc, clean_photos[0]["time_utc"] - pad_delta)
+                w1_u = min(day_hi_utc, clean_photos[-1]["time_utc"] + pad_delta)
+                tl_window_utc = (w0_u, w1_u)
+                w0_l = w0_u.astimezone(cfg.trip.tz)
+                w1_l = w1_u.astimezone(cfg.trip.tz)
+                tl_window_label = f"{w0_l:%H:%M}–{w1_l:%H:%M} {cfg.trip.tz_label} (photos ±{pg.timeline_clip_to_photos_min:g}m)"
+
+        tl_pts, tl_stats = select_timeline_points_for_fusion(
+            clean_photos, day_tl, cfg, window_utc=tl_window_utc
+        )
+        day_activities = (
+            filter_timeline_activities_to_window(day_tl.activities, tl_window_utc)
+            if day_tl is not None
+            else None
+        )
         used_timeline = bool(tl_pts) or bool(day_activities)
 
         stops = collapse_photo_stops(clean_photos, pg.stop_radius_ft, timeline_points=tl_pts)
@@ -1696,8 +1762,14 @@ def main() -> int:
                 f"kept={tl_stats['kept_points']} pt(s)",
                 f"suppressed_near_photo={tl_stats['suppressed_near_photo']}",
                 f"visits_used={tl_stats['visits_added']}",
-                f"activities={len(day_tl.activities)}",
+                f"activities={len(day_activities or [])}",
             ]
+            if tl_window_label:
+                tl_notes.append(f"window={tl_window_label}")
+            if tl_stats["clipped_points"] or tl_stats["clipped_visits"]:
+                tl_notes.append(
+                    f"clipped={tl_stats['clipped_points']} pt(s)/{tl_stats['clipped_visits']} visit(s)"
+                )
             if tl_stats["visits_skipped_roaming"]:
                 tl_notes.append(f"broad_visits_skipped={tl_stats['visits_skipped_roaming']}")
             if tl_stats["teleports_dropped"]:

@@ -167,6 +167,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "timeline_photo_priority_sec": 120.0,
         "timeline_use_activity_profiles": True,
         "timeline_allow_photo_free_days": False,
+        "timeline_clip_to_photos_min": None,
     },
     "google_drive": {
         "default_sheet_title": None,
@@ -353,6 +354,7 @@ class PhotoGpxConfig:
     timeline_photo_priority_sec: float
     timeline_use_activity_profiles: bool
     timeline_allow_photo_free_days: bool
+    timeline_clip_to_photos_min: float | None
 
 
 @dataclass(frozen=True)
@@ -865,6 +867,8 @@ def load_config(config_path: Path | str | None = None) -> CairnConfig:
     pg_snap_d = int(pg_sec["snap_radius_drive_m"])
     pg_tl_acc = float(pg_sec["timeline_max_accuracy_m"])
     pg_tl_prio = float(pg_sec["timeline_photo_priority_sec"])
+    raw_clip = pg_sec.get("timeline_clip_to_photos_min")
+    pg_tl_clip = float(raw_clip) if raw_clip is not None else None
     if pg_mode not in {"breadcrumb", "routed"}:
         raise ValueError("photo_gpx.mode must be one of: 'breadcrumb', 'routed'.")
     if pg_profile not in {"auto", "hike", "drive"}:
@@ -887,6 +891,8 @@ def load_config(config_path: Path | str | None = None) -> CairnConfig:
         raise ValueError("photo_gpx.timeline_max_accuracy_m must be > 0.")
     if pg_tl_prio < 0.0:
         raise ValueError("photo_gpx.timeline_photo_priority_sec must be >= 0.")
+    if pg_tl_clip is not None and pg_tl_clip < 0.0:
+        raise ValueError("photo_gpx.timeline_clip_to_photos_min must be >= 0 or null.")
     photo_gpx_cfg = PhotoGpxConfig(
         mode=pg_mode,
         profile=pg_profile,
@@ -908,6 +914,7 @@ def load_config(config_path: Path | str | None = None) -> CairnConfig:
         timeline_photo_priority_sec=pg_tl_prio,
         timeline_use_activity_profiles=bool(pg_sec["timeline_use_activity_profiles"]),
         timeline_allow_photo_free_days=bool(pg_sec["timeline_allow_photo_free_days"]),
+        timeline_clip_to_photos_min=pg_tl_clip,
     )
 
     gd_sec = merged["google_drive"]

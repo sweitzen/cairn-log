@@ -360,6 +360,9 @@ photo_gpx:
   timeline_photo_priority_sec: 120.0  # Suppress Timeline points within +/- this window of a photo
   timeline_use_activity_profiles: true # Use Timeline walking/driving modes in routed auto profile
   timeline_allow_photo_free_days: false # Only build photo-free Timeline days if explicitly requested via --day
+  timeline_clip_to_photos_min: null     # Optional padding (minutes) around first/last photo to clip Timeline
+                                        # (e.g., 30 clips Timeline to [first_photo-30m, last_photo+30m];
+                                        # override per run with --clip-to-photos [MIN] or --time-window HH:MM-HH:MM)
 
 
 # -----------------------------------------------------------------------------
