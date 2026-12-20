@@ -100,6 +100,12 @@ import gpxpy
 import gpxpy.gpx
 
 from config import CairnConfig, DEFAULT_CONFIG_PATH, load_config
+from photo_sources import (
+    find_filename_collisions,
+    format_source_summary,
+    in_date_range,
+    scan_media_files,
+)
 from export_units import (
     extract_media_item,
     format_duration,
@@ -229,53 +235,59 @@ def _coords_in_us_3dep_bounds(pts: list[tuple[float, float]]) -> bool:
 # =============================================================================
 
 def discover_geotagged_photos_by_date(cfg: CairnConfig) -> tuple[dict[str, list[dict]], int]:
-    """Scan ``paths.photos_dir`` globally and bucket geotagged photos by true local date.
+    """Scan configured photo sources globally and bucket geotagged photos by true local date.
 
-    Scans both per-day subdirectories and any loose image files placed directly
-    under ``paths.photos_dir``. Automatically corrects UTC midnight rollover by
-    assigning each photo to its local ``cfg.trip.timezone`` date.
+    Uses ``photo_sources.scan_media_files()`` so ``data/photos/sources.yml``
+    external directories and legacy local ``data/photos/`` folders behave
+    identically. Automatically corrects UTC midnight rollover using
+    ``cfg.trip.timezone`` and honors any ``date_range`` in ``sources.yml``.
 
     Returns:
         Tuple ``(photos_by_date, midnight_reassigned_count)``.
     """
-    photos_root = cfg.paths.photos_dir
-    if not photos_root.exists():
-        raise FileNotFoundError(f"Photos directory not found: {photos_root.resolve()}")
+    scan = scan_media_files(cfg.paths.photos_dir, cfg, extensions=cfg.media.image_exts)
+    print(f"Photo source : {format_source_summary(scan)}")
 
     local_tz = cfg.trip.tz
     include_gps_status = cfg.photo_gpx.include_gps_status_photos
+    date_range = scan.plan.date_range
 
     by_date: dict[str, list[dict]] = defaultdict(list)
     reassigned = 0
+    skipped_date_range = 0
 
-    def _ingest_file(file_path: Path, folder_name: str) -> None:
-        nonlocal reassigned
-        if file_path.suffix.lower() not in cfg.media.image_exts:
-            return
-        item = extract_media_item(file_path, folder_name, cfg)
+    for df in scan.media_files:
+        item = extract_media_item(df.path, df.parent_folder_name, cfg)
         if item is None or item["kind"] != "photo":
-            return
+            continue
         if item["is_gps_status"] and not include_gps_status:
-            return
+            continue
         if item["time_utc"] is None or item["exif_lat"] is None or item["exif_lon"] is None:
-            return
+            continue
 
         item["ts"] = item["time_utc"].timestamp()
         item["time_local"] = item["time_utc"].astimezone(local_tz)
         local_date = item["time_local"].strftime("%Y-%m-%d")
         item["local_date"] = local_date
+
+        if not in_date_range(local_date, date_range):
+            skipped_date_range += 1
+            continue
+
         by_date[local_date].append(item)
 
-        folder_date = _extract_date_from_name(folder_name)
-        if folder_date and folder_date != local_date:
+        if df.folder_date and df.folder_date != local_date:
             reassigned += 1
 
-    for entry in sorted(photos_root.iterdir()):
-        if entry.is_dir():
-            for child in sorted(p for p in entry.iterdir() if p.is_file()):
-                _ingest_file(child, entry.name)
-        elif entry.is_file():
-            _ingest_file(entry, photos_root.name)
+    if skipped_date_range:
+        print(f"Date filter  : Skipped {skipped_date_range} geotagged photo(s) outside sources.yml date_range.")
+
+    collisions = find_filename_collisions(by_date)
+    if collisions:
+        print("[WARN] Same-day duplicate filenames detected across source directories:")
+        for c_date, dups in collisions.items():
+            for fn, paths in dups:
+                print(f"  - {c_date} :: {fn} ({len(paths)} files)")
 
     for date_str in by_date:
         by_date[date_str].sort(key=lambda x: (x["ts"], x["filename"]))
@@ -1289,6 +1301,12 @@ def parse_args() -> argparse.Namespace:
         help=f"Path to YAML configuration file (default: {DEFAULT_CONFIG_PATH}).",
     )
     parser.add_argument(
+        "--photos-dir",
+        type=Path,
+        default=None,
+        help="Override paths.photos_dir (directory or path to a sources.yml manifest).",
+    )
+    parser.add_argument(
         "--day",
         nargs="+",
         help="Day number(s) (e.g., 1 2) or ISO date(s) (e.g., 2026-11-22) to generate.",
@@ -1366,6 +1384,10 @@ def main() -> int:
 
     cfg = replace(
         cfg,
+        paths=replace(
+            cfg.paths,
+            photos_dir=args.photos_dir if args.photos_dir is not None else cfg.paths.photos_dir,
+        ),
         photo_gpx=replace(
             cfg.photo_gpx,
             mode=args.mode if args.mode is not None else cfg.photo_gpx.mode,

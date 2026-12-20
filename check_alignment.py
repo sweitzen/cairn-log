@@ -92,6 +92,12 @@ import gpxpy
 from PIL import ExifTags, Image
 
 from config import CairnConfig, DEFAULT_CONFIG_PATH, format_utc_offset, load_config
+from photo_sources import (
+    find_filename_collisions,
+    format_source_summary,
+    in_date_range,
+    scan_media_files,
+)
 
 try:
     import pillow_heif
@@ -358,6 +364,7 @@ def extract_photo_metadata(photo_path: Path, default_tz: tzinfo) -> dict:
         timezone offset string, GPS lat/lon/elevation, and any read error.
     """
     meta = {
+        "path": photo_path,
         "filename": photo_path.name,
         "camera": "Unknown",
         "time_utc": None,
@@ -599,8 +606,6 @@ def main() -> None:
 
     if not gpx_dir.exists():
         raise FileNotFoundError(f"GPX directory not found: {gpx_dir.resolve()}")
-    if not photos_root.exists():
-        raise FileNotFoundError(f"Photos directory not found: {photos_root.resolve()}")
 
     print("=" * 96)
     print(
@@ -620,37 +625,82 @@ def main() -> None:
         for d in g["dates_local"]:
             gpx_by_date[d].append(g)
 
-    # 2. Discover daily photo folders under photos_root
-    day_dirs = sorted(p for p in photos_root.iterdir() if p.is_dir())
-    photo_dates = set()
-    day_records = []
-    for dd in day_dirs:
-        d_str = extract_date_str(dd.name)
-        if d_str:
-            photo_dates.add(d_str)
-        day_records.append((d_str or dd.name, dd))
+    # 2. Discover photos via unified photo_sources (data/photos/sources.yml or local folder)
+    scan = scan_media_files(photos_root, cfg, extensions=cfg.media.image_exts)
+    date_range = scan.plan.date_range
 
-    print(f"\nDiscovered {len(day_dirs)} photo folder(s) and {len(gpx_files)} GPX file(s).")
+    photos_by_date: dict[str, list[dict]] = defaultdict(list)
+    folders_by_date: dict[str, set[str]] = defaultdict(set)
+    rollovers_by_date: dict[str, int] = defaultdict(int)
+    skipped_date_range = 0
 
-    # Surface any GPX files that failed to parse or have no matching photo folder
+    for df in scan.media_files:
+        meta = extract_photo_metadata(df.path, local_tz)
+        meta["source_folder"] = df.parent_folder_name
+        meta["folder_date"] = df.folder_date
+        if meta["time_utc"] is not None:
+            local_date = meta["time_utc"].astimezone(local_tz).strftime("%Y-%m-%d")
+        else:
+            local_date = df.folder_date or "<NO DATE>"
+
+        if local_date != "<NO DATE>" and not in_date_range(local_date, date_range):
+            skipped_date_range += 1
+            continue
+
+        photos_by_date[local_date].append(meta)
+        folders_by_date[local_date].add(df.parent_folder_name)
+        if df.folder_date and local_date != "<NO DATE>" and df.folder_date != local_date:
+            rollovers_by_date[local_date] += 1
+
+    for d_key in photos_by_date:
+        photos_by_date[d_key].sort(
+            key=lambda m: (
+                m["time_utc"] is None,
+                m["time_utc"] or datetime.max.replace(tzinfo=timezone.utc),
+                m["filename"],
+            )
+        )
+
+    photo_dates = {d for d in photos_by_date if d != "<NO DATE>"}
+    print(f"\nPhoto source : {format_source_summary(scan)}")
+    print(f"Discovered   : {len(photo_dates)} photo date(s) and {len(gpx_files)} GPX file(s).")
+    if skipped_date_range:
+        print(f"Date filter  : Skipped {skipped_date_range} photo(s) outside sources.yml date_range.")
+    if scan.other_exts:
+        print(f"Non-images   : {dict(scan.other_exts)} (ignored by alignment check; videos handled by export_units.py)")
+    if scan.skipped_subdirs:
+        preview = scan.skipped_subdirs[:8]
+        extra = f" (+{len(scan.skipped_subdirs) - 8} more)" if len(scan.skipped_subdirs) > 8 else ""
+        print(f"Skipped dirs : {preview}{extra}")
+
+    # Surface same-day filename collisions across external source directories
+    collisions = find_filename_collisions(photos_by_date)
+    if collisions:
+        print("\n[!] SAME-DAY FILENAME COLLISIONS ACROSS SOURCE DIRECTORIES (will block export_units.py):")
+        for c_date, dups in collisions.items():
+            for fn, paths in dups:
+                print(f"    - {c_date} :: {fn} -> {', '.join(str(p) for p in paths)}")
+
+    # Surface any GPX files that failed to parse or have no matching photo date
     orphan_gpx = [
         g for g in loaded_gpx
         if g["error"] or not any(d in photo_dates for d in g["dates_local"])
     ]
     if orphan_gpx:
-        print("\n[!] GPX FILES WITHOUT A MATCHING PHOTO FOLDER (OR WITH PARSE ERRORS):")
+        print("\n[!] GPX FILES WITHOUT MATCHING PHOTOS (OR WITH PARSE ERRORS):")
         for g in orphan_gpx:
             reason = f"ERROR: {g['error']}" if g["error"] else f"dates={g['dates_local'] or 'none'}"
             print(f"    - {g['name']} ({reason})")
 
-    # 3. Evaluate every daily folder against each matching GPX track
+    # 3. Evaluate every discovered local date against each matching GPX track
     summary_rows = []
     detailed_sections = []
 
-    for day_key, day_dir in day_records:
-        day_data = load_day_photos(day_dir, cfg)
-        photos = day_data["photos"]
+    for day_key in sorted(photos_by_date.keys()):
+        photos = photos_by_date[day_key]
         matched_gpx = gpx_by_date.get(day_key, [])
+        src_folders = sorted(folders_by_date.get(day_key, set()))
+        folder_disp = ", ".join(src_folders[:3]) + (f" (+{len(src_folders) - 3} more)" if len(src_folders) > 3 else "")
 
         cameras = Counter(p["camera"] for p in photos)
         tzs = Counter(p["tz_offset_str"] or "missing" for p in photos)
@@ -660,15 +710,21 @@ def main() -> None:
 
         detail_lines = [
             "-" * 96,
-            f"DAY {day_key}  |  Folder: {day_dir.name}  |  Photos: {len(photos)} "
+            f"DAY {day_key}  |  Source(s): {folder_disp}  |  Photos: {len(photos)} "
             f"(time={n_time}, GPS={n_gps}, errors={len(errs)})",
             f"  Cameras : {dict(cameras)}",
             f"  TZs     : {dict(tzs)}",
         ]
-        if day_data["other_exts"]:
-            detail_lines.append(f"  Skipped : non-image files {dict(day_data['other_exts'])}")
-        if day_data["subdirs"]:
-            detail_lines.append(f"  Note    : ignored subdirectories {day_data['subdirs']}")
+        if rollovers_by_date.get(day_key):
+            detail_lines.append(
+                f"  Rollover: {rollovers_by_date[day_key]} photo(s) re-bucketed into {day_key} "
+                f"from another date-named folder using {tz_lbl} EXIF time"
+            )
+        day_non_imgs: Counter[str] = Counter()
+        for sf in src_folders:
+            day_non_imgs.update(scan.other_exts_by_dir.get(sf, Counter()))
+        if day_non_imgs:
+            detail_lines.append(f"  Skipped : non-image files in source folder(s) {dict(day_non_imgs)}")
         if errs:
             for e in errs[:5]:
                 detail_lines.append(f"  [ERR] {e['filename']}: {e['error']}")

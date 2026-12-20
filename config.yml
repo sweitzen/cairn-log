@@ -59,6 +59,10 @@ trip:
 # -----------------------------------------------------------------------------
 paths:
   # Read-only input directories (originals are never moved, renamed, or edited)
+  # Note: `photos_dir` can hold EITHER a single `sources.yml` file listing your
+  # external master photo directories (recommended; avoids duplicating photos)
+  # OR legacy per-day photo folders directly inside `data/photos/`. You can also
+  # point `photos_dir` directly at a `.yml` sources manifest file.
   gpx_dir: "data/gpx"
   photos_dir: "data/photos"
   descriptions_dir: "data/descriptions"

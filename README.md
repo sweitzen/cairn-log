@@ -30,6 +30,7 @@ cairn-log/
 ├── .gitignore                                       # Excludes /data/, /output/, /credentials/, /.cache/
 ├── config.yml                                       # Central trip & pipeline configuration
 ├── config.py                                        # Typed YAML loader & validator (shared)
+├── photo_sources.py                                 # Unified non-destructive photo source discovery (sources.yml)
 ├── photos_to_gpx.py                                 # Reverse photo-to-GPX synthesizer (breadcrumb & ORS routed)
 ├── check_alignment.py                               # Read-only EXIF vs. GPX diagnostic
 ├── export_units.py                                  # Story-unit exporter, manifest & optional sheets
@@ -57,9 +58,7 @@ cairn-log/
     │   ├── onx-20261123-santa-maria-spring-to-hermit-creek-camp.gpx
     │   └── ...                                      # One (or more) GPX tracks per trip day
     └── photos/
-        ├── 2026-11-22/                              # Daily folders of photos & .mp4 clips
-        ├── 2026-11-23/
-        └── ...
+        └── sources.yml                              # Recommended: lists external photo dirs (or legacy YYYY-MM-DD/ folders)
 ```
 
 ### Generated Outputs
@@ -322,6 +321,31 @@ Additional CLI flags: `--config`, `--contours {auto,index,full,off}`, `--contour
 ---
 
 ## Scripts & Pipeline Architecture
+
+### `photo_sources.py` & `data/photos/sources.yml` — External Photo Sources (Zero Duplication)
+Instead of copying gigabytes of original photos and `.mp4` clips into `data/photos/`, place a single `data/photos/sources.yml` manifest listing your existing master photo directories on disk. All photo-reading scripts (`check_alignment.py`, `export_units.py`, `export_maps.py`, and `photos_to_gpx.py`) share `photo_sources.py` and read those folders **strictly non-destructively** (never modifying originals; keeping `/data/` in `.gitignore` so machine-specific paths never enter Git):
+
+```yaml
+# data/photos/sources.yml
+# Windows path tip: use unquoted paths, single quotes, or forward slashes (avoid "C:\Users\...")
+recursive: false
+exclude_dirs: [Edited, RAW, Rejects, Trash]
+# date_range: ["2026-11-22", "2026-11-29"]  # Optional inclusive local-date filter
+
+directories:
+  - C:\Users\scott\Pictures\Personal\Android\2026\2026-11-22
+  - C:\Users\scott\Pictures\Personal\Android\2026\2026-11-23
+  # Or per-directory options:
+  # - path: C:\Users\scott\Pictures\Personal\Camera\2026
+  #   recursive: true
+  #   exclude_dirs: [RAW]
+```
+
+- **Backward-compatible fallback:** If `data/photos/sources.yml` (or `sources.yaml`) is absent, every script automatically falls back to scanning local folders directly inside `data/photos/`.
+- **Smart local-date bucketing:** External directories do not need to be one-folder-per-day or date-named; every file is bucketed by its true local capture date (`trip.timezone`), and midnight-rollover diagnostics only fire when a folder name actually parses as a calendar date.
+- **Built-in safeguards:** Automatically deduplicates repeated or overlapping directory/file paths, fails loudly if any listed directory is missing/unmounted (e.g., an unplugged drive), and detects same-day filename collisions across multiple camera folders before `export_units.py` copies files into `output/`.
+
+---
 
 ### `config.py` & `config.yml` — Shared Configuration Loader
 - Deep-merges `config.yml` onto built-in defaults, warns on unrecognized keys, and validates numeric constraints up front.
@@ -589,7 +613,7 @@ structure:
 
 ## Reusing for Future Trips
 
-1. Place the new trip's `.gpx` tracks in `data/gpx/` and daily photo/video folders in `data/photos/`.
+1. Place the new trip's `.gpx` tracks in `data/gpx/` and list the trip's master photo directories in `data/photos/sources.yml` (or copy folders directly into `data/photos/`).
 2. Update **`config.yml`** in one place (`trip.timezone`, `trip.timezone_label`, `maps.basemap`, `google_drive.default_sheet_title`, and any paths or thresholds—or save a separate `trip_name.yml` and pass `--config trip_name.yml`).
 3. Run `python check_alignment.py` to confirm photo timestamps, camera clocks, and GPX tracks align cleanly (and pick the cleanest track if multiple GPX files exist for a day).
 4. Run `python gpx_to_excel.py` to generate the Excel workbook and upload/convert it into a Google Sheet for your notebook sources.

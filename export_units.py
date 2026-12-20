@@ -134,6 +134,12 @@ import gpxpy
 from PIL import ExifTags, Image, ImageDraw, ImageFont, ImageOps
 
 from config import CairnConfig, DEFAULT_CONFIG_PATH, load_config
+from photo_sources import (
+    find_filename_collisions,
+    format_source_summary,
+    in_date_range,
+    scan_media_files,
+)
 
 try:
     import pillow_heif
@@ -1309,8 +1315,6 @@ def build_trip_plan(cfg: CairnConfig | None = None) -> tuple[list[dict], list[di
 
     if not gpx_dir.exists():
         raise FileNotFoundError(f"GPX directory not found: {gpx_dir.resolve()}")
-    if not photos_root.exists():
-        raise FileNotFoundError(f"Photos directory not found: {photos_root.resolve()}")
 
     # 1. Load optional external waypoints + GPX tracks keyed by local date
     shared_waypoints = load_optional_waypoints(cfg.paths.waypoints_csv)
@@ -1321,25 +1325,51 @@ def build_trip_plan(cfg: CairnConfig | None = None) -> tuple[list[dict], list[di
             gpx_by_date[g["date_local"]] = g
             shared_waypoints.extend(g["waypoints"])
 
-    # 2. Scan all media folders and re-bucket every item by true local date
+    # 2. Discover media via unified photo_sources (data/photos/sources.yml or local folder)
+    scan = scan_media_files(photos_root, cfg)
+    date_range = scan.plan.date_range
+    print(f"Photo source : {format_source_summary(scan)}")
+
     items_by_date: dict[str, list[dict]] = defaultdict(list)
     reassigned_by_date: dict[str, list[dict]] = defaultdict(list)
     global_reassigned: list[dict] = []
+    skipped_date_range = 0
 
-    for day_dir in sorted(p for p in photos_root.iterdir() if p.is_dir()):
-        for f in sorted(p for p in day_dir.iterdir() if p.is_file()):
-            item = extract_media_item(f, day_dir.name, cfg)
-            if item is None or item["time_utc"] is None:
-                continue
-            item["ts"] = item["time_utc"].timestamp()
-            item["time_local"] = item["time_utc"].astimezone(local_tz)
-            local_date = item["time_local"].strftime("%Y-%m-%d")
-            item["local_date"] = local_date
-            items_by_date[local_date].append(item)
+    for df in scan.media_files:
+        item = extract_media_item(df.path, df.parent_folder_name, cfg)
+        if item is None or item["time_utc"] is None:
+            continue
+        item["ts"] = item["time_utc"].timestamp()
+        item["time_local"] = item["time_utc"].astimezone(local_tz)
+        local_date = item["time_local"].strftime("%Y-%m-%d")
+        item["local_date"] = local_date
 
-            if local_date != day_dir.name:
-                reassigned_by_date[local_date].append(item)
-                global_reassigned.append(item)
+        if not in_date_range(local_date, date_range):
+            skipped_date_range += 1
+            continue
+
+        items_by_date[local_date].append(item)
+
+        # Only flag midnight rollover when parent folder actually encodes a calendar date
+        if df.folder_date and local_date != df.folder_date:
+            reassigned_by_date[local_date].append(item)
+            global_reassigned.append(item)
+
+    if skipped_date_range:
+        print(f"Date filter  : Skipped {skipped_date_range} media file(s) outside sources.yml date_range.")
+
+    # Guard against silent file clobbering when multiple source folders share a filename on the same day
+    collisions = find_filename_collisions(items_by_date)
+    if collisions:
+        lines = [
+            "Filename collision detected across external photo source directories "
+            "(exporting into a flat DayXX_YY/ folder would overwrite a file):"
+        ]
+        for c_date, dups in collisions.items():
+            for fn, paths in dups:
+                joined = ", ".join(str(p) for p in paths)
+                lines.append(f"  - {c_date} :: '{fn}' -> {joined}")
+        raise ValueError("\n".join(lines))
 
     # 3. Interpolate GPX telemetry and run DP partitioning for every trip day
     all_dates = sorted(set(items_by_date.keys()) | set(gpx_by_date.keys()))
@@ -1512,6 +1542,12 @@ def parse_args() -> argparse.Namespace:
         help=f"Path to YAML configuration file (default: {DEFAULT_CONFIG_PATH}).",
     )
     parser.add_argument(
+        "--photos-dir",
+        type=Path,
+        default=None,
+        help="Override paths.photos_dir (directory or path to a sources.yml manifest).",
+    )
+    parser.add_argument(
         "--day",
         nargs="+",
         help="Day number(s) (e.g. 1 2) or ISO date(s) (e.g. 2026-11-22) to export.",
@@ -1552,6 +1588,10 @@ def main() -> None:
     """Entry point: load config, build the trip plan, filter target days, and export."""
     args = parse_args()
     cfg = load_config(args.config)
+    if args.photos_dir is not None:
+        from dataclasses import replace
+
+        cfg = replace(cfg, paths=replace(cfg.paths, photos_dir=args.photos_dir))
     do_sheets = cfg.contact_sheet.enabled if args.sheets is None else args.sheets
 
     print("=" * 92)
