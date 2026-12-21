@@ -681,7 +681,16 @@ class TestTier3EndToEndWorkflow(unittest.TestCase):
                 "    print(json.dumps(out))\n",
                 encoding="utf-8",
             )
-            mock_exif.chmod(0o755)
+            if os.name == "nt":
+                # Windows CreateProcess cannot execute .py shebang scripts directly; wrap in .cmd
+                mock_exif_bin = t / "mock_exiftool.cmd"
+                mock_exif_bin.write_text(
+                    f'@echo off\r\n"{sys.executable}" "{mock_exif}" %*\r\n',
+                    encoding="utf-8",
+                )
+            else:
+                mock_exif.chmod(0o755)
+                mock_exif_bin = mock_exif
 
             try:
                 os.chdir(ws)
@@ -790,7 +799,7 @@ class TestTier3EndToEndWorkflow(unittest.TestCase):
 
                 self.assertEqual(cli_main(["tag", "--overview-maps-only", "--dry-run", "--strict"]), 0)
                 self.assertEqual(
-                    cli_main(["tag", "--overview-maps-only", "--verify", "--exiftool", str(mock_exif)]),
+                    cli_main(["tag", "--overview-maps-only", "--verify", "--exiftool", str(mock_exif_bin)]),
                     0,
                 )
 
