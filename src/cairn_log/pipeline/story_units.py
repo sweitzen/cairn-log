@@ -36,6 +36,11 @@ from cairn_log.core.photo_sources import (
     in_date_range,
     scan_media_files,
 )
+from cairn_log.core.weather import (
+    TripWeatherReport,
+    analyze_trip_weather,
+    format_manifest_weather_section,
+)
 
 CELL_CAPTION_H = 38
 CELL_PAD = 14
@@ -596,6 +601,7 @@ def write_day_manifest(
     cfg: CairnConfig,
     include_sheets: bool = False,
     notes_plan: DayFieldNotesPlan | None = None,
+    weather_report: TripWeatherReport | None = None,
 ) -> None:
     """Write ``manifest.md`` summarizing the day and every story unit for LLM review."""
     tz_lbl = cfg.trip.tz_label
@@ -652,6 +658,14 @@ def write_day_manifest(
             f"- **Field Notes:** {notes_plan.visible_count} note(s) ingested from "
             f"`{notes_plan.source_path.name if notes_plan.source_path else 'field_notes.md'}`{priv_part}"
         )
+
+    weather_unit_cues: dict[str, list[str]] = {}
+    if weather_report is not None and cfg.weather.manifest_injection:
+        w_lines, weather_unit_cues = format_manifest_weather_section(
+            weather_report, day_num=day_num, date_str=date_str, units=unit_summaries
+        )
+        if w_lines:
+            lines.extend(["", *w_lines])
 
     if notes_plan is not None and (notes_plan.trip_notes or notes_plan.day_notes):
         lines.extend(["", "## Field Notes"])
@@ -758,6 +772,9 @@ def write_day_manifest(
                 w_parts.append(f"end {u['nearest_wpt_end'][1]:.2f} mi from {u['nearest_wpt_end'][0]}")
             lines.append(f"- **Nearest Named Waypoint:** {' ; '.join(w_parts)}")
 
+        for w_cue in weather_unit_cues.get(u["unit_id"], []):
+            lines.append(f"- **Weather Cue:** {w_cue}")
+
         u_notes = notes_plan.unit_notes.get(u["unit_id"], []) if notes_plan is not None else []
         if u_notes:
             lines.extend(["", "### Field Notes"])
@@ -825,6 +842,18 @@ def build_trip_plan(cfg: CairnConfig | None = None) -> tuple[list[dict], list[di
         if g["date_local"]:
             gpx_by_date[g["date_local"]] = g
             shared_waypoints.extend(g["waypoints"])
+
+    weather_report: TripWeatherReport | None = None
+    if cfg.weather.enabled and cfg.weather.manifest_injection and gpx_by_date:
+        weather_report = analyze_trip_weather(cfg, gpx_tracks=list(gpx_by_date.values()))
+        if weather_report is not None:
+            s_names = ", ".join(f"{s.config.id.upper()}={s.config.name}" for s in weather_report.sources)
+            cal_s = (
+                f", cal {weather_report.calibration.median_dt_f:+.2f}°F/{weather_report.calibration.median_drh_pct:+.2f}%"
+                if weather_report.calibration is not None
+                else ""
+            )
+            print(f"Weather data : {len(weather_report.sources)} sensor(s) ({s_names}{cal_s})")
 
     # 2. Discover media via unified photo_sources (data/photos/sources.yml or local folder)
     scan = scan_media_files(photos_root, cfg)
@@ -926,6 +955,7 @@ def build_trip_plan(cfg: CairnConfig | None = None) -> tuple[list[dict], list[di
                 "reassigned": reassigned_by_date.get(date_str, []),
                 "split_source": split_source,
                 "field_notes_doc": field_notes_doc,
+                "weather_report": weather_report,
             }
         )
 
@@ -1066,6 +1096,7 @@ def export_day(
         cfg=cfg,
         include_sheets=do_sheets,
         notes_plan=notes_plan,
+        weather_report=day_plan.get("weather_report"),
     )
     print(f"  [OK] manifest written -> {manifest_path}")
 
@@ -1085,6 +1116,11 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Include [private] entries from field_notes.md inside generated manifest.md (omitted by default).",
     )
+    parser.add_argument(
+        "--no-weather",
+        action="store_true",
+        help="Skip injecting thermo-hygrometer weather telemetry into manifest.md.",
+    )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1103,6 +1139,8 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
     cfg = cfg or load_config(getattr(args, "config", None), trip=getattr(args, "trip", None))
     if getattr(args, "photos_dir", None) is not None:
         cfg = replace(cfg, paths=replace(cfg.paths, photos_dir=args.photos_dir))
+    if getattr(args, "no_weather", False):
+        cfg = replace(cfg, weather=replace(cfg.weather, manifest_injection=False))
     do_sheets = cfg.contact_sheet.enabled if args.sheets is None else args.sheets
 
     print("=" * 92)

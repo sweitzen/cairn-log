@@ -49,11 +49,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "paths": {
         "trips_dir": "trips",
         "shared_timeline_json": "shared/Timeline.json",
+        "shared_weather_dir": "shared",
         "gpx_dir": "data/gpx",
         "photos_dir": "data/photos",
         "descriptions_dir": "data/descriptions",
         "waypoints_csv": "data/waypoints.csv",
         "field_notes": "data/field_notes.md",
+        "weather_dir": "data/weather",
         "timeline_json": None,
         "output_dir": "output",
         "review_subdir": "_review",
@@ -175,6 +177,39 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "gpx_gap_warn_min": 15.0,
         "max_outliers_per_track": 10,
     },
+    "weather": {
+        "enabled": True,
+        "export_timezone": "America/Chicago",
+        "export_timezone_fallback_offset_hours": -6,
+        "sensors": [
+            {"id": "a", "name": "Thermo-Hygrometer", "file": "thermo_hygro_a.csv"},
+            {"id": "b", "name": "H5074_BA7B", "file": "thermo_hygro_b.csv"},
+        ],
+        "calibration": {
+            "auto_detect": True,
+            "window": None,
+            "search_days": 14,
+            "indoor_temp_range_f": [62.0, 80.0],
+            "max_hourly_drift_f": 0.5,
+        },
+        "windows": {
+            "deep_sleep": ["00:00", "05:30"],
+            "overnight": ["20:00", "07:00"],
+        },
+        "classification": {
+            "tent_delta_ah_g_m3": 0.45,
+            "tent_min_fraction": 0.70,
+            "near_gear_delta_t_f": 1.0,
+            "daytime_spike_delta_f": 8.0,
+            "camp_pulse_jump_f": 5.0,
+            "camp_pulse_window_min": 10,
+        },
+        "manifest_injection": True,
+        "summary_injection": True,
+        "excel_summary": True,
+        "excel_hourly": False,
+        "nights": {},
+    },
 }
 
 FIXED_OFFSET_RE = re.compile(r"^(?:UTC)?\s*([+-]?)(\d{1,2})(?::(\d{2}))?$", re.IGNORECASE)
@@ -188,7 +223,7 @@ KNOWN_NO_DST_OFFSETS: dict[str, float] = {
     "pacific/honolulu": -10.0,
 }
 
-FREEFORM_DICT_KEYS: frozenset[str] = frozenset({"story_units.manual_splits"})
+FREEFORM_DICT_KEYS: frozenset[str] = frozenset({"story_units.manual_splits", "weather.nights"})
 ADDITIVE_EXCLUDE_KEYS: frozenset[str] = frozenset({"media.exclude_files"})
 
 
@@ -209,11 +244,13 @@ class PathsConfig:
 
     trips_dir: Path
     shared_timeline_json: Path | None
+    shared_weather_dir: Path
     gpx_dir: Path
     photos_dir: Path
     descriptions_dir: Path
     waypoints_csv: Path
     field_notes: Path
+    weather_dir: Path
     timeline_json: Path | None
     output_dir: Path
     review_subdir: str
@@ -382,6 +419,53 @@ class AlignmentConfig:
 
 
 @dataclass(frozen=True)
+class WeatherSensorConfig:
+    """Configuration for one thermo-hygrometer CSV sensor."""
+
+    id: str
+    name: str
+    file: str
+
+
+@dataclass(frozen=True)
+class WeatherNightOverride:
+    """Optional per-night shelter label or placement override from ``trip.yml``."""
+
+    shelter: str | None = None
+    placement_override: str | None = None
+    camp_name: str | None = None
+
+
+@dataclass(frozen=True)
+class WeatherConfig:
+    """Thermo-hygrometer CSV ingestion, calibration, psychrometrics, and pipeline hooks."""
+
+    enabled: bool
+    export_timezone: str
+    export_timezone_fallback_offset_hours: float
+    export_tz: tzinfo
+    sensors: tuple[WeatherSensorConfig, ...]
+    calibration_auto_detect: bool
+    calibration_window: tuple[str, str] | None
+    calibration_search_days: int
+    calibration_indoor_temp_range_f: tuple[float, float]
+    calibration_max_hourly_drift_f: float
+    deep_sleep_window: tuple[str, str]
+    overnight_window: tuple[str, str]
+    tent_delta_ah_g_m3: float
+    tent_min_fraction: float
+    near_gear_delta_t_f: float
+    daytime_spike_delta_f: float
+    camp_pulse_jump_f: float
+    camp_pulse_window_min: int
+    manifest_injection: bool
+    summary_injection: bool
+    excel_summary: bool
+    excel_hourly: bool
+    nights: dict[str, WeatherNightOverride]
+
+
+@dataclass(frozen=True)
 class CairnConfig:
     """Complete, validated ``cairn-log`` configuration object."""
 
@@ -401,6 +485,7 @@ class CairnConfig:
     google_drive: GoogleDriveConfig
     tagging: TaggingConfig
     alignment: AlignmentConfig
+    weather: WeatherConfig
 
 
 def format_utc_offset(dt_or_delta: datetime | timedelta | None) -> str:
@@ -722,11 +807,13 @@ def config_to_serializable_dict(cfg: CairnConfig) -> dict[str, Any]:
         "paths": {
             "trips_dir": _p(cfg.paths.trips_dir),
             "shared_timeline_json": _p(cfg.paths.shared_timeline_json),
+            "shared_weather_dir": _p(cfg.paths.shared_weather_dir),
             "gpx_dir": _p(cfg.paths.gpx_dir),
             "photos_dir": _p(cfg.paths.photos_dir),
             "descriptions_dir": _p(cfg.paths.descriptions_dir),
             "waypoints_csv": _p(cfg.paths.waypoints_csv),
             "field_notes": _p(cfg.paths.field_notes),
+            "weather_dir": _p(cfg.paths.weather_dir),
             "timeline_json": _p(cfg.paths.timeline_json),
             "output_dir": _p(cfg.paths.output_dir),
             "review_subdir": cfg.paths.review_subdir,
@@ -848,6 +935,50 @@ def config_to_serializable_dict(cfg: CairnConfig) -> dict[str, Any]:
             "gpx_gap_warn_min": cfg.alignment.gpx_gap_warn_min,
             "max_outliers_per_track": cfg.alignment.max_outliers_per_track,
         },
+        "weather": {
+            "enabled": cfg.weather.enabled,
+            "export_timezone": cfg.weather.export_timezone,
+            "export_timezone_fallback_offset_hours": cfg.weather.export_timezone_fallback_offset_hours,
+            "sensors": [
+                {"id": s.id, "name": s.name, "file": s.file}
+                for s in cfg.weather.sensors
+            ],
+            "calibration": {
+                "auto_detect": cfg.weather.calibration_auto_detect,
+                "window": list(cfg.weather.calibration_window) if cfg.weather.calibration_window else None,
+                "search_days": cfg.weather.calibration_search_days,
+                "indoor_temp_range_f": list(cfg.weather.calibration_indoor_temp_range_f),
+                "max_hourly_drift_f": cfg.weather.calibration_max_hourly_drift_f,
+            },
+            "windows": {
+                "deep_sleep": list(cfg.weather.deep_sleep_window),
+                "overnight": list(cfg.weather.overnight_window),
+            },
+            "classification": {
+                "tent_delta_ah_g_m3": cfg.weather.tent_delta_ah_g_m3,
+                "tent_min_fraction": cfg.weather.tent_min_fraction,
+                "near_gear_delta_t_f": cfg.weather.near_gear_delta_t_f,
+                "daytime_spike_delta_f": cfg.weather.daytime_spike_delta_f,
+                "camp_pulse_jump_f": cfg.weather.camp_pulse_jump_f,
+                "camp_pulse_window_min": cfg.weather.camp_pulse_window_min,
+            },
+            "manifest_injection": cfg.weather.manifest_injection,
+            "summary_injection": cfg.weather.summary_injection,
+            "excel_summary": cfg.weather.excel_summary,
+            "excel_hourly": cfg.weather.excel_hourly,
+            "nights": {
+                d_key: {
+                    k: v
+                    for k, v in (
+                        ("shelter", ov.shelter),
+                        ("placement_override", ov.placement_override),
+                        ("camp_name", ov.camp_name),
+                    )
+                    if v is not None
+                }
+                for d_key, ov in sorted(cfg.weather.nights.items())
+            },
+        },
     }
 
 
@@ -946,6 +1077,7 @@ def load_config(
     p_sec = merged["paths"]
     trip_path_overrides = trip_overrides.get("paths") if isinstance(trip_overrides.get("paths"), dict) else {}
     shared_tl_path = _optional_path(p_sec.get("shared_timeline_json"))
+    shared_weather_dir = Path(str(p_sec.get("shared_weather_dir") or "shared"))
 
     if trip_root is not None:
         gpx_dir = _resolve_trip_relative_path(trip_path_overrides.get("gpx_dir"), trip_root, trip_root / "gpx")
@@ -960,6 +1092,9 @@ def load_config(
         )
         field_notes = _resolve_trip_relative_path(
             trip_path_overrides.get("field_notes"), trip_root, trip_root / "field_notes.md"
+        )
+        weather_dir = _resolve_trip_relative_path(
+            trip_path_overrides.get("weather_dir"), trip_root, trip_root / "weather"
         )
         output_dir = _resolve_trip_relative_path(
             trip_path_overrides.get("output_dir"), trip_root, trip_root / "output"
@@ -979,6 +1114,7 @@ def load_config(
         descriptions_dir = Path(str(p_sec["descriptions_dir"]))
         waypoints_csv = Path(str(p_sec["waypoints_csv"]))
         field_notes = Path(str(p_sec["field_notes"]))
+        weather_dir = Path(str(p_sec.get("weather_dir") or "data/weather"))
         output_dir = Path(str(p_sec["output_dir"]))
         output_xlsx = Path(str(p_sec["output_xlsx"]))
         timeline_json = _resolve_effective_timeline_path(
@@ -988,11 +1124,13 @@ def load_config(
     paths_cfg = PathsConfig(
         trips_dir=trips_dir,
         shared_timeline_json=shared_tl_path,
+        shared_weather_dir=shared_weather_dir,
         gpx_dir=gpx_dir,
         photos_dir=photos_dir,
         descriptions_dir=descriptions_dir,
         waypoints_csv=waypoints_csv,
         field_notes=field_notes,
+        weather_dir=weather_dir,
         timeline_json=timeline_json,
         output_dir=output_dir,
         review_subdir=str(p_sec["review_subdir"] or "").strip(),
@@ -1238,6 +1376,91 @@ def load_config(
         max_outliers_per_track=int(aln_sec["max_outliers_per_track"]),
     )
 
+    w_sec = merged["weather"]
+    w_exp_fb = float(w_sec.get("export_timezone_fallback_offset_hours", -6.0))
+    w_exp_name, w_exp_tz, _ = resolve_timezone(
+        w_sec.get("export_timezone", "America/Chicago"),
+        fallback_offset_hours=w_exp_fb,
+    )
+
+    raw_sensors = w_sec.get("sensors") or []
+    sensors_list: list[WeatherSensorConfig] = []
+    if isinstance(raw_sensors, list):
+        for idx_s, s_item in enumerate(raw_sensors, start=1):
+            if not isinstance(s_item, dict):
+                continue
+            sid = str(s_item.get("id") or f"s{idx_s}").strip().lower()
+            sname = str(s_item.get("name") or sid).strip()
+            sfile = str(s_item.get("file") or "").strip()
+            if sfile:
+                sensors_list.append(WeatherSensorConfig(id=sid, name=sname, file=sfile))
+
+    w_cal = w_sec.get("calibration") if isinstance(w_sec.get("calibration"), dict) else {}
+    raw_cal_win = w_cal.get("window")
+    cal_win: tuple[str, str] | None = None
+    if isinstance(raw_cal_win, (list, tuple)) and len(raw_cal_win) == 2:
+        cal_win = (str(raw_cal_win[0]).strip(), str(raw_cal_win[1]).strip())
+
+    raw_temp_rng = w_cal.get("indoor_temp_range_f", [62.0, 80.0])
+    if isinstance(raw_temp_rng, (list, tuple)) and len(raw_temp_rng) == 2:
+        cal_temp_rng = (float(raw_temp_rng[0]), float(raw_temp_rng[1]))
+    else:
+        cal_temp_rng = (62.0, 80.0)
+
+    w_win = w_sec.get("windows") if isinstance(w_sec.get("windows"), dict) else {}
+    raw_ds = w_win.get("deep_sleep", ["00:00", "05:30"])
+    ds_win = (str(raw_ds[0]).strip(), str(raw_ds[1]).strip()) if isinstance(raw_ds, (list, tuple)) and len(raw_ds) == 2 else ("00:00", "05:30")
+    raw_ov = w_win.get("overnight", ["20:00", "07:00"])
+    ov_win = (str(raw_ov[0]).strip(), str(raw_ov[1]).strip()) if isinstance(raw_ov, (list, tuple)) and len(raw_ov) == 2 else ("20:00", "07:00")
+
+    w_cls = w_sec.get("classification") if isinstance(w_sec.get("classification"), dict) else {}
+
+    raw_nights = w_sec.get("nights") if isinstance(w_sec.get("nights"), dict) else {}
+    valid_placements = {"a_inside", "b_inside", "open_air", "converged", None}
+    nights_map: dict[str, WeatherNightOverride] = {}
+    for d_key, n_val in raw_nights.items():
+        if not isinstance(n_val, dict):
+            continue
+        pl_ov = _optional_str(n_val.get("placement_override"))
+        if pl_ov is not None:
+            pl_ov = pl_ov.lower()
+            if pl_ov not in valid_placements:
+                raise ValueError(
+                    f"weather.nights.{d_key}.placement_override must be one of "
+                    f"a_inside, b_inside, open_air, converged (got {pl_ov!r})."
+                )
+        nights_map[str(d_key).strip()] = WeatherNightOverride(
+            shelter=_optional_str(n_val.get("shelter")),
+            placement_override=pl_ov,
+            camp_name=_optional_str(n_val.get("camp_name")),
+        )
+
+    weather_cfg = WeatherConfig(
+        enabled=bool(w_sec.get("enabled", True)),
+        export_timezone=w_exp_name,
+        export_timezone_fallback_offset_hours=w_exp_fb,
+        export_tz=w_exp_tz,
+        sensors=tuple(sensors_list),
+        calibration_auto_detect=bool(w_cal.get("auto_detect", True)),
+        calibration_window=cal_win,
+        calibration_search_days=max(1, int(w_cal.get("search_days", 14))),
+        calibration_indoor_temp_range_f=cal_temp_rng,
+        calibration_max_hourly_drift_f=float(w_cal.get("max_hourly_drift_f", 0.5)),
+        deep_sleep_window=ds_win,
+        overnight_window=ov_win,
+        tent_delta_ah_g_m3=float(w_cls.get("tent_delta_ah_g_m3", 0.45)),
+        tent_min_fraction=float(w_cls.get("tent_min_fraction", 0.70)),
+        near_gear_delta_t_f=float(w_cls.get("near_gear_delta_t_f", 1.0)),
+        daytime_spike_delta_f=float(w_cls.get("daytime_spike_delta_f", 8.0)),
+        camp_pulse_jump_f=float(w_cls.get("camp_pulse_jump_f", 5.0)),
+        camp_pulse_window_min=max(1, int(w_cls.get("camp_pulse_window_min", 10))),
+        manifest_injection=bool(w_sec.get("manifest_injection", True)),
+        summary_injection=bool(w_sec.get("summary_injection", True)),
+        excel_summary=bool(w_sec.get("excel_summary", True)),
+        excel_hourly=bool(w_sec.get("excel_hourly", False)),
+        nights=nights_map,
+    )
+
     return CairnConfig(
         source_path=resolved_global,
         trip_root=trip_root,
@@ -1255,4 +1478,5 @@ def load_config(
         google_drive=drive_cfg,
         tagging=tagging_cfg,
         alignment=alignment_cfg,
+        weather=weather_cfg,
     )

@@ -20,6 +20,7 @@ from typing import Any
 from cairn_log.config import CairnConfig, load_config
 from cairn_log.core.descriptions import discover_description_files, parse_description_file
 from cairn_log.core.field_notes import FIELD_NOTES_TEMPLATE, load_field_notes
+from cairn_log.core.weather import analyze_trip_weather, resolve_sensor_files
 from cairn_log.core.summaries import (
     discover_day_summary_files,
     find_trip_summary_file,
@@ -268,6 +269,31 @@ def run_status(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
         )
     else:
         print("  Field notes  : <none> (optional)")
+
+    w_sources = resolve_sensor_files(cfg)
+    if w_sources:
+        w_bits = [f"{s.config.id.upper()}={s.path.name} ({s.scope})" for s in w_sources]
+        w_log_p = cfg.paths.output_dir / "weather_log.md"
+        w_chart_p = cfg.paths.output_dir / "weather_chart.png"
+        art_bits = []
+        if w_log_p.is_file():
+            art_bits.append("weather_log.md")
+        if w_chart_p.is_file():
+            art_bits.append("weather_chart.png")
+        w_rep = analyze_trip_weather(cfg)
+        cov_s = ""
+        if w_rep is not None:
+            mins = min(st.sample_count for st in w_rep.trip_extremes.values())
+            cal_s = (
+                f", cal {w_rep.calibration.median_dt_f:+.2f}°F/{w_rep.calibration.median_drh_pct:+.2f}%"
+                if w_rep.calibration is not None
+                else ""
+            )
+            cov_s = f" | {mins:,} trip min{cal_s}"
+        art_s = f" | outputs: {', '.join(art_bits)}" if art_bits else ""
+        print(f"  Weather      : {', '.join(w_bits)}{cov_s}{art_s}")
+    else:
+        print("  Weather      : <none> (optional)")
 
     xlsx_p = cfg.paths.output_xlsx
     xlsx_s = f"{xlsx_p} ({_format_bytes(xlsx_p.stat().st_size)})" if xlsx_p.is_file() else "<not generated>"

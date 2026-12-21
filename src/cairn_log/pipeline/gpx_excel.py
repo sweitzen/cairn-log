@@ -129,9 +129,12 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
+from dataclasses import replace
+
 from cairn_log.config import CairnConfig, DEFAULT_CONFIG_PATH, load_config, save_resolved_config
 from cairn_log.core.geo import extract_date_str, format_hhmmss, haversine_m, m_to_ft, m_to_mi
 from cairn_log.core.gpx_io import pretty_route_title
+from cairn_log.core.weather import TripWeatherReport, analyze_trip_weather
 
 
 # =============================================================================
@@ -739,10 +742,174 @@ def populate_waypoints_sheet(ws: Worksheet, waypoints: list[dict]) -> None:
     style_and_finalize_sheet(ws, col_formats, max_width=48)
 
 
+def populate_weather_summary_sheet(
+    ws: Worksheet,
+    report: TripWeatherReport,
+    tz_label: str = "MST",
+) -> None:
+    """Write a flat Row-1-header ``Weather_Summary`` tab (one row per day/night)."""
+    tz_suf = _header_tz_suffix(tz_label)
+    headers = [
+        "Day",
+        f"Date_{tz_suf}",
+        "Route_Title",
+        "Night_Camp",
+        "Camp_Ele_ft",
+        "Shelter",
+        "Trail_Max_A_F",
+        f"Trail_Max_A_Time_{tz_suf}",
+        "Trail_Max_B_F",
+        f"Trail_Max_B_Time_{tz_suf}",
+        "Solar_Spike_Flag",
+        "Overnight_Out_Low_F",
+        f"Out_Low_Time_{tz_suf}",
+        "Overnight_In_Low_F",
+        f"In_Low_Time_{tz_suf}",
+        "Overnight_Out_Peak_RH",
+        "Overnight_In_Peak_RH",
+        "In_Peak_DP_F",
+        "In_Min_Spread_F",
+        "Post_Dawn_Shift",
+        "DeepSleep_dT_Cal_F",
+        "DeepSleep_dRH_Cal_pct",
+        "DeepSleep_dAH_Cal_g_m3",
+        "Placement_Classification",
+    ]
+    col_formats = [
+        "0",                  # Day
+        None,                 # Date
+        None,                 # Route_Title
+        None,                 # Night_Camp
+        "#,##0",              # Camp_Ele_ft
+        None,                 # Shelter
+        "0.0",                # Trail_Max_A_F
+        None,                 # Trail_Max_A_Time
+        "0.0",                # Trail_Max_B_F
+        None,                 # Trail_Max_B_Time
+        None,                 # Solar_Spike_Flag
+        "0.0",                # Overnight_Out_Low_F
+        None,                 # Out_Low_Time
+        "0.0",                # Overnight_In_Low_F
+        None,                 # In_Low_Time
+        "0.0",                # Overnight_Out_Peak_RH
+        "0.0",                # Overnight_In_Peak_RH
+        "0.0",                # In_Peak_DP_F
+        "0.0",                # In_Min_Spread_F
+        None,                 # Post_Dawn_Shift
+        "+0.00;-0.00;0.00",   # DeepSleep_dT_Cal_F
+        "+0.0;-0.0;0.0",      # DeepSleep_dRH_Cal_pct
+        "+0.00;-0.00;0.00",   # DeepSleep_dAH_Cal_g_m3
+        None,                 # Placement_Classification
+    ]
+    ws.append(headers)
+
+    a_id = report.sources[0].config.id if len(report.sources) >= 1 else "a"
+    b_id = report.sources[1].config.id if len(report.sources) >= 2 else "b"
+
+    for d in report.days:
+        n = report.night_by_evening_date(d.date_str)
+        sa = d.sensor_stats.get(a_id)
+        sb = d.sensor_stats.get(b_id)
+
+        out_ov = (
+            (n.overnight_stats.get(n.outside_sensor_id) or n.full_stay_stats.get(n.outside_sensor_id))
+            if n is not None
+            else None
+        )
+        in_ov = (
+            (n.overnight_stats.get(n.inside_sensor_id) or n.full_stay_stats.get(n.inside_sensor_id))
+            if (n is not None and n.inside_sensor_id)
+            else None
+        )
+
+        ws.append(
+            [
+                d.day_num,
+                d.date_str,
+                d.route_title,
+                n.camp_label if n is not None else None,
+                round(n.camp_ele_ft) if (n is not None and n.camp_ele_ft is not None) else None,
+                n.shelter if n is not None else None,
+                round(sa.temp_max_f, 1) if sa is not None else None,
+                sa.temp_max_ts.strftime("%H:%M") if sa is not None else None,
+                round(sb.temp_max_f, 1) if sb is not None else None,
+                sb.temp_max_ts.strftime("%H:%M") if sb is not None else None,
+                bool(d.solar_spike_flagged),
+                round(out_ov.temp_min_f, 1) if out_ov is not None else None,
+                out_ov.temp_min_ts.strftime("%H:%M") if out_ov is not None else None,
+                round(in_ov.temp_min_f, 1) if in_ov is not None else None,
+                in_ov.temp_min_ts.strftime("%H:%M") if in_ov is not None else None,
+                round(out_ov.rh_max_pct, 1) if out_ov is not None else None,
+                round(in_ov.rh_max_pct, 1) if in_ov is not None else None,
+                round(in_ov.rh_max_dp_f, 1) if in_ov is not None else (round(out_ov.rh_max_dp_f, 1) if out_ov is not None else None),
+                round(in_ov.min_spread_f, 1) if in_ov is not None else (round(out_ov.min_spread_f, 1) if out_ov is not None else None),
+                bool(n.has_post_dawn_shift) if n is not None else False,
+                round(n.deep_sleep_dt_cal_f, 2) if (n is not None and n.deep_sleep_dt_cal_f is not None) else None,
+                round(n.deep_sleep_drh_cal_pct, 1) if (n is not None and n.deep_sleep_drh_cal_pct is not None) else None,
+                round(n.deep_sleep_dah_cal_g_m3, 2) if (n is not None and n.deep_sleep_dah_cal_g_m3 is not None) else None,
+                n.role_label if n is not None else None,
+            ]
+        )
+
+    style_and_finalize_sheet(ws, col_formats, max_width=42)
+
+
+def populate_weather_hourly_sheet(
+    ws: Worksheet,
+    report: TripWeatherReport,
+    tz_label: str = "MST",
+) -> None:
+    """Write an optional flat ``Weather_Hourly`` tab covering all trail and camp hours."""
+    tz_suf = _header_tz_suffix(tz_label)
+    headers = [
+        f"Hour_{tz_suf}",
+        "Phase",
+        "Temp_A_F",
+        "RH_A_pct",
+        "DewPoint_A_F",
+        "Temp_B_F",
+        "RH_B_pct",
+        "DewPoint_B_F",
+        "dT_Cal_F",
+        "dAH_Cal_g_m3",
+    ]
+    col_formats = [
+        None,                 # Hour
+        None,                 # Phase
+        "0.0",                # Temp_A_F
+        "0.0",                # RH_A_pct
+        "0.0",                # DewPoint_A_F
+        "0.0",                # Temp_B_F
+        "0.0",                # RH_B_pct
+        "0.0",                # DewPoint_B_F
+        "+0.00;-0.00;0.00",   # dT_Cal_F
+        "+0.00;-0.00;0.00",   # dAH_Cal_g_m3
+    ]
+    ws.append(headers)
+    for row in report.hourly_rows:
+        ws.append(
+            [
+                row.hour_local.strftime("%Y-%m-%d %H:%M"),
+                row.phase,
+                round(row.t_a_f, 1) if row.t_a_f is not None else None,
+                round(row.rh_a_pct, 1) if row.rh_a_pct is not None else None,
+                round(row.dp_a_f, 1) if row.dp_a_f is not None else None,
+                round(row.t_b_f, 1) if row.t_b_f is not None else None,
+                round(row.rh_b_pct, 1) if row.rh_b_pct is not None else None,
+                round(row.dp_b_f, 1) if row.dp_b_f is not None else None,
+                round(row.dt_cal_f, 2) if row.dt_cal_f is not None else None,
+                round(row.dah_cal_g_m3, 2) if row.dah_cal_g_m3 is not None else None,
+            ]
+        )
+    style_and_finalize_sheet(ws, col_formats, max_width=24)
+
+
 def convert_gpx_dir_to_excel(
     gpx_dir: Path,
     output_xlsx: Path,
     include_summary: bool = True,
+    include_weather: bool = True,
+    include_weather_hourly: bool | None = None,
     cfg: CairnConfig | None = None,
 ) -> Path:
     """Convert all ``.gpx`` files in ``gpx_dir`` into one multi-sheet Excel workbook.
@@ -780,6 +947,19 @@ def convert_gpx_dir_to_excel(
     if all_waypoints:
         used_sheet_names.add("waypoints")
 
+    weather_report: TripWeatherReport | None = None
+    do_w_summary = include_weather and cfg.weather.enabled and cfg.weather.excel_summary
+    do_w_hourly = include_weather and cfg.weather.enabled and (
+        cfg.weather.excel_hourly if include_weather_hourly is None else include_weather_hourly
+    )
+    if do_w_summary or do_w_hourly:
+        weather_report = analyze_trip_weather(cfg, gpx_tracks=tracks)
+        if weather_report is not None:
+            if do_w_summary:
+                used_sheet_names.add("weather_summary")
+            if do_w_hourly:
+                used_sheet_names.add("weather_hourly")
+
     # Assign Excel-safe, unique worksheet names up front
     tracks_with_names: list[tuple[str, dict]] = []
     for idx, trk in enumerate(tracks, start=1):
@@ -803,6 +983,14 @@ def convert_gpx_dir_to_excel(
         ws_wpt = wb.create_sheet(title="Waypoints")
         populate_waypoints_sheet(ws_wpt, all_waypoints)
 
+    # 4. Optional Weather_Summary & Weather_Hourly tabs (only when weather CSVs exist)
+    if weather_report is not None and do_w_summary:
+        ws_ws = wb.create_sheet(title="Weather_Summary")
+        populate_weather_summary_sheet(ws_ws, weather_report, tz_label=tz_lbl)
+    if weather_report is not None and do_w_hourly:
+        ws_wh = wb.create_sheet(title="Weather_Hourly")
+        populate_weather_hourly_sheet(ws_wh, weather_report, tz_label=tz_lbl)
+
     output_xlsx.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output_xlsx)
 
@@ -821,6 +1009,10 @@ def convert_gpx_dir_to_excel(
         )
     if all_waypoints:
         print(f"  [TAB] Waypoints ({len(all_waypoints)} embedded GPX waypoint(s))")
+    if weather_report is not None and do_w_summary:
+        print(f"  [TAB] Weather_Summary ({len(weather_report.days)} day(s), {len(weather_report.nights)} night(s))")
+    if weather_report is not None and do_w_hourly:
+        print(f"  [TAB] Weather_Hourly ({len(weather_report.hourly_rows)} hourly row(s))")
     print(f"\nSaved Excel workbook -> {output_xlsx.resolve()}")
     return output_xlsx
 
@@ -1078,6 +1270,8 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--gpx-dir", type=Path, default=None, help="Override paths.gpx_dir.")
     parser.add_argument("--output", type=Path, default=None, help="Override paths.output_xlsx.")
     parser.add_argument("--no-summary", action="store_true", help="Omit the leading Summary tab.")
+    parser.add_argument("--no-weather", action="store_true", help="Omit Weather_Summary / Weather_Hourly tabs.")
+    parser.add_argument("--weather-hourly", action="store_true", help="Also add a Weather_Hourly tab (~1 row/hr across the trip).")
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--local-only", action="store_true", help="Build local Excel workbook only (skip Google Drive upload).")
     mode_group.add_argument("--upload-only", action="store_true", help="Skip rebuilding from GPX and upload existing .xlsx.")
@@ -1109,10 +1303,16 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
     xlsx_path = args.output or cfg.paths.output_xlsx
 
     if not args.upload_only:
+        if getattr(args, "no_weather", False):
+            cfg = replace(cfg, weather=replace(cfg.weather, excel_summary=False, excel_hourly=False))
+        elif getattr(args, "weather_hourly", False):
+            cfg = replace(cfg, weather=replace(cfg.weather, excel_hourly=True))
         xlsx_path = convert_gpx_dir_to_excel(
             gpx_dir=gpx_dir,
             output_xlsx=xlsx_path,
             include_summary=not args.no_summary,
+            include_weather=not getattr(args, "no_weather", False),
+            include_weather_hourly=True if getattr(args, "weather_hourly", False) else None,
             cfg=cfg,
         )
         snap = save_resolved_config(cfg, command_name="excel")

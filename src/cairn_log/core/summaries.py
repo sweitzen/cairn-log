@@ -30,6 +30,7 @@ from cairn_log.core.descriptions import (
 from cairn_log.core.field_notes import load_field_notes
 from cairn_log.core.geo import format_duration
 from cairn_log.core.gpx_io import load_gpx_file
+from cairn_log.core.weather import analyze_trip_weather, format_summary_input_weather_section
 from cairn_log.core.yaml_io import load_yaml_text
 
 if TYPE_CHECKING:
@@ -454,6 +455,11 @@ def build_summary_input_bundle(
         lines.append(
             f"| **Day{day_idx:02d}** | {date_str} | {route} | {win} | {dist_s} | {ele_s} | {net_s} | {gl_s} | {len(day_units)} |"
         )
+
+    if cfg.weather.enabled and cfg.weather.summary_injection and gpx_by_date:
+        weather_report = analyze_trip_weather(cfg, gpx_tracks=list(gpx_by_date.values()))
+        if weather_report is not None:
+            lines.extend(["", *format_summary_input_weather_section(weather_report)])
 
     if trip_notes_visible:
         lines.extend(["", "## Trip-Wide Field Notes", *trip_notes_visible])

@@ -50,9 +50,10 @@ paths:
   # path (including archived trips on a NAS drive).
   trips_dir: "trips"
 
-  # Shared multi-year Google Timeline JSON export (optional, gitignored).
-  # Trip folders can also override with their own `Timeline.json` or `--timeline`.
+  # Shared multi-year Google Timeline JSON & thermo-hygrometer CSVs (optional, gitignored).
+  # Trip folders can also override with their own `Timeline.json` or `weather/` subfolder.
   shared_timeline_json: "shared/Timeline.json"
+  shared_weather_dir: "shared"
 
   # Legacy single-trip fallback paths (used ONLY when no trip workspace is active)
   gpx_dir: "data/gpx"
@@ -60,6 +61,7 @@ paths:
   descriptions_dir: "data/descriptions"
   waypoints_csv: "data/waypoints.csv"
   field_notes: "data/field_notes.md"     # Optional trail notes log (trip workspace uses trips/<slug>/field_notes.md)
+  weather_dir: "data/weather"            # Optional trip-local weather CSVs (trip workspace uses trips/<slug>/weather/)
   timeline_json: null
   output_dir: "output"
   output_xlsx: "output/gpx_tracks.xlsx"
@@ -240,3 +242,52 @@ alignment:
   outlier_threshold_ft: 100.0
   gpx_gap_warn_min: 15.0
   max_outliers_per_track: 10
+
+# -----------------------------------------------------------------------------
+# Weather & Microclimate Telemetry (`cairn weather`, `units`, `excel`, `bundle`)
+# -----------------------------------------------------------------------------
+weather:
+  enabled: true
+  # Timezone used by the phone/app when exporting Govee CSVs (converted to trip.timezone)
+  export_timezone: "America/Chicago"
+  export_timezone_fallback_offset_hours: -6
+
+  # Configured thermo-hygrometer CSVs (checked in trips/<slug>/weather/ first, then shared/)
+  sensors:
+    - id: "a"
+      name: "Thermo-Hygrometer"
+      file: "thermo_hygro_a.csv"
+    - id: "b"
+      name: "H5074_BA7B"
+      file: "thermo_hygro_b.csv"
+
+  # Multi-day indoor calibration baseline (eliminates sensor-to-sensor offset)
+  calibration:
+    auto_detect: true                    # Scans quiet indoor hours within ±search_days of trip
+    window: null                         # Optional explicit override in trip.yml: ["2026-12-03", "2026-12-10"]
+    search_days: 14
+    indoor_temp_range_f: [62.0, 80.0]
+    max_hourly_drift_f: 0.5
+
+  # Analysis windows in trip-local time
+  windows:
+    deep_sleep: ["00:00", "05:30"]       # Psychrometric inside/outside placement classifier window
+    overnight: ["20:00", "07:00"]        # Core overnight lows vs. post-dawn shaded camp stays
+
+  # Dual-sensor psychrometric classification & anomaly thresholds
+  classification:
+    tent_delta_ah_g_m3: 0.45             # Calibrated |ΔAH| threshold (g/m^3) for enclosed tent
+    tent_min_fraction: 0.70              # Fraction of deep-sleep minutes exceeding threshold
+    near_gear_delta_t_f: 1.0             # Open-air warm-gear threshold (e.g., cowboy camp near quilts)
+    daytime_spike_delta_f: 8.0           # Solar pack-lid divergence threshold between sensors (°F)
+    camp_pulse_jump_f: 5.0               # Sudden camp warmth/handling pulse threshold (°F)
+    camp_pulse_window_min: 10            # Time window (minutes) for detecting brief camp pulses
+
+  # Downstream pipeline integration toggles (all silently no-op if no CSVs exist)
+  manifest_injection: true               # Inject `## Weather & Microclimate` into each day's manifest.md
+  summary_injection: true                # Inject compact trip weather summary into trip_summary_input.md
+  excel_summary: true                    # Add `Weather_Summary` tab to gpx_tracks.xlsx
+  excel_hourly: false                    # Optional `Weather_Hourly` tab (or pass `cairn excel --weather-hourly`)
+
+  # Optional per-night shelter/placement overrides (typically set per-trip in trips/<slug>/trip.yml)
+  nights: {}

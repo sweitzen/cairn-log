@@ -813,5 +813,192 @@ class TestTier3EndToEndWorkflow(unittest.TestCase):
                 os.chdir(orig_cwd)
 
 
+
+    def test_weather_ingestion_merge_chart_excel_and_manifest(self) -> None:
+        """Verify weather ZIP merge, calibration, tent role-swap detection, chart, Excel tabs, manifest, and single-sensor fallback."""
+        import zipfile as zf_mod
+        from datetime import timedelta
+        from openpyxl import load_workbook
+        from cairn_log.cli import main as cli_main
+        from cairn_log.config import load_config
+        from cairn_log.core.weather import analyze_trip_weather
+        from cairn_log.core.yaml_io import load_yaml_file
+
+        orig_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ws = t / "repo_ws"
+            ws.mkdir()
+            shutil.copy2(REPO_ROOT / "config.yml", ws / "config.yml")
+
+            # Build 3 days of geotagged photos (Nov 22, 23, 24)
+            raw_dir = t / "raw_photos"
+            for day_i, d_str in enumerate(("2026-11-22", "2026-11-23", "2026-11-24"), start=1):
+                d_compact = d_str.replace("-", "")
+                for k, (hhmm, lat, lon, alt) in enumerate([
+                    ("10:00:00", 36.060 + day_i * 0.01, -112.210, 1500.0),
+                    ("11:00:00", 36.062 + day_i * 0.01, -112.212, 1450.0),
+                    ("12:00:00", 36.064 + day_i * 0.01, -112.214, 1400.0),
+                    ("13:00:00", 36.066 + day_i * 0.01, -112.216, 1350.0),
+                ]):
+                    fn = f"{d_compact}_{hhmm.replace(':', '')}.jpg"
+                    _make_geotagged_jpg(raw_dir / d_str / fn, f"{d_str.replace('-', ':')} {hhmm}", lat, lon, alt)
+
+            try:
+                os.chdir(ws)
+                self.assertEqual(
+                    cli_main(["init", "2026-11-22-wx-test", "--tz", "America/Phoenix", "--tz-label", "MST", "--photos", str(raw_dir / "2026-11-22"), str(raw_dir / "2026-11-23"), str(raw_dir / "2026-11-24")]),
+                    0,
+                )
+                trip_dir = ws / "trips/2026-11-22-wx-test"
+                self.assertEqual(cli_main(["synth", "--all", "--mode", "breadcrumb", "--elevation", "exif"]), 0)
+
+                # 1. Silent absence when no weather CSVs exist
+                self.assertEqual(cli_main(["units", "--all"]), 0)
+                m1_no_wx = (trip_dir / "output/2026-11-22/_review/manifest.md").read_text(encoding="utf-8")
+                self.assertNotIn("## Weather & Microclimate", m1_no_wx)
+                self.assertEqual(cli_main(["excel", "--local-only"]), 0)
+                wb_no_wx = load_workbook(trip_dir / "output/gpx_tracks.xlsx")
+                self.assertNotIn("Weather_Summary", wb_no_wx.sheetnames)
+                self.assertEqual(cli_main(["weather"]), 0)
+
+                # 2. Build realistic Govee ZIP archives (CST = MST + 1h, UTF-8 BOM + \xa0 header)
+                govee_hdr = "\ufeffTimestamp\xa0for\xa0sample\xa0frequency\xa0every\xa01 min\xa0min,Temperature_Fahrenheit,Relative_Humidity\n"
+                rows_a: list[str] = []
+                rows_b: list[str] = []
+
+                # Trip window in MST: 2026-11-22 09:00 -> 2026-11-24 14:00 (plus indoor cal Nov 27-29)
+                t_cur = datetime(2026, 11, 22, 9, 0, 0)
+                t_end = datetime(2026, 11, 24, 15, 0, 0)
+                while t_cur <= t_end:
+                    # Export timestamp in CST (+1 hour ahead of MST)
+                    ts_cst = (t_cur + timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+                    ta, rha = 55.0, 45.0
+                    tb, rhb = 54.8, 44.2
+
+                    # Night 1 (Nov 22->23): A inside tent (+1.5F, +18% RH), B outside
+                    if datetime(2026, 11, 22, 18, 0) <= t_cur <= datetime(2026, 11, 23, 9, 30):
+                        tb, rhb = 40.0, 68.0
+                        ta, rha = 41.7, 88.0
+                        if t_cur == datetime(2026, 11, 23, 5, 0):
+                            tb = 38.7
+                        # Post-dawn shaded chill at 08:30
+                        if datetime(2026, 11, 23, 8, 0) <= t_cur <= datetime(2026, 11, 23, 9, 0):
+                            tb, rhb = 38.2, 76.0
+                            ta, rha = 39.5, 86.0
+
+                    # Day 2 (Nov 23): Solar pack-lid spike on B at 11:30 MST
+                    elif datetime(2026, 11, 23, 11, 15) <= t_cur <= datetime(2026, 11, 23, 11, 45):
+                        ta, rha = 82.0, 35.0
+                        tb, rhb = 102.5, 22.0
+
+                    # Night 2 (Nov 23->24): ROLE SWAP! B inside tent, A outside
+                    elif datetime(2026, 11, 23, 18, 0) <= t_cur <= datetime(2026, 11, 24, 9, 30):
+                        ta, rha = 42.2, 69.0
+                        tb, rhb = 43.8, 86.0
+
+                    rows_a.append(f"{ts_cst},{ta:.2f},{rha:.1f}\n")
+                    rows_b.append(f"{ts_cst},{tb:.2f},{rhb:.1f}\n")
+                    t_cur += timedelta(minutes=1)
+
+                # Multi-day quiet indoor calibration baseline (Nov 27-28 CST): A - B = +0.20F, +0.80% RH
+                c_cur = datetime(2026, 11, 27, 0, 0, 0)
+                c_end = datetime(2026, 11, 29, 0, 0, 0)
+                while c_cur <= c_end:
+                    ts_cst = c_cur.strftime("%Y-%m-%d %H:%M:%S")
+                    rows_a.append(f"{ts_cst},70.20,58.8\n")
+                    rows_b.append(f"{ts_cst},70.00,58.0\n")
+                    c_cur += timedelta(minutes=1)
+
+                shared_dir = ws / "shared"
+                shared_dir.mkdir(exist_ok=True)
+                for zname, all_rows in (("thermo_hygro_a.zip", rows_a), ("thermo_hygro_b.zip", rows_b)):
+                    mid = len(all_rows) // 2
+                    with zf_mod.ZipFile(shared_dir / zname, "w", compression=zf_mod.ZIP_DEFLATED) as zout:
+                        zout.writestr("chunk_01.csv", (govee_hdr + "".join(all_rows[:mid])).encode("utf-8"))
+                        zout.writestr("chunk_02.csv", (govee_hdr + "".join(all_rows[mid - 5:])).encode("utf-8"))
+
+                # 3. `cairn weather --merge-zips` merges, normalizes header & deduplicates idempotently
+                self.assertEqual(cli_main(["weather", "--merge-zips"]), 0)
+                csv_a = shared_dir / "thermo_hygro_a.csv"
+                csv_b = shared_dir / "thermo_hygro_b.csv"
+                self.assertTrue(csv_a.is_file() and csv_b.is_file())
+                first_hdr = csv_a.read_text(encoding="utf-8").splitlines()[0]
+                self.assertEqual(first_hdr, "Timestamp,Temperature_Fahrenheit,Relative_Humidity")
+                line_count_1 = len(csv_a.read_text(encoding="utf-8").splitlines())
+                # Second merge run is 100% idempotent
+                self.assertEqual(cli_main(["weather", "--merge-zips"]), 0)
+                self.assertEqual(len(csv_a.read_text(encoding="utf-8").splitlines()), line_count_1)
+
+                # 4. `cairn weather --chart --archive-slice`
+                self.assertEqual(cli_main(["weather", "--chart", "--archive-slice"]), 0)
+                w_log = trip_dir / "output/weather_log.md"
+                w_chart = trip_dir / "output/weather_chart.png"
+                self.assertTrue(w_log.is_file())
+                self.assertTrue(w_chart.is_file() and w_chart.stat().st_size > 5000)
+                self.assertTrue((trip_dir / "weather/thermo_hygro_a.csv").is_file())
+                self.assertTrue((trip_dir / "weather/thermo_hygro_b.csv").is_file())
+
+                log_txt = w_log.read_text(encoding="utf-8")
+                self.assertIn("A inside / B outside", log_txt)
+                self.assertIn("B inside / A outside (ROLE SWAP)", log_txt)
+                self.assertIn("102.5°F", log_txt)
+                self.assertIn("+0.20°F", log_txt)
+
+                # 5. `cairn units --all` injects ## Weather & Microclimate + unit Weather Cue
+                self.assertEqual(cli_main(["units", "--all"]), 0)
+                m2_txt = (trip_dir / "output/2026-11-23/_review/manifest.md").read_text(encoding="utf-8")
+                self.assertIn("## Weather & Microclimate", m2_txt)
+                self.assertIn("A inside / B outside", m2_txt)
+                self.assertIn("B inside / A outside (ROLE SWAP)", m2_txt)
+                self.assertIn("102.5°F", m2_txt)
+                self.assertIn("- **Weather Cue:**", m2_txt)
+                self.assertIn("Post-dawn shaded camp", m2_txt)
+
+                # `--no-weather` skips manifest weather injection cleanly
+                self.assertEqual(cli_main(["units", "--day", "2", "--no-copy", "--no-weather"]), 0)
+                m2_nowx = (trip_dir / "output/2026-11-23/_review/manifest.md").read_text(encoding="utf-8")
+                self.assertNotIn("## Weather & Microclimate", m2_nowx)
+
+                # 6. `cairn excel --local-only --weather-hourly` adds Weather_Summary + Weather_Hourly
+                self.assertEqual(cli_main(["excel", "--local-only", "--weather-hourly"]), 0)
+                wb_wx = load_workbook(trip_dir / "output/gpx_tracks.xlsx")
+                self.assertIn("Weather_Summary", wb_wx.sheetnames)
+                self.assertIn("Weather_Hourly", wb_wx.sheetnames)
+                ws_sum = wb_wx["Weather_Summary"]
+                self.assertEqual(ws_sum.max_row, 4)  # header + 3 days
+                self.assertGreater(wb_wx["Weather_Hourly"].max_row, 20)
+
+                # `--no-weather` omits both weather Excel tabs
+                self.assertEqual(cli_main(["excel", "--local-only", "--no-weather"]), 0)
+                wb_nowx2 = load_workbook(trip_dir / "output/gpx_tracks.xlsx")
+                self.assertNotIn("Weather_Summary", wb_nowx2.sheetnames)
+                self.assertNotIn("Weather_Hourly", wb_nowx2.sheetnames)
+
+                # 7. `cairn bundle --for-summary` includes Weather & Microclimate Summary table
+                self.assertEqual(cli_main(["bundle", "--for-summary"]), 0)
+                sum_in = (trip_dir / "output/_bundles/trip_summary_input.md").read_text(encoding="utf-8")
+                self.assertIn("## Weather & Microclimate Summary", sum_in)
+                self.assertIn("ROLE SWAP", sum_in)
+
+                # 8. `cairn status` & `_resolved_config.yml` reflect weather cleanly
+                self.assertEqual(cli_main(["status"]), 0)
+                snap = load_yaml_file(trip_dir / "output/_resolved_config.yml")
+                self.assertIn("weather", snap)
+                self.assertEqual(snap["weather"]["export_timezone"], "America/Chicago")
+
+                # 9. Single-sensor graceful degradation
+                (trip_dir / "weather/thermo_hygro_b.csv").unlink()
+                csv_b.unlink()
+                cfg_single = load_config()
+                rep_single = analyze_trip_weather(cfg_single)
+                self.assertIsNotNone(rep_single)
+                self.assertFalse(rep_single.is_dual_sensor)
+                self.assertEqual(len(rep_single.sources), 1)
+                self.assertEqual(rep_single.nights[0].role_code, "single_sensor")
+            finally:
+                os.chdir(orig_cwd)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

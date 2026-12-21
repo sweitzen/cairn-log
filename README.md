@@ -73,7 +73,7 @@ cairn-log/
 ├── requirements.txt
 ├── src/cairn_log/                   # Clean layered package (core/, terrain/, pipeline/, cli.py)
 ├── credentials/                     # Gitignored: Google OAuth JSON, token.json, ors_api_key.txt
-├── shared/                          # Gitignored: shared multi-year Timeline.json (optional)
+├── shared/                          # Gitignored: shared multi-year Timeline.json & thermo_hygro_*.csv (optional)
 ├── .cache/                          # Gitignored: disposable map tiles, 3DEP DEMs & ORS route cache
 └── trips/                           # Gitignored: self-contained trip workspaces
     └── 2026-11-21_chiricahua/
@@ -81,11 +81,14 @@ cairn-log/
         ├── sources.yml              # Read-only pointers to your external master photo folders
         ├── waypoints.csv            # Optional named route landmarks
         ├── field_notes.md           # Optional timestamped/GPS/frame-anchored trail notes log
+        ├── weather/                 # Optional trip-local weather CSV slice (`cairn weather --archive-slice`)
         ├── gpx/                     # Recorded (.gpx) or synthesized (photo-*.gpx) tracks
         ├── descriptions/            # Master unit files + optional trip_summary.md & DayXX_summary.md
         └── output/                  # 100% disposable & regenerable outputs for this trip
             ├── _resolved_config.yml # Auto-saved exact effective config snapshot for future rebuilds
-            ├── gpx_tracks.xlsx
+            ├── gpx_tracks.xlsx      # Includes optional Weather_Summary / Weather_Hourly tabs
+            ├── weather_log.md       # Optional standalone weather log (`cairn weather`)
+            ├── weather_chart.png    # Optional Temp/RH microclimate chart (`cairn weather --chart`)
             ├── trip_annotated.gpx
             ├── _bundles/            # Cross-day LLM review bundles (`cairn bundle` / `unbundle`)
             └── 2026-11-21/
@@ -117,7 +120,8 @@ cairn-log/
 | **`status`** | Show per-day pipeline progress & file inventory | `python cairn.py status` |
 | **`synth`** | Synthesize daily GPX 1.1 tracks from geotagged photos + optional Google Timeline (`api.heigit.org` ORS v2 + USGS 3DEP DEM) | `python cairn.py synth --all --mode routed --clip-to-photos 15 --title "chiricahua"` |
 | **`check`** | Read-only EXIF vs. GPX timestamp, timezone & spatial alignment diagnostic | `python cairn.py check` |
-| **`excel`** | Convert GPX tracks to multi-tab `output/gpx_tracks.xlsx` & optional Google Sheet | `python cairn.py excel --local-only` / `python cairn.py excel --sheet-title "Trip GPX"` |
+| **`excel`** | Convert GPX tracks to multi-tab `output/gpx_tracks.xlsx` (plus auto `Weather_Summary` / opt-in `--weather-hourly`) & optional Google Sheet | `python cairn.py excel --local-only` / `python cairn.py excel --weather-hourly` |
+| **`weather`** | Analyze dual/single thermo-hygrometer CSVs (`weather_log.md`, `--chart`, `--archive-slice`) or incrementally merge Govee ZIP exports (`--merge-zips`) | `python cairn.py weather --chart --archive-slice` / `python cairn.py weather --merge-zips` |
 | **`units`** | Partition media into ≤ 24-item story units (`DayXX_YY/`), `manifest.md` & optional contact sheets | `python cairn.py units --all` / `python cairn.py units --day 1 --sheets` |
 | **`sync-splits`** | Capture manual `output/<date>/DayXX_YY/` splits (`story_units.manual_splits`) and/or culled photos (`media.exclude_files`) into `trip.yml` | `python cairn.py sync-splits --with-excludes` / `python cairn.py sync-splits --excludes-only --dry-run` |
 | **`bundle`** | Combine unit descriptions (`DayXX_all.md`), build compact summary input (`--for-summary`), or bundle summaries (`--summaries`) | `python cairn.py bundle` / `python cairn.py bundle --for-summary` |
@@ -144,6 +148,7 @@ src/cairn_log/
 │   ├── photo_sources.py    # Non-destructive sources.yml / local folder discovery & collision checks
 │   ├── descriptions.py     # Decoupled DayXX_YY_descriptions.md parser, filter & bundle/unbundle
 │   ├── field_notes.py      # Optional field_notes.md parser, privacy filter & GPX/unit matcher
+│   ├── weather.py          # Stdlib Govee CSV/ZIP ingestion, indoor calibration, psychrometrics & tent classifier
 │   └── summaries.py        # DayXX_summary.md & trip_summary.md parser + compact --for-summary bundler
 ├── terrain/                # Shared geospatial web services & disk caches
 │   ├── tiles.py            # Basemap presets (Esri.TopoHybrid, USGS.Hybrid, USTopo, OpenTopoMap) & XYZ stitcher
@@ -154,7 +159,8 @@ src/cairn_log/
     ├── timeline.py         # Google Maps Timeline JSON parser (Android/iOS/Takeout) & photo-fusion guards
     ├── synthesize_gpx.py   # Reverse photo + Timeline -> GPX synthesizer (breadcrumb & api.heigit.org ORS v2)
     ├── alignment.py        # Multi-day EXIF vs. GPX alignment diagnostic
-    ├── gpx_excel.py        # Flat Row-1-header Excel workbook & Google Drive/Sheets API v3 sync
+    ├── gpx_excel.py        # Flat Row-1-header Excel workbook (GPX + Weather tabs) & Google Sheets sync
+    ├── weather_log.py      # `cairn weather` CLI, two-panel Matplotlib chart, ZIP merger & NAS slice archiver
     ├── story_units.py      # DP & manual story-unit partitioning, contact sheets & manifest.md
     ├── tagger.py           # Pre-flight filename validation & batched ExifTool metadata writer
     ├── annotated_gpx.py    # onX Backcountry annotated GPX & source GPX archiver
@@ -178,7 +184,13 @@ src/cairn_log/
 ### 3. Google Timeline JSON (Optional — For `cairn synth`)
 On Android: **Settings → Location → Location services → Timeline → Export Timeline data**. Save `Timeline.json` once at `shared/Timeline.json` (gitignored) so every trip can fuse it automatically (or pass `--timeline <path>` / `--no-timeline`). Use `--clip-to-photos [MIN]` or `--time-window HH:MM-HH:MM` to trim long travel days down to your park visit.
 
-### 4. Google Cloud OAuth (Optional — Only for `cairn excel` Google Sheets Upload)
+### 4. Govee Thermo-Hygrometer Telemetry (Optional — `cairn weather`, `units`, `excel`, `bundle`)
+Drop exported Govee `.zip` archives (`thermo_hygro_a.zip`, `thermo_hygro_b.zip`) into `shared/` and run `python cairn.py weather --merge-zips` to incrementally merge, normalize headers (`Timestamp`), and deduplicate them into `shared/thermo_hygro_a.csv` and `shared/thermo_hygro_b.csv`.
+* When present, `cairn units` automatically calibrates sensor offsets against quiet indoor home hours, classifies inside-tent vs. outside placement via deep-sleep absolute humidity (`ΔAH`), flags solar pack-lid spikes and brief camp pulses, and injects a compact `## Weather & Microclimate` block directly into each day's `manifest.md`.
+* `cairn excel` automatically adds a `Weather_Summary` tab (plus optional `--weather-hourly`), `cairn bundle --for-summary` includes a trip-wide weather table, and `cairn weather --chart --archive-slice` renders `output/weather_chart.png` and copies a compact trip + calibration CSV slice into `trips/<slug>/weather/` for self-contained NAS archival.
+* When no weather CSVs exist, all pipeline stages skip weather silently with zero warnings.
+
+### 5. Google Cloud OAuth (Optional — Only for `cairn excel` Google Sheets Upload)
 `cairn excel --local-only` requires zero credentials. To upload and convert `output/gpx_tracks.xlsx` into a live Google Sheet updated in place:
 1. Enable the **Google Drive API** in [Google Cloud Console](https://console.cloud.google.com/).
 2. Configure an External OAuth consent screen, create a **Desktop app** OAuth client ID, and save the JSON as `credentials/client_secret.json`.
