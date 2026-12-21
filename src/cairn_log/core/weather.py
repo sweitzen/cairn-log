@@ -4,10 +4,12 @@ cairn-log :: Core Weather & Microclimate Telemetry Engine
 
 Pure standard-library ingestion, timezone conversion, multi-day indoor
 calibration, Magnus-Tetens psychrometrics, deep-sleep inside/outside tent
-placement classification, Govee zip merging, and NAS slice archival.
+placement classification, SQLite telemetry storage (``shared/telemetry.sqlite``),
+and tall UTC CSV NAS slice archival.
 
-Designed to stay completely silent when no weather CSV files are present and
-gracefully degrade when only a single sensor is available.
+Designed to stay completely silent when no weather telemetry is present,
+preserve full backwards compatibility with legacy ``thermo_hygro_*.csv`` slices,
+and gracefully degrade when only a single sensor is available.
 """
 
 from __future__ import annotations
@@ -18,14 +20,32 @@ import math
 import statistics
 import zipfile
 from dataclasses import dataclass, field
-from datetime import date, datetime, time, timedelta, tzinfo
+from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
+from cairn_log.adapters.govee import (
+    identify_govee_columns,
+    infer_device_id_from_filename,
+    parse_govee_csv_file,
+    parse_govee_zip,
+)
 from cairn_log.config import CairnConfig, WeatherNightOverride, WeatherSensorConfig
 from cairn_log.core.gpx_io import load_gpx_file
+from cairn_log.core.telemetry_db import (
+    DeviceRecord,
+    IngestLogRecord,
+    TelemetryDB,
+    WeatherRow,
+    compute_file_sha256,
+    dt_to_utc_ms,
+    utc_ms_to_dt,
+    utc_ms_to_iso,
+)
 
 CANONICAL_CSV_HEADER = "Timestamp,Temperature_Fahrenheit,Relative_Humidity"
+TALL_WEATHER_CSV_HEADER = "Timestamp,Device,Temperature_Fahrenheit,Relative_Humidity"
+TALL_SLICE_FILENAME = "weather_samples.csv"
 
 
 # =============================================================================
@@ -45,11 +65,12 @@ class WeatherSample:
 
 @dataclass(frozen=True)
 class ResolvedSensorSource:
-    """A configured sensor matched to an existing CSV file on disk."""
+    """A thermo-hygrometer sensor matched to a trip CSV slice, SQLite DB, or legacy shared CSV."""
 
     config: WeatherSensorConfig
     path: Path
-    scope: str  # "trip" or "shared"
+    scope: str  # "trip" | "sqlite" | "shared"
+    format: str = "legacy_csv"  # "tall_csv" | "legacy_csv" | "sqlite"
 
 
 @dataclass(frozen=True)
@@ -179,7 +200,7 @@ class HourlyWeatherRow:
 
 @dataclass(frozen=True)
 class MergeResult:
-    """Result summary from merging a Govee ZIP archive into a continuous sensor CSV."""
+    """Result summary from ingesting a Govee ZIP/CSV source into SQLite (or legacy CSV)."""
 
     zip_path: Path
     target_csv: Path
@@ -192,6 +213,19 @@ class MergeResult:
     first_timestamp: str | None
     last_timestamp: str | None
     dry_run: bool
+    device_ids: tuple[str, ...] = ()
+    skipped_rows: int = 0
+    skipped_by_hash: bool = False
+
+    @property
+    def source_path(self) -> Path:
+        """Alias for ``zip_path`` (supports both ZIP and CSV ingestion)."""
+        return self.zip_path
+
+    @property
+    def target_path(self) -> Path:
+        """Alias for ``target_csv`` (points to ``telemetry.sqlite`` during DB ingest)."""
+        return self.target_csv
 
 
 @dataclass(frozen=True)
@@ -284,42 +318,155 @@ def _parse_timestamp_fast(ts_str: str) -> datetime | None:
 
 def _identify_csv_columns(header: list[str]) -> tuple[int, int, int]:
     """Locate ``(timestamp_idx, temp_f_idx, rh_idx)`` across clean or raw Govee headers."""
-    ts_idx: int | None = None
-    temp_idx: int | None = None
-    rh_idx: int | None = None
-    for idx, col in enumerate(header):
-        norm = col.replace("\ufeff", "").replace("\xa0", " ").strip().lower()
-        if ts_idx is None and ("timestamp" in norm or norm in ("time", "date", "datetime")):
-            ts_idx = idx
-        elif temp_idx is None and ("temp" in norm):
-            temp_idx = idx
-        elif rh_idx is None and ("humid" in norm or norm in ("rh", "rh%", "rh_pct")):
-            rh_idx = idx
-    if ts_idx is None or temp_idx is None or rh_idx is None:
-        if len(header) >= 3:
-            return 0, 1, 2
-        raise ValueError(f"Unrecognized thermo-hygrometer CSV header: {header!r}")
+    ts_idx, _dev_idx, temp_idx, rh_idx = identify_govee_columns(header)
     return ts_idx, temp_idx, rh_idx
 
 
+def _weather_row_to_sample(row: WeatherRow, trip_tz: tzinfo) -> WeatherSample:
+    """Convert a UTC ``WeatherRow`` into a trip-localized ``WeatherSample`` with psychrometrics."""
+    dt_local = utc_ms_to_dt(row.ts_ms, trip_tz)
+    dp_f, ah = calc_psychrometrics(row.temp_f, row.rh_pct)
+    return WeatherSample(
+        ts_local=dt_local,
+        temp_f=row.temp_f,
+        rh_pct=row.rh_pct,
+        dp_f=dp_f,
+        ah_g_m3=ah,
+    )
+
+
+def _discover_tall_csv_devices(csv_path: Path) -> list[str]:
+    """Scan a tall multi-device weather CSV and return distinct ``device_id`` values."""
+    devices: set[str] = set()
+    with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
+        reader = csv.reader(fh)
+        header = next(reader, None)
+        if not header:
+            return []
+        _ts_i, dev_i, _t_i, _rh_i = identify_govee_columns(header)
+        if dev_i is None:
+            return []
+        for row in reader:
+            if len(row) > dev_i:
+                d = row[dev_i].strip().lower()
+                if d:
+                    devices.add(d)
+    return sorted(devices)
+
+
+def _order_device_ids(cfg: CairnConfig, discovered_ids: set[str]) -> list[str]:
+    """Order ``discovered_ids`` with configured sensors first, then extra devices alphabetically."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for s in cfg.weather.sensors:
+        sid = s.id.lower()
+        if sid in discovered_ids and sid not in seen:
+            ordered.append(sid)
+            seen.add(sid)
+    for sid in sorted(discovered_ids):
+        if sid not in seen:
+            ordered.append(sid)
+            seen.add(sid)
+    return ordered
+
+
+def _sensor_config_for_device(
+    cfg: CairnConfig,
+    device_id: str,
+    db_devices: dict[str, DeviceRecord] | None = None,
+) -> WeatherSensorConfig:
+    """Build a ``WeatherSensorConfig`` for ``device_id`` using config, DB registry, or fallback."""
+    did = device_id.strip().lower()
+    for s in cfg.weather.sensors:
+        if s.id.lower() == did:
+            return s
+    if db_devices and did in db_devices:
+        name = db_devices[did].display_name
+    else:
+        name = f"Sensor {did.upper()}"
+    return WeatherSensorConfig(id=did, name=name, file=f"thermo_hygro_{did}.csv")
+
+
 # =============================================================================
-# Sensor File Resolution & Fast CSV Ingestion
+# Three-Tier Sensor Resolution & Loading (Trip Slice -> SQLite -> Legacy CSV)
 # =============================================================================
 
 def resolve_sensor_files(cfg: CairnConfig) -> list[ResolvedSensorSource]:
-    """Resolve existing sensor CSV files (trip-local ``weather/`` takes precedence over ``shared/``)."""
-    resolved: list[ResolvedSensorSource] = []
-    if not cfg.weather.enabled:
-        return resolved
+    """Resolve weather sensor sources with three-tier precedence.
 
+    Resolution order:
+      1. Trip-local tall UTC slice (``trips/<slug>/weather/weather_samples.csv``)
+         — authoritative self-contained NAS slice when present.
+      2. Trip-local legacy CSVs (``trips/<slug>/weather/thermo_hygro_*.csv``).
+      3. Unified SQLite store (``shared/telemetry.sqlite``, read-only, never created).
+      4. Legacy shared CSVs (``shared/thermo_hygro_*.csv``).
+    """
+    if not cfg.weather.enabled:
+        return []
+
+    # Tier 1a: authoritative trip-local tall UTC CSV slice
+    tall_p = cfg.paths.weather_dir / TALL_SLICE_FILENAME
+    if tall_p.is_file():
+        tall_devs = set(_discover_tall_csv_devices(tall_p))
+        if tall_devs:
+            db_devs: dict[str, DeviceRecord] = {}
+            if cfg.paths.telemetry_db.is_file():
+                with TelemetryDB(cfg.paths.telemetry_db, journal_mode=cfg.telemetry_db.journal_mode, create=False) as db:
+                    db_devs = {d.device_id.lower(): d for d in db.list_devices("weather")}
+            return [
+                ResolvedSensorSource(
+                    config=_sensor_config_for_device(cfg, did, db_devs),
+                    path=tall_p,
+                    scope="trip",
+                    format="tall_csv",
+                )
+                for did in _order_device_ids(cfg, tall_devs)
+            ]
+
+    resolved_by_id: dict[str, ResolvedSensorSource] = {}
+
+    # Tier 1b: trip-local legacy per-sensor CSVs (backwards compatibility)
     for sensor in cfg.weather.sensors:
         local_p = cfg.paths.weather_dir / sensor.file
-        shared_p = cfg.paths.shared_weather_dir / sensor.file
         if local_p.is_file():
-            resolved.append(ResolvedSensorSource(config=sensor, path=local_p, scope="trip"))
-        elif shared_p.is_file():
-            resolved.append(ResolvedSensorSource(config=sensor, path=shared_p, scope="shared"))
-    return resolved
+            resolved_by_id[sensor.id.lower()] = ResolvedSensorSource(
+                config=sensor,
+                path=local_p,
+                scope="trip",
+                format="legacy_csv",
+            )
+
+    # Tier 2: unified SQLite database (supports configured + arbitrary extra weather devices)
+    db_devs_map: dict[str, DeviceRecord] = {}
+    if cfg.paths.telemetry_db.is_file():
+        with TelemetryDB(cfg.paths.telemetry_db, journal_mode=cfg.telemetry_db.journal_mode, create=False) as db:
+            dev_summary = db.get_weather_device_summary()
+            if dev_summary:
+                db_devs_map = {d.device_id.lower(): d for d in db.list_devices("weather")}
+                for did in _order_device_ids(cfg, set(dev_summary.keys())):
+                    if did not in resolved_by_id:
+                        resolved_by_id[did] = ResolvedSensorSource(
+                            config=_sensor_config_for_device(cfg, did, db_devs_map),
+                            path=cfg.paths.telemetry_db,
+                            scope="sqlite",
+                            format="sqlite",
+                        )
+
+    # Tier 3: legacy shared per-sensor CSVs (backwards compatibility)
+    for sensor in cfg.weather.sensors:
+        sid = sensor.id.lower()
+        if sid not in resolved_by_id:
+            shared_p = cfg.paths.shared_weather_dir / sensor.file
+            if shared_p.is_file():
+                resolved_by_id[sid] = ResolvedSensorSource(
+                    config=sensor,
+                    path=shared_p,
+                    scope="shared",
+                    format="legacy_csv",
+                )
+
+    ordered_ids = _order_device_ids(cfg, set(resolved_by_id.keys()))
+    return [resolved_by_id[did] for did in ordered_ids]
 
 
 def load_sensor_csv(
@@ -328,80 +475,289 @@ def load_sensor_csv(
     trip_tz: tzinfo,
     start_local: datetime | None = None,
     end_local: datetime | None = None,
+    device_id: str | None = None,
 ) -> list[WeatherSample]:
-    """Read a Govee thermo-hygrometer CSV and convert timestamps to ``trip_tz``.
+    """Read a Govee thermo-hygrometer CSV (legacy or tall UTC) and convert timestamps to ``trip_tz``."""
+    start_ms = dt_to_utc_ms(start_local) if start_local is not None else None
+    end_ms = dt_to_utc_ms(end_local) if end_local is not None else None
+    parsed = parse_govee_csv_file(
+        csv_path,
+        device_id=device_id or infer_device_id_from_filename(csv_path),
+        export_tz=export_tz,
+        start_ms=start_ms,
+        end_ms=end_ms,
+    )
+    want_dev = device_id.strip().lower() if device_id else None
+    samples: list[WeatherSample] = []
+    for row in parsed.rows:
+        if want_dev is not None and row.device_id != want_dev:
+            continue
+        samples.append(_weather_row_to_sample(row, trip_tz))
+    return samples
 
-    Uses a fast string-level date pre-filter when ``start_local`` / ``end_local``
-    are supplied so multi-year 250k-row CSVs load in well under half a second.
-    """
-    min_date_str: str | None = None
-    max_date_str: str | None = None
-    if start_local is not None:
-        min_date_str = (start_local - timedelta(days=1)).strftime("%Y-%m-%d")
-    if end_local is not None:
-        max_date_str = (end_local + timedelta(days=1)).strftime("%Y-%m-%d")
 
-    by_ts: dict[datetime, WeatherSample] = {}
-    with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
-        reader = csv.reader(fh)
-        header = next(reader, None)
-        if not header:
-            return []
-        ts_idx, temp_idx, rh_idx = _identify_csv_columns(header)
-        need_len = max(ts_idx, temp_idx, rh_idx) + 1
+def _load_weather_rows_for_sources(
+    cfg: CairnConfig,
+    sources: Sequence[ResolvedSensorSource],
+    start_ms: int | None,
+    end_ms: int | None,
+) -> dict[str, list[WeatherRow]]:
+    """Load UTC ``WeatherRow``s for ``sources`` from SQLite, tall CSV, or legacy CSVs."""
+    rows_by_id: dict[str, list[WeatherRow]] = {s.config.id: [] for s in sources}
 
-        for row in reader:
-            if len(row) < need_len:
-                continue
-            raw_ts = row[ts_idx].strip()
-            if len(raw_ts) < 10:
-                continue
-            day_prefix = raw_ts[:10]
-            if min_date_str is not None and day_prefix < min_date_str:
-                continue
-            if max_date_str is not None and day_prefix > max_date_str:
-                continue
+    sqlite_ids = [s.config.id for s in sources if s.format == "sqlite"]
+    if sqlite_ids and cfg.paths.telemetry_db.is_file():
+        with TelemetryDB(cfg.paths.telemetry_db, journal_mode=cfg.telemetry_db.journal_mode, create=False) as db:
+            db_grouped = db.query_weather_samples(start_ms=start_ms, end_ms=end_ms, device_ids=sqlite_ids)
+        for sid in sqlite_ids:
+            rows_by_id[sid] = db_grouped.get(sid, [])
 
-            dt_naive = _parse_timestamp_fast(raw_ts)
-            if dt_naive is None:
-                continue
-            dt_local = dt_naive.replace(tzinfo=export_tz).astimezone(trip_tz)
-            if start_local is not None and dt_local < start_local:
-                continue
-            if end_local is not None and dt_local > end_local:
-                continue
-            try:
-                t_f = float(row[temp_idx])
-                rh = float(row[rh_idx])
-            except ValueError:
-                continue
-            dp_f, ah = calc_psychrometrics(t_f, rh)
-            by_ts[dt_local] = WeatherSample(
-                ts_local=dt_local,
-                temp_f=t_f,
-                rh_pct=rh,
-                dp_f=dp_f,
-                ah_g_m3=ah,
+    tall_paths: dict[Path, list[str]] = {}
+    for s in sources:
+        if s.format == "tall_csv":
+            tall_paths.setdefault(s.path, []).append(s.config.id)
+    for csv_p, sids in tall_paths.items():
+        parsed = parse_govee_csv_file(
+            csv_p,
+            device_id=None,
+            export_tz=cfg.weather.export_tz,
+            start_ms=start_ms,
+            end_ms=end_ms,
+        )
+        sid_set = set(sids)
+        for row in parsed.rows:
+            if row.device_id in sid_set:
+                rows_by_id[row.device_id].append(row)
+
+    for s in sources:
+        if s.format == "legacy_csv":
+            parsed = parse_govee_csv_file(
+                s.path,
+                device_id=s.config.id,
+                export_tz=cfg.weather.export_tz,
+                start_ms=start_ms,
+                end_ms=end_ms,
             )
+            rows_by_id[s.config.id] = list(parsed.rows)
 
-    return [by_ts[k] for k in sorted(by_ts)]
+    return rows_by_id
 
 
 # =============================================================================
-# Govee ZIP Merging & NAS Slice Archival
+# SQLite Ingestion, Legacy ZIP Merge & Tall UTC CSV NAS Slice Archival
 # =============================================================================
+
+def _resolve_ingest_device_id(cfg: CairnConfig, src_path: Path, explicit_device: str | None) -> str:
+    """Resolve the target ``device_id`` for a single-sensor Govee ZIP/CSV source."""
+    if explicit_device:
+        return explicit_device.strip().lower()
+    stem_low = src_path.stem.strip().lower()
+    for s in cfg.weather.sensors:
+        cfg_stem = Path(s.file).stem.strip().lower()
+        if stem_low == cfg_stem or stem_low.startswith(cfg_stem + "_"):
+            return s.id.lower()
+    return infer_device_id_from_filename(src_path)
+
+
+def _make_weather_device_record(cfg: CairnConfig, device_id: str, src_path: Path) -> DeviceRecord:
+    """Build a ``DeviceRecord`` for registering a weather sensor in ``telemetry.sqlite``."""
+    did = device_id.strip().lower()
+    for s in cfg.weather.sensors:
+        if s.id.lower() == did:
+            return DeviceRecord(
+                device_id=did,
+                display_name=s.name,
+                domain="weather",
+                vendor="govee",
+                model=None,
+                notes=f"Configured sensor ({s.file})",
+            )
+    return DeviceRecord(
+        device_id=did,
+        display_name=f"Sensor {did.upper()}",
+        domain="weather",
+        vendor="govee",
+        model=None,
+        notes=f"Auto-discovered from {src_path.name}",
+    )
+
+
+def ingest_weather_file_to_db(
+    cfg: CairnConfig,
+    source_path: Path,
+    device_id: str | None = None,
+    force: bool = False,
+    dry_run: bool = False,
+) -> MergeResult:
+    """Ingest one Govee ``.zip`` or ``.csv`` file into ``shared/telemetry.sqlite``.
+
+    Uses SHA-256 ``ingest_log`` deduplication so unchanged files are skipped
+    instantly unless ``force=True``. Never creates the SQLite file when
+    ``dry_run=True``.
+    """
+    if not source_path.is_file():
+        raise FileNotFoundError(f"Weather source file not found: {source_path.resolve()}")
+
+    db_path = cfg.paths.telemetry_db
+    sha256 = compute_file_sha256(source_path)
+
+    if not force and db_path.is_file():
+        with TelemetryDB(db_path, journal_mode=cfg.telemetry_db.journal_mode, create=False) as db:
+            prev = db.is_ingested(sha256)
+            if prev is not None:
+                return MergeResult(
+                    zip_path=source_path,
+                    target_csv=db_path,
+                    chunks_merged=0,
+                    existing_rows=prev.row_count,
+                    zip_rows=0,
+                    new_rows=0,
+                    duplicate_rows=prev.row_count,
+                    total_rows=prev.row_count,
+                    first_timestamp=utc_ms_to_iso(prev.min_ts_ms, omit_zero_ms=True) if prev.min_ts_ms is not None else None,
+                    last_timestamp=utc_ms_to_iso(prev.max_ts_ms, omit_zero_ms=True) if prev.max_ts_ms is not None else None,
+                    dry_run=dry_run,
+                    device_ids=(),
+                    skipped_rows=0,
+                    skipped_by_hash=True,
+                )
+
+    default_dev = _resolve_ingest_device_id(cfg, source_path, device_id)
+    ext = source_path.suffix.lower()
+    if ext == ".zip":
+        parsed = parse_govee_zip(source_path, device_id=default_dev, export_tz=cfg.weather.export_tz)
+        adapter_name = "govee_zip"
+    elif ext == ".csv":
+        parsed = parse_govee_csv_file(source_path, device_id=default_dev, export_tz=cfg.weather.export_tz)
+        adapter_name = "govee_csv"
+    else:
+        raise ValueError(f"Unsupported weather source extension {ext!r} (expected .zip or .csv): {source_path}")
+
+    first_iso = utc_ms_to_iso(parsed.min_ts_ms, omit_zero_ms=True) if parsed.min_ts_ms is not None else None
+    last_iso = utc_ms_to_iso(parsed.max_ts_ms, omit_zero_ms=True) if parsed.max_ts_ms is not None else None
+
+    if dry_run:
+        existing_cnt = 0
+        if db_path.is_file() and parsed.device_ids:
+            with TelemetryDB(db_path, journal_mode=cfg.telemetry_db.journal_mode, create=False) as db:
+                summary = db.get_weather_device_summary()
+                existing_cnt = sum(summary.get(d, (0, 0, 0))[0] for d in parsed.device_ids)
+        return MergeResult(
+            zip_path=source_path,
+            target_csv=db_path,
+            chunks_merged=parsed.chunks_parsed,
+            existing_rows=existing_cnt,
+            zip_rows=parsed.raw_rows,
+            new_rows=len(parsed.rows),
+            duplicate_rows=max(0, parsed.raw_rows - len(parsed.rows)),
+            total_rows=existing_cnt + len(parsed.rows),
+            first_timestamp=first_iso,
+            last_timestamp=last_iso,
+            dry_run=True,
+            device_ids=parsed.device_ids,
+            skipped_rows=parsed.skipped_rows,
+            skipped_by_hash=False,
+        )
+
+    with TelemetryDB(db_path, journal_mode=cfg.telemetry_db.journal_mode, create=True) as db:
+        for dev_id in parsed.device_ids:
+            db.register_device(_make_weather_device_record(cfg, dev_id, source_path))
+        new_rows, dup_rows, total_dev_rows = db.upsert_weather_samples(parsed.rows)
+        db.record_ingest(
+            IngestLogRecord(
+                file_sha256=sha256,
+                filename=source_path.name,
+                adapter=adapter_name,
+                ingested_ts_ms=dt_to_utc_ms(datetime.now(timezone.utc)),
+                row_count=len(parsed.rows),
+                min_ts_ms=parsed.min_ts_ms,
+                max_ts_ms=parsed.max_ts_ms,
+            )
+        )
+
+    return MergeResult(
+        zip_path=source_path,
+        target_csv=db_path,
+        chunks_merged=parsed.chunks_parsed,
+        existing_rows=max(0, total_dev_rows - new_rows),
+        zip_rows=parsed.raw_rows,
+        new_rows=new_rows,
+        duplicate_rows=dup_rows + max(0, parsed.raw_rows - len(parsed.rows)),
+        total_rows=total_dev_rows,
+        first_timestamp=first_iso,
+        last_timestamp=last_iso,
+        dry_run=False,
+        device_ids=parsed.device_ids,
+        skipped_rows=parsed.skipped_rows,
+        skipped_by_hash=False,
+    )
+
+
+def ingest_weather_sources(
+    cfg: CairnConfig,
+    source_paths: list[Path] | None = None,
+    device_id: str | None = None,
+    import_csvs: bool = False,
+    force: bool = False,
+    dry_run: bool = False,
+) -> list[MergeResult]:
+    """Ingest explicit ``--source``/``--zip`` files or auto-discovered ``shared/thermo_hygro_*.zip`` files into SQLite."""
+    results: list[MergeResult] = []
+    if source_paths:
+        if device_id is not None and len(source_paths) > 1:
+            raise ValueError("--device can only be used when ingesting a single file.")
+        for sp in source_paths:
+            results.append(
+                ingest_weather_file_to_db(cfg, sp, device_id=device_id, force=force, dry_run=dry_run)
+            )
+        return results
+
+    seen: set[Path] = set()
+    candidates: list[tuple[Path, str | None]] = []
+    search_dirs = [cfg.paths.shared_weather_dir]
+    if cfg.paths.weather_dir != cfg.paths.shared_weather_dir:
+        search_dirs.append(cfg.paths.weather_dir)
+
+    for s_dir in search_dirs:
+        if not s_dir.is_dir():
+            continue
+        # Configured sensors first
+        for sensor in cfg.weather.sensors:
+            stem = Path(sensor.file).stem
+            zp = s_dir / f"{stem}.zip"
+            if zp.is_file() and zp.resolve() not in seen:
+                seen.add(zp.resolve())
+                candidates.append((zp, sensor.id.lower()))
+        # Any additional arbitrary thermo_hygro_*.zip archives in the same folder
+        for zp in sorted(s_dir.glob("thermo_hygro_*.zip")):
+            if zp.is_file() and zp.resolve() not in seen:
+                seen.add(zp.resolve())
+                candidates.append((zp, None))
+        # Optional one-time migration of legacy shared/thermo_hygro_*.csv files
+        if import_csvs:
+            for sensor in cfg.weather.sensors:
+                cp = s_dir / sensor.file
+                if cp.is_file() and cp.resolve() not in seen:
+                    seen.add(cp.resolve())
+                    candidates.append((cp, sensor.id.lower()))
+            for cp in sorted(s_dir.glob("thermo_hygro_*.csv")):
+                if cp.is_file() and cp.resolve() not in seen:
+                    seen.add(cp.resolve())
+                    candidates.append((cp, None))
+
+    for sp, dev in candidates:
+        results.append(
+            ingest_weather_file_to_db(cfg, sp, device_id=dev, force=force, dry_run=dry_run)
+        )
+    return results
+
 
 def merge_sensor_zip_to_csv(
     zip_path: Path,
     target_csv: Path,
     dry_run: bool = False,
 ) -> MergeResult:
-    """Incrementally merge all CSV chunks in ``zip_path`` into ``target_csv``.
-
-    Strips UTF-8 BOMs and duplicate chunk headers, normalizes the header to
-    ``Timestamp,Temperature_Fahrenheit,Relative_Humidity``, sorts chronologically,
-    and deduplicates overlapping timestamps.
-    """
+    """Legacy helper: merge all CSV chunks in ``zip_path`` into a standalone ``target_csv``."""
     if not zip_path.is_file():
         raise FileNotFoundError(f"Weather ZIP archive not found: {zip_path.resolve()}")
 
@@ -484,33 +840,23 @@ def merge_configured_sensor_zips(
     zip_paths: list[Path] | None = None,
     target_csv: Path | None = None,
     dry_run: bool = False,
+    device_id: str | None = None,
+    import_csvs: bool = False,
+    force: bool = False,
 ) -> list[MergeResult]:
-    """Merge explicit ``--zip`` archives or auto-discovered ``shared/thermo_hygro_*.zip`` files."""
-    results: list[MergeResult] = []
-    if zip_paths:
-        if target_csv is not None and len(zip_paths) > 1:
+    """Ingest Govee ZIPs into ``shared/telemetry.sqlite`` (or into an explicit legacy ``target_csv``)."""
+    if target_csv is not None and zip_paths:
+        if len(zip_paths) > 1:
             raise ValueError("--target can only be used with a single --zip file.")
-        for zp in zip_paths:
-            dst = target_csv if target_csv is not None else zp.with_suffix(".csv")
-            results.append(merge_sensor_zip_to_csv(zp, dst, dry_run=dry_run))
-        return results
-
-    seen_zips: set[Path] = set()
-    search_dirs = [cfg.paths.shared_weather_dir]
-    if cfg.paths.weather_dir != cfg.paths.shared_weather_dir:
-        search_dirs.append(cfg.paths.weather_dir)
-
-    for s_dir in search_dirs:
-        if not s_dir.is_dir():
-            continue
-        for sensor in cfg.weather.sensors:
-            stem = Path(sensor.file).stem
-            zp = s_dir / f"{stem}.zip"
-            if zp.is_file() and zp.resolve() not in seen_zips:
-                seen_zips.add(zp.resolve())
-                dst = s_dir / sensor.file
-                results.append(merge_sensor_zip_to_csv(zp, dst, dry_run=dry_run))
-    return results
+        return [merge_sensor_zip_to_csv(zip_paths[0], target_csv, dry_run=dry_run)]
+    return ingest_weather_sources(
+        cfg,
+        source_paths=zip_paths,
+        device_id=device_id,
+        import_csvs=import_csvs,
+        force=force,
+        dry_run=dry_run,
+    )
 
 
 def archive_weather_slice(
@@ -518,48 +864,40 @@ def archive_weather_slice(
     report: TripWeatherReport,
     dry_run: bool = False,
 ) -> list[tuple[Path, int]]:
-    """Copy a compact trip + calibration CSV slice into ``trips/<slug>/weather/`` for NAS archival."""
-    dst_dir = cfg.paths.weather_dir
-    pad_start = (report.trip_start - timedelta(days=1)).astimezone(cfg.weather.export_tz).strftime("%Y-%m-%d")
-    pad_end = (report.trip_end + timedelta(days=1)).astimezone(cfg.weather.export_tz).strftime("%Y-%m-%d")
+    """Export a self-contained tall UTC CSV slice (trip + calibration windows) into ``trips/<slug>/weather/``."""
+    dst = cfg.paths.weather_dir / TALL_SLICE_FILENAME
+    trip_start_ms = dt_to_utc_ms(report.trip_start - timedelta(days=1))
+    trip_end_ms = dt_to_utc_ms(report.trip_end + timedelta(days=1))
 
-    cal_start: str | None = None
-    cal_end: str | None = None
+    cal_start_ms: int | None = None
+    cal_end_ms: int | None = None
     if report.calibration is not None:
-        cal_start = report.calibration.start_date
-        cal_end = report.calibration.end_date
+        c0 = datetime.strptime(report.calibration.start_date, "%Y-%m-%d").replace(tzinfo=cfg.trip.tz) - timedelta(days=1)
+        c1 = datetime.strptime(report.calibration.end_date, "%Y-%m-%d").replace(tzinfo=cfg.trip.tz) + timedelta(days=2)
+        cal_start_ms = dt_to_utc_ms(c0)
+        cal_end_ms = dt_to_utc_ms(c1)
 
-    written: list[tuple[Path, int]] = []
-    for src in report.sources:
-        dst = dst_dir / src.config.file
-        kept_lines: list[str] = []
-        with src.path.open("r", encoding="utf-8-sig", newline="") as fh:
-            reader = csv.reader(fh)
-            hdr = next(reader, None)
-            if not hdr:
-                continue
-            ts_i, t_i, rh_i = _identify_csv_columns(hdr)
-            need = max(ts_i, t_i, rh_i) + 1
-            for row in reader:
-                if len(row) < need:
-                    continue
-                ts_s = row[ts_i].strip()
-                if len(ts_s) < 10:
-                    continue
-                d_s = ts_s[:10]
-                in_trip = pad_start <= d_s <= pad_end
-                in_cal = cal_start is not None and cal_end is not None and (cal_start <= d_s <= cal_end)
-                if in_trip or in_cal:
-                    kept_lines.append(f"{ts_s},{row[t_i].strip()},{row[rh_i].strip()}")
+    query_start_ms = min(trip_start_ms, cal_start_ms) if cal_start_ms is not None else trip_start_ms
+    query_end_ms = max(trip_end_ms, cal_end_ms) if cal_end_ms is not None else trip_end_ms
 
-        if not dry_run and src.path.resolve() != dst.resolve():
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            with dst.open("w", encoding="utf-8", newline="\n") as out_fh:
-                out_fh.write(CANONICAL_CSV_HEADER + "\n")
-                for ln in kept_lines:
-                    out_fh.write(ln + "\n")
-        written.append((dst, len(kept_lines)))
-    return written
+    rows_by_id = _load_weather_rows_for_sources(cfg, report.sources, query_start_ms, query_end_ms)
+    kept_map: dict[tuple[int, str], WeatherRow] = {}
+    for rows in rows_by_id.values():
+        for r in rows:
+            in_trip = trip_start_ms <= r.ts_ms <= trip_end_ms
+            in_cal = cal_start_ms is not None and cal_end_ms is not None and (cal_start_ms <= r.ts_ms <= cal_end_ms)
+            if in_trip or in_cal:
+                kept_map[(r.ts_ms, r.device_id)] = r
+
+    sorted_rows = [kept_map[k] for k in sorted(kept_map.keys())]
+    if not dry_run:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with dst.open("w", encoding="utf-8", newline="\n") as out_fh:
+            out_fh.write(TALL_WEATHER_CSV_HEADER + "\n")
+            for r in sorted_rows:
+                out_fh.write(f"{utc_ms_to_iso(r.ts_ms, omit_zero_ms=True)},{r.device_id},{r.temp_f:.2f},{r.rh_pct:.2f}\n")
+
+    return [(dst, len(sorted_rows))]
 
 
 # =============================================================================
@@ -789,7 +1127,7 @@ def analyze_trip_weather(
     cfg: CairnConfig,
     gpx_tracks: list[dict[str, Any]] | None = None,
 ) -> TripWeatherReport | None:
-    """Analyze thermo-hygrometer CSV telemetry across a trip's GPX track windows.
+    """Analyze thermo-hygrometer telemetry (trip slice, SQLite DB, or legacy CSV) across a trip's GPX tracks.
 
     Returns ``None`` silently if weather is disabled, no sensor CSVs exist,
     no GPX tracks are available, or sensor CSVs contain zero rows in the trip span.
@@ -829,15 +1167,16 @@ def analyze_trip_weather(
         except ValueError:
             pass
 
-    all_samples: dict[str, list[WeatherSample]] = {}
-    for src in sources:
-        all_samples[src.config.id] = load_sensor_csv(
-            src.path,
-            export_tz=w_cfg.export_tz,
-            trip_tz=cfg.trip.tz,
-            start_local=load_start,
-            end_local=load_end,
-        )
+    raw_by_id = _load_weather_rows_for_sources(
+        cfg,
+        sources,
+        start_ms=dt_to_utc_ms(load_start),
+        end_ms=dt_to_utc_ms(load_end),
+    )
+    all_samples: dict[str, list[WeatherSample]] = {
+        src.config.id: [_weather_row_to_sample(r, cfg.trip.tz) for r in raw_by_id.get(src.config.id, [])]
+        for src in sources
+    }
 
     trip_samples: dict[str, list[WeatherSample]] = {}
     for src in sources:
@@ -1415,7 +1754,7 @@ def render_weather_log_markdown(report: TripWeatherReport) -> str:
     lines: list[str] = [
         f"# Weather & Microclimate Log — {report.trip_name}",
         "",
-        f"**Source:** Exact 1-minute thermo-hygrometer CSV telemetry aligned to trip GPX tracks (`{span_s}`).",
+        f"**Source:** Exact 1-minute thermo-hygrometer telemetry aligned to trip GPX tracks (`{span_s}`).",
         "",
         "## Sensor Setup & Calibration",
         "",

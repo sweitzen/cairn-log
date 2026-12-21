@@ -5,7 +5,7 @@ cairn-log :: Weather & Microclimate Pipeline Stage (`cairn weather`)
 Provides:
   - Standalone ``output/weather_log.md`` generation aligned to trip GPX tracks
   - Optional two-panel ``output/weather_chart.png`` Matplotlib visualization
-  - Incremental Govee ZIP merging (``--merge-zips``) into ``shared/thermo_hygro_*.csv``
+  - Idempotent Govee ZIP/CSV ingestion (``--ingest`` / ``--merge-zips``) into ``shared/telemetry.sqlite``
   - Self-contained NAS slice archival (``--archive-slice``) into ``trips/<slug>/weather/``
 """
 
@@ -20,6 +20,7 @@ from cairn_log.core.weather import (
     TripWeatherReport,
     analyze_trip_weather,
     archive_weather_slice,
+    ingest_weather_sources,
     merge_configured_sensor_zips,
     render_weather_log_markdown,
 )
@@ -215,23 +216,42 @@ def render_weather_chart(
 def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
     """Register ``weather`` subcommand arguments onto ``parser``."""
     parser.add_argument(
+        "--ingest",
         "--merge-zips",
+        dest="merge_zips",
         action="store_true",
-        help="Merge Govee .zip archives into continuous shared/thermo_hygro_*.csv files (deduplicated).",
+        help="Ingest Govee .zip (and optional --import-csv) files into shared/telemetry.sqlite (SHA-256 deduplicated).",
     )
     parser.add_argument(
+        "--source",
         "--zip",
         dest="zip_paths",
         type=Path,
         nargs="+",
         default=None,
-        help="Explicit .zip archive path(s) to merge when using --merge-zips.",
+        help="Explicit .zip or .csv path(s) to ingest when using --ingest / --merge-zips.",
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default=None,
+        help="Optional explicit device_id when ingesting a single --source / --zip file.",
+    )
+    parser.add_argument(
+        "--import-csv",
+        action="store_true",
+        help="Also auto-discover and import legacy shared/thermo_hygro_*.csv files into shared/telemetry.sqlite.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-ingest files even if their SHA-256 hash is already recorded in ingest_log.",
     )
     parser.add_argument(
         "--target",
         type=Path,
         default=None,
-        help="Explicit destination .csv path when merging a single --zip archive.",
+        help="Legacy option: explicit destination .csv path when merging a single --zip archive to CSV.",
     )
     parser.add_argument(
         "--chart",
@@ -295,22 +315,46 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
     print("=" * 96)
 
     if getattr(args, "merge_zips", False):
-        merged = merge_configured_sensor_zips(
-            cfg,
-            zip_paths=getattr(args, "zip_paths", None),
-            target_csv=getattr(args, "target", None),
-            dry_run=args.dry_run,
-        )
+        target_csv = getattr(args, "target", None)
+        zip_paths = getattr(args, "zip_paths", None)
+        device_id = getattr(args, "device", None)
+        import_csvs = bool(getattr(args, "import_csv", False))
+        force = bool(getattr(args, "force", False))
+
+        if target_csv is not None:
+            merged = merge_configured_sensor_zips(
+                cfg,
+                zip_paths=zip_paths,
+                target_csv=target_csv,
+                dry_run=args.dry_run,
+            )
+        else:
+            merged = ingest_weather_sources(
+                cfg,
+                source_paths=zip_paths,
+                device_id=device_id,
+                import_csvs=import_csvs,
+                force=force,
+                dry_run=args.dry_run,
+            )
+
         if not merged:
             print(f"No matching thermo_hygro_*.zip archives found in {cfg.paths.shared_weather_dir}.")
         else:
             for r in merged:
-                prefix = "[DRY-RUN]" if r.dry_run else "[OK]"
                 span = f"{r.first_timestamp} -> {r.last_timestamp}" if r.first_timestamp else "empty"
-                print(
-                    f"  {prefix} {r.zip_path.name} -> {r.target_csv} "
-                    f"({r.chunks_merged} chunk(s), +{r.new_rows:,} new, {r.duplicate_rows:,} dup -> {r.total_rows:,} total; {span})"
-                )
+                if r.skipped_by_hash:
+                    print(
+                        f"  [SKIP] {r.source_path.name} -> {r.target_path} "
+                        f"(already ingested; {r.total_rows:,} rows; {span}; pass --force to re-import)"
+                    )
+                else:
+                    prefix = "[DRY-RUN]" if r.dry_run else "[OK]"
+                    devs_s = f" [{','.join(r.device_ids)}]" if r.device_ids else ""
+                    print(
+                        f"  {prefix} {r.source_path.name}{devs_s} -> {r.target_path} "
+                        f"({r.chunks_merged} chunk(s), +{r.new_rows:,} new, {r.duplicate_rows:,} dup -> {r.total_rows:,} total; {span})"
+                    )
         if merge_only:
             return 0
 
@@ -318,7 +362,7 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
     if report is None:
         print(
             "No matching thermo-hygrometer CSV data found for this trip's GPX tracks "
-            f"(checked {cfg.paths.weather_dir} and {cfg.paths.shared_weather_dir})."
+            f"(checked {cfg.paths.weather_dir}, {cfg.paths.telemetry_db}, and {cfg.paths.shared_weather_dir})."
         )
         return 0
 

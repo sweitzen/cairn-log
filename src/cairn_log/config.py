@@ -50,6 +50,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "trips_dir": "trips",
         "shared_timeline_json": "shared/Timeline.json",
         "shared_weather_dir": "shared",
+        "telemetry_db": "shared/telemetry.sqlite",
         "gpx_dir": "data/gpx",
         "photos_dir": "data/photos",
         "descriptions_dir": "data/descriptions",
@@ -177,6 +178,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "gpx_gap_warn_min": 15.0,
         "max_outliers_per_track": 10,
     },
+    "telemetry_db": {
+        "journal_mode": "WAL",
+        "archive_slice_format": "csv",
+    },
     "weather": {
         "enabled": True,
         "export_timezone": "America/Chicago",
@@ -245,6 +250,7 @@ class PathsConfig:
     trips_dir: Path
     shared_timeline_json: Path | None
     shared_weather_dir: Path
+    telemetry_db: Path
     gpx_dir: Path
     photos_dir: Path
     descriptions_dir: Path
@@ -419,6 +425,14 @@ class AlignmentConfig:
 
 
 @dataclass(frozen=True)
+class TelemetryDbConfig:
+    """Unified SQLite telemetry database pragmas and archive-slice settings."""
+
+    journal_mode: str = "WAL"
+    archive_slice_format: str = "csv"
+
+
+@dataclass(frozen=True)
 class WeatherSensorConfig:
     """Configuration for one thermo-hygrometer CSV sensor."""
 
@@ -485,6 +499,7 @@ class CairnConfig:
     google_drive: GoogleDriveConfig
     tagging: TaggingConfig
     alignment: AlignmentConfig
+    telemetry_db: TelemetryDbConfig
     weather: WeatherConfig
 
 
@@ -808,6 +823,7 @@ def config_to_serializable_dict(cfg: CairnConfig) -> dict[str, Any]:
             "trips_dir": _p(cfg.paths.trips_dir),
             "shared_timeline_json": _p(cfg.paths.shared_timeline_json),
             "shared_weather_dir": _p(cfg.paths.shared_weather_dir),
+            "telemetry_db": _p(cfg.paths.telemetry_db),
             "gpx_dir": _p(cfg.paths.gpx_dir),
             "photos_dir": _p(cfg.paths.photos_dir),
             "descriptions_dir": _p(cfg.paths.descriptions_dir),
@@ -934,6 +950,10 @@ def config_to_serializable_dict(cfg: CairnConfig) -> dict[str, Any]:
             "outlier_threshold_ft": cfg.alignment.outlier_threshold_ft,
             "gpx_gap_warn_min": cfg.alignment.gpx_gap_warn_min,
             "max_outliers_per_track": cfg.alignment.max_outliers_per_track,
+        },
+        "telemetry_db": {
+            "journal_mode": cfg.telemetry_db.journal_mode,
+            "archive_slice_format": cfg.telemetry_db.archive_slice_format,
         },
         "weather": {
             "enabled": cfg.weather.enabled,
@@ -1078,6 +1098,7 @@ def load_config(
     trip_path_overrides = trip_overrides.get("paths") if isinstance(trip_overrides.get("paths"), dict) else {}
     shared_tl_path = _optional_path(p_sec.get("shared_timeline_json"))
     shared_weather_dir = Path(str(p_sec.get("shared_weather_dir") or "shared"))
+    telemetry_db_path = Path(str(p_sec.get("telemetry_db") or "shared/telemetry.sqlite"))
 
     if trip_root is not None:
         gpx_dir = _resolve_trip_relative_path(trip_path_overrides.get("gpx_dir"), trip_root, trip_root / "gpx")
@@ -1125,6 +1146,7 @@ def load_config(
         trips_dir=trips_dir,
         shared_timeline_json=shared_tl_path,
         shared_weather_dir=shared_weather_dir,
+        telemetry_db=telemetry_db_path,
         gpx_dir=gpx_dir,
         photos_dir=photos_dir,
         descriptions_dir=descriptions_dir,
@@ -1376,6 +1398,18 @@ def load_config(
         max_outliers_per_track=int(aln_sec["max_outliers_per_track"]),
     )
 
+    tdb_sec = merged.get("telemetry_db") if isinstance(merged.get("telemetry_db"), dict) else {}
+    tdb_jmode = str(tdb_sec.get("journal_mode") or "WAL").strip().upper()
+    if tdb_jmode not in {"WAL", "DELETE"}:
+        raise ValueError(f"telemetry_db.journal_mode must be WAL or DELETE (got {tdb_jmode!r}).")
+    tdb_slice_fmt = str(tdb_sec.get("archive_slice_format") or "csv").strip().lower()
+    if tdb_slice_fmt not in {"csv"}:
+        raise ValueError(f"telemetry_db.archive_slice_format must be 'csv' (got {tdb_slice_fmt!r}).")
+    telemetry_db_cfg = TelemetryDbConfig(
+        journal_mode=tdb_jmode,
+        archive_slice_format=tdb_slice_fmt,
+    )
+
     w_sec = merged["weather"]
     w_exp_fb = float(w_sec.get("export_timezone_fallback_offset_hours", -6.0))
     w_exp_name, w_exp_tz, _ = resolve_timezone(
@@ -1478,5 +1512,6 @@ def load_config(
         google_drive=drive_cfg,
         tagging=tagging_cfg,
         alignment=alignment_cfg,
+        telemetry_db=telemetry_db_cfg,
         weather=weather_cfg,
     )

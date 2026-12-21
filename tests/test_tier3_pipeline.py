@@ -181,13 +181,23 @@ class TestTier3Architecture(unittest.TestCase):
             self.assertEqual(undoc, [], f"{pf}: undocumented functions {undoc}")
 
             rel = pf.relative_to(REPO_ROOT).as_posix()
-            if "/core/" in rel or "/terrain/" in rel:
+            if "/core/" in rel or "/terrain/" in rel or "/adapters/" in rel:
                 for node in ast.walk(tree):
                     if isinstance(node, ast.ImportFrom) and node.module:
                         self.assertFalse(
                             "cairn_log.pipeline" in node.module,
                             f"Layer violation: {rel} imports {node.module}",
                         )
+                    if "/adapters/" in rel:
+                        if isinstance(node, ast.Import):
+                            for alias in node.names:
+                                self.assertNotEqual(
+                                    alias.name, "sqlite3", f"Layer violation: adapter {rel} imports sqlite3"
+                                )
+                        elif isinstance(node, ast.ImportFrom) and node.module:
+                            self.assertNotEqual(
+                                node.module, "sqlite3", f"Layer violation: adapter {rel} imports sqlite3"
+                            )
 
     def test_pretty_route_title_and_photo_sources_bugfix(self) -> None:
         """Verify unified pretty_route_title strips photo- prefix and photo_sources error message fix."""
@@ -927,26 +937,59 @@ class TestTier3EndToEndWorkflow(unittest.TestCase):
                         zout.writestr("chunk_01.csv", (govee_hdr + "".join(all_rows[:mid])).encode("utf-8"))
                         zout.writestr("chunk_02.csv", (govee_hdr + "".join(all_rows[mid - 5:])).encode("utf-8"))
 
-                # 3. `cairn weather --merge-zips` merges, normalizes header & deduplicates idempotently
-                self.assertEqual(cli_main(["weather", "--merge-zips"]), 0)
-                csv_a = shared_dir / "thermo_hygro_a.csv"
-                csv_b = shared_dir / "thermo_hygro_b.csv"
-                self.assertTrue(csv_a.is_file() and csv_b.is_file())
-                first_hdr = csv_a.read_text(encoding="utf-8").splitlines()[0]
-                self.assertEqual(first_hdr, "Timestamp,Temperature_Fahrenheit,Relative_Humidity")
-                line_count_1 = len(csv_a.read_text(encoding="utf-8").splitlines())
-                # Second merge run is 100% idempotent
-                self.assertEqual(cli_main(["weather", "--merge-zips"]), 0)
-                self.assertEqual(len(csv_a.read_text(encoding="utf-8").splitlines()), line_count_1)
+                # Verify silent absence did NOT create an empty telemetry.sqlite
+                db_path = shared_dir / "telemetry.sqlite"
+                self.assertFalse(db_path.exists())
 
-                # 4. `cairn weather --chart --archive-slice`
+                # 3. `cairn weather --merge-zips` (alias `--ingest`) ingests into shared/telemetry.sqlite idempotently
+                self.assertEqual(cli_main(["weather", "--merge-zips", "--dry-run"]), 0)
+                self.assertFalse(db_path.exists())  # dry-run never creates DB
+                self.assertEqual(cli_main(["weather", "--merge-zips"]), 0)
+                self.assertTrue(db_path.is_file())
+                from cairn_log.core.telemetry_db import TelemetryDB, read_telemetry_db_stats
+                stats_1 = read_telemetry_db_stats(db_path)
+                self.assertEqual(stats_1.schema_version, 1)
+                self.assertEqual(stats_1.weather_device_count, 2)
+                self.assertGreater(stats_1.weather_row_count, 10000)
+                self.assertEqual(stats_1.ingest_count, 2)
+
+                # Second merge run skips by SHA-256 hash cleanly and is 100% idempotent
+                self.assertEqual(cli_main(["weather", "--ingest"]), 0)
+                stats_2 = read_telemetry_db_stats(db_path)
+                self.assertEqual(stats_2.weather_row_count, stats_1.weather_row_count)
+
+                # `--force` re-ingests without duplicating rows
+                self.assertEqual(cli_main(["weather", "--ingest", "--force"]), 0)
+                stats_3 = read_telemetry_db_stats(db_path)
+                self.assertEqual(stats_3.weather_row_count, stats_1.weather_row_count)
+
+                # Capture SQLite report before archiving slice for exact parity comparison
+                rep_sqlite = analyze_trip_weather(load_config())
+                self.assertIsNotNone(rep_sqlite)
+                self.assertEqual(rep_sqlite.sources[0].scope, "sqlite")
+
+                # 4. `cairn weather --chart --archive-slice` writes tall UTC CSV slice
                 self.assertEqual(cli_main(["weather", "--chart", "--archive-slice"]), 0)
                 w_log = trip_dir / "output/weather_log.md"
                 w_chart = trip_dir / "output/weather_chart.png"
+                tall_slice = trip_dir / "weather/weather_samples.csv"
                 self.assertTrue(w_log.is_file())
                 self.assertTrue(w_chart.is_file() and w_chart.stat().st_size > 5000)
-                self.assertTrue((trip_dir / "weather/thermo_hygro_a.csv").is_file())
-                self.assertTrue((trip_dir / "weather/thermo_hygro_b.csv").is_file())
+                self.assertTrue(tall_slice.is_file())
+                slice_lines = tall_slice.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(slice_lines[0], "Timestamp,Device,Temperature_Fahrenheit,Relative_Humidity")
+                self.assertTrue(slice_lines[1].split(",")[0].endswith("Z"))
+
+                # Parity check: trip-local tall CSV slice yields identical calibration & night verdicts as SQLite
+                rep_slice = analyze_trip_weather(load_config())
+                self.assertIsNotNone(rep_slice)
+                self.assertEqual(rep_slice.sources[0].scope, "trip")
+                self.assertAlmostEqual(rep_slice.calibration.median_dt_f, rep_sqlite.calibration.median_dt_f, places=4)
+                self.assertAlmostEqual(rep_slice.calibration.median_drh_pct, rep_sqlite.calibration.median_drh_pct, places=4)
+                self.assertEqual(
+                    [n.role_code for n in rep_slice.nights],
+                    [n.role_code for n in rep_sqlite.nights],
+                )
 
                 log_txt = w_log.read_text(encoding="utf-8")
                 self.assertIn("A inside / B outside", log_txt)
@@ -996,15 +1039,118 @@ class TestTier3EndToEndWorkflow(unittest.TestCase):
                 self.assertIn("weather", snap)
                 self.assertEqual(snap["weather"]["export_timezone"], "America/Chicago")
 
-                # 9. Single-sensor graceful degradation
+                # 9. Legacy per-sensor CSV parity (backwards compatibility for archived trips without SQLite)
+                tall_slice.unlink()
+                (trip_dir / "weather/thermo_hygro_a.csv").write_text(govee_hdr + "".join(rows_a), encoding="utf-8")
+                (trip_dir / "weather/thermo_hygro_b.csv").write_text(govee_hdr + "".join(rows_b), encoding="utf-8")
+                rep_legacy = analyze_trip_weather(load_config())
+                self.assertIsNotNone(rep_legacy)
+                self.assertEqual(rep_legacy.sources[0].format, "legacy_csv")
+                self.assertAlmostEqual(rep_legacy.calibration.median_dt_f, rep_sqlite.calibration.median_dt_f, places=4)
+                self.assertAlmostEqual(rep_legacy.calibration.median_drh_pct, rep_sqlite.calibration.median_drh_pct, places=4)
+                self.assertEqual(
+                    [n.role_code for n in rep_legacy.nights],
+                    [n.role_code for n in rep_sqlite.nights],
+                )
+
+                # 10. Single-sensor graceful degradation (both SQLite & trip-local)
                 (trip_dir / "weather/thermo_hygro_b.csv").unlink()
-                csv_b.unlink()
+                with TelemetryDB(db_path, create=False) as db_edit:
+                    with db_edit._require_conn():
+                        db_edit._require_conn().execute("DELETE FROM weather_samples WHERE device_id = 'b'")
                 cfg_single = load_config()
                 rep_single = analyze_trip_weather(cfg_single)
                 self.assertIsNotNone(rep_single)
                 self.assertFalse(rep_single.is_dual_sensor)
                 self.assertEqual(len(rep_single.sources), 1)
                 self.assertEqual(rep_single.nights[0].role_code, "single_sensor")
+            finally:
+                os.chdir(orig_cwd)
+
+
+    def test_telemetry_db_schema_v1_dst_fold_and_arbitrary_devices(self) -> None:
+        """Verify Schema v1 tables/views, 3+ arbitrary Govee devices, --import-csv, and DST fall-back fold."""
+        import sqlite3
+        import zipfile as zf_mod
+        from zoneinfo import ZoneInfo
+        from cairn_log.adapters.govee import parse_govee_csv_file
+        from cairn_log.cli import main as cli_main
+        from cairn_log.core.telemetry_db import TelemetryDB, read_telemetry_db_stats
+
+        orig_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+
+            # 1. DST fall-back fold handling in America/Chicago (2026-11-01 01:00-01:59 repeats)
+            dst_csv = t / "dst_fallback.csv"
+            dst_csv.write_text(
+                "Timestamp,Temperature_Fahrenheit,Relative_Humidity\n"
+                "2026-11-01 00:59:00,68.0,50.0\n"
+                "2026-11-01 01:00:00,68.1,50.0\n"
+                "2026-11-01 01:59:00,68.2,50.0\n"
+                "2026-11-01 01:00:00,68.3,50.0\n"
+                "2026-11-01 01:59:00,68.4,50.0\n"
+                "2026-11-01 02:00:00,68.5,50.0\n",
+                encoding="utf-8",
+            )
+            parsed_dst = parse_govee_csv_file(dst_csv, device_id="a", export_tz=ZoneInfo("America/Chicago"))
+            # Both 01:00 and both 01:59 must map to DISTINCT UTC timestamps (6 rows total, strictly increasing!)
+            self.assertEqual(len(parsed_dst.rows), 6)
+            ts_list = [r.ts_ms for r in parsed_dst.rows]
+            self.assertEqual(ts_list, sorted(set(ts_list)))
+            # Gap between first 01:00 (CDT, UTC-5) and second 01:00 (CST, UTC-6) is exactly 3600s
+            self.assertEqual(parsed_dst.rows[3].ts_ms - parsed_dst.rows[1].ts_ms, 3_600_000)
+
+            # 2. Schema v1 verification + arbitrary 3rd sensor + --import-csv migration
+            ws = t / "ws_phase1"
+            ws.mkdir()
+            shutil.copy2(REPO_ROOT / "config.yml", ws / "config.yml")
+            shared = ws / "shared"
+            shared.mkdir()
+
+            # Drop an unconfigured 3rd Govee archive (thermo_hygro_c.zip) and a legacy CSV (thermo_hygro_d.csv)
+            hdr = "Timestamp,Temperature_Fahrenheit,Relative_Humidity\n"
+            with zf_mod.ZipFile(shared / "thermo_hygro_c.zip", "w") as zout:
+                zout.writestr("c.csv", (hdr + "2026-11-22 10:00:00,52.0,40.0\n2026-11-22 10:01:00,52.5,41.0\n").encode("utf-8"))
+            (shared / "thermo_hygro_d.csv").write_text(
+                hdr + "2026-11-22 10:00:00,53.0,39.0\n2026-11-22 10:01:00,53.5,39.5\n",
+                encoding="utf-8",
+            )
+
+            try:
+                os.chdir(ws)
+                self.assertEqual(cli_main(["weather", "--ingest", "--import-csv"]), 0)
+                db_p = shared / "telemetry.sqlite"
+                stats = read_telemetry_db_stats(db_p)
+                self.assertTrue(stats.exists)
+                self.assertEqual(stats.schema_version, 1)
+                self.assertEqual(stats.weather_device_count, 2)  # c and d!
+                self.assertEqual(stats.weather_row_count, 4)
+
+                # Verify all Fenix-9-shaped tables & inspection views exist in Schema v1
+                conn = sqlite3.connect(str(db_p))
+                objs = {
+                    (row[0], row[1])
+                    for row in conn.execute("SELECT type, name FROM sqlite_master WHERE type IN ('table', 'view')")
+                }
+                for tbl in (
+                    "devices",
+                    "ingest_log",
+                    "weather_samples",
+                    "bio_steps",
+                    "bio_samples",
+                    "bio_sleep",
+                    "bio_activities",
+                    "bio_activity_records",
+                    "bio_daily",
+                ):
+                    self.assertIn(("table", tbl), objs)
+                for vw in ("v_weather_samples", "v_bio_steps", "v_bio_samples", "v_bio_sleep"):
+                    self.assertIn(("view", vw), objs)
+                v_rows = conn.execute("SELECT ts_utc, device_id, temp_f FROM v_weather_samples ORDER BY ts_ms, device_id").fetchall()
+                self.assertEqual(len(v_rows), 4)
+                self.assertTrue(v_rows[0][0].endswith("Z"))
+                conn.close()
             finally:
                 os.chdir(orig_cwd)
 

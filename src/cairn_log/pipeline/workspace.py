@@ -20,6 +20,7 @@ from typing import Any
 from cairn_log.config import CairnConfig, load_config
 from cairn_log.core.descriptions import discover_description_files, parse_description_file
 from cairn_log.core.field_notes import FIELD_NOTES_TEMPLATE, load_field_notes
+from cairn_log.core.telemetry_db import read_telemetry_db_stats
 from cairn_log.core.weather import analyze_trip_weather, resolve_sensor_files
 from cairn_log.core.summaries import (
     discover_day_summary_files,
@@ -270,9 +271,36 @@ def run_status(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
     else:
         print("  Field notes  : <none> (optional)")
 
+    tdb_stats = read_telemetry_db_stats(cfg.paths.telemetry_db)
+    if tdb_stats.exists:
+        tdb_parts: list[str] = []
+        if tdb_stats.weather_row_count:
+            tdb_parts.append(f"weather: {tdb_stats.weather_device_count} dev, {tdb_stats.weather_row_count:,} rows")
+        bio_total = (
+            tdb_stats.bio_step_rows
+            + tdb_stats.bio_sample_rows
+            + tdb_stats.bio_sleep_rows
+            + tdb_stats.bio_activity_rows
+            + tdb_stats.bio_daily_rows
+        )
+        if bio_total:
+            tdb_parts.append(f"biometrics: {tdb_stats.bio_source_count} src, {tdb_stats.bio_step_rows:,} step intervals")
+        detail_s = " | ".join(tdb_parts) if tdb_parts else "empty"
+        print(
+            f"  Telemetry DB : {tdb_stats.path} ({_format_bytes(tdb_stats.size_bytes)}, "
+            f"v{tdb_stats.schema_version} {tdb_stats.journal_mode} | {detail_s})"
+        )
+    else:
+        print(f"  Telemetry DB : <none> (optional; checked {cfg.paths.telemetry_db})")
+
     w_sources = resolve_sensor_files(cfg)
     if w_sources:
-        w_bits = [f"{s.config.id.upper()}={s.path.name} ({s.scope})" for s in w_sources]
+        w_bits = [
+            f"{s.config.id.upper()} ({s.scope})"
+            if s.scope == "sqlite"
+            else f"{s.config.id.upper()}={s.path.name} ({s.scope})"
+            for s in w_sources
+        ]
         w_log_p = cfg.paths.output_dir / "weather_log.md"
         w_chart_p = cfg.paths.output_dir / "weather_chart.png"
         art_bits = []

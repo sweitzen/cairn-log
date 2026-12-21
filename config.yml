@@ -50,10 +50,11 @@ paths:
   # path (including archived trips on a NAS drive).
   trips_dir: "trips"
 
-  # Shared multi-year Google Timeline JSON & thermo-hygrometer CSVs (optional, gitignored).
-  # Trip folders can also override with their own `Timeline.json` or `weather/` subfolder.
+  # Shared multi-year Google Timeline JSON, unified SQLite telemetry store & raw drop-ins (optional, gitignored).
+  # Trip folders can also override with their own `Timeline.json` or `weather/` CSV archive slice.
   shared_timeline_json: "shared/Timeline.json"
   shared_weather_dir: "shared"
+  telemetry_db: "shared/telemetry.sqlite"
 
   # Legacy single-trip fallback paths (used ONLY when no trip workspace is active)
   gpx_dir: "data/gpx"
@@ -242,6 +243,13 @@ alignment:
   outlier_threshold_ft: 100.0
   gpx_gap_warn_min: 15.0
   max_outliers_per_track: 10
+
+# -----------------------------------------------------------------------------
+# Unified SQLite Telemetry Database (`shared/telemetry.sqlite`)
+# -----------------------------------------------------------------------------
+telemetry_db:
+  journal_mode: "WAL"                    # WAL (fast local SSD) | DELETE (use if shared/ is cloud-synced or SMB)
+  archive_slice_format: "csv"            # Always writes human-readable tall UTC CSV slices into trips/<slug>/
 
 # -----------------------------------------------------------------------------
 # Weather & Microclimate Telemetry (`cairn weather`, `units`, `excel`, `bundle`)

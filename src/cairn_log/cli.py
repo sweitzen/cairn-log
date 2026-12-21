@@ -97,7 +97,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  2. cairn synth --all           (Optional) Synthesize GPX from photos + Google Timeline\n"
             "  3. cairn check                 Verify EXIF timestamp/GPS alignment against GPX tracks\n"
             "  4. cairn excel                 Convert GPX tracks to Excel & optional Google Sheet\n"
-            "     cairn weather               (Optional) Analyze thermo-hygrometer CSVs, charts & ZIP merges\n"
+            "     cairn weather               (Optional) Ingest Govee ZIPs into SQLite & analyze microclimate\n"
             "  5. cairn units --all           Partition into story units, manifest.md & contact sheets\n"
             "  6. cairn sync-splits           (Optional) Lock manual output/ folder splits into trip.yml\n"
             "  7. cairn tag --all --verify    Validate descriptions & embed ExifTool metadata\n"
@@ -157,7 +157,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_weather = sub.add_parser(
         "weather",
         parents=[global_parent],
-        help="Analyze thermo-hygrometer CSVs (weather_log.md, charts, NAS slice) or merge Govee ZIPs.",
+        help="Analyze thermo-hygrometer telemetry (weather_log.md, charts, NAS slice) or ingest Govee ZIPs into SQLite.",
     )
     weather_log.add_cli_arguments(p_weather)
     p_weather.set_defaults(handler=weather_log.run)
