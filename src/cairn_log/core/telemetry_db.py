@@ -102,6 +102,88 @@ class WeatherRow:
 
 
 @dataclass(frozen=True)
+class BioStepRow:
+    """One variable-length step interval in ``bio_steps`` (UTC epoch ms, no distance_m)."""
+
+    start_ms: int
+    end_ms: int
+    source: str
+    steps: int
+
+
+@dataclass(frozen=True)
+class BioSampleRow:
+    """One point-in-time biometric observation in the tall ``bio_samples`` table."""
+
+    metric: str
+    ts_ms: int
+    source: str
+    value: float
+    quality: int | None = None
+
+
+@dataclass(frozen=True)
+class BioSleepRow:
+    """One sleep stage interval in ``bio_sleep`` (UTC epoch ms)."""
+
+    start_ms: int
+    end_ms: int
+    source: str
+    stage: str  # 'awake' | 'light' | 'deep' | 'rem' | 'nap' | 'unknown'
+
+
+@dataclass(frozen=True)
+class BioActivityRow:
+    """One recorded workout/hike session header in ``bio_activities``."""
+
+    activity_id: str
+    source: str
+    start_ms: int
+    end_ms: int
+    sport: str
+    sub_sport: str | None = None
+    pack_weight_kg: float | None = None
+    active_kcal: int | None = None
+    avg_hr_bpm: float | None = None
+    max_hr_bpm: int | None = None
+    avg_cadence_spm: float | None = None
+    ascent_m: float | None = None
+    descent_m: float | None = None
+    gpx_exported: str | None = None
+
+
+@dataclass(frozen=True)
+class BioActivityRecordRow:
+    """One 1 Hz physiological trail sample in ``bio_activity_records``."""
+
+    activity_id: str
+    ts_ms: int
+    hr_bpm: int | None = None
+    cadence_spm: float | None = None
+    baro_ele_m: float | None = None
+    temp_c: float | None = None
+    stamina_pct: int | None = None
+    power_w: int | None = None
+
+
+@dataclass(frozen=True)
+class BioDailyRow:
+    """One daily/nightly wellness rollup in ``bio_daily``."""
+
+    date_local: str
+    source: str
+    resting_hr: int | None = None
+    hrv_avg_ms: float | None = None
+    sleep_score: int | None = None
+    bb_min: int | None = None
+    bb_max: int | None = None
+    readiness: int | None = None
+    vo2_max: float | None = None
+    active_kcal: int | None = None
+    bmr_kcal: int | None = None
+
+
+@dataclass(frozen=True)
 class TelemetryDbStats:
     """Lightweight read-only inventory snapshot of ``shared/telemetry.sqlite``."""
 
@@ -544,6 +626,306 @@ class TelemetryDB:
             "FROM weather_samples GROUP BY device_id ORDER BY device_id ASC"
         ).fetchall()
         return {str(d): (int(cnt), int(mn), int(mx)) for d, cnt, mn, mx in rows if cnt}
+
+    # -------------------------------------------------------------------------
+    # Biometrics Tables (Steps, Samples, Sleep, Activities, Daily)
+    # -------------------------------------------------------------------------
+
+    def upsert_bio_steps(self, rows: Sequence[BioStepRow]) -> tuple[int, int, int]:
+        """Batch-upsert ``bio_steps`` in a single transaction.
+
+        Returns ``(new_rows, duplicate_rows, total_source_rows)``.
+        """
+        conn = self._require_conn()
+        if not rows:
+            return 0, 0, 0
+        sources = sorted({r.source for r in rows})
+        placeholders = ",".join("?" for _ in sources)
+        params = [(r.start_ms, r.end_ms, r.source, r.steps) for r in rows]
+        with conn:
+            before = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM bio_steps WHERE source IN ({placeholders})",
+                    sources,
+                ).fetchone()[0]
+            )
+            conn.executemany(
+                "INSERT OR REPLACE INTO bio_steps (start_ms, end_ms, source, steps) VALUES (?, ?, ?, ?)",
+                params,
+            )
+            after = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM bio_steps WHERE source IN ({placeholders})",
+                    sources,
+                ).fetchone()[0]
+            )
+        new_rows = max(0, after - before)
+        dup_rows = max(0, len(rows) - new_rows)
+        return new_rows, dup_rows, after
+
+    def query_bio_steps(
+        self,
+        start_ms: int | None = None,
+        end_ms: int | None = None,
+        sources: Sequence[str] | None = None,
+    ) -> list[BioStepRow]:
+        """Query ``bio_steps`` intervals overlapping ``[start_ms, end_ms]``."""
+        if self._conn is None:
+            return []
+        clauses: list[str] = []
+        args: list[object] = []
+        if start_ms is not None:
+            clauses.append("end_ms >= ?")
+            args.append(int(start_ms))
+        if end_ms is not None:
+            clauses.append("start_ms <= ?")
+            args.append(int(end_ms))
+        if sources:
+            placeholders = ",".join("?" for _ in sources)
+            clauses.append(f"source IN ({placeholders})")
+            args.extend(sources)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = (
+            f"SELECT start_ms, end_ms, source, steps FROM bio_steps "
+            f"{where_sql} ORDER BY start_ms ASC, end_ms ASC, source ASC"
+        )
+        return [
+            BioStepRow(start_ms=int(s), end_ms=int(e), source=str(src), steps=int(st))
+            for s, e, src, st in self._conn.execute(sql, args)
+        ]
+
+    def upsert_bio_samples(self, rows: Sequence[BioSampleRow]) -> tuple[int, int, int]:
+        """Batch-upsert point-in-time rows into ``bio_samples`` in a single transaction."""
+        conn = self._require_conn()
+        if not rows:
+            return 0, 0, 0
+        metrics = sorted({r.metric for r in rows})
+        placeholders = ",".join("?" for _ in metrics)
+        params = [(r.metric, r.ts_ms, r.source, r.value, r.quality) for r in rows]
+        with conn:
+            before = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM bio_samples WHERE metric IN ({placeholders})",
+                    metrics,
+                ).fetchone()[0]
+            )
+            conn.executemany(
+                "INSERT OR REPLACE INTO bio_samples (metric, ts_ms, source, value, quality) VALUES (?, ?, ?, ?, ?)",
+                params,
+            )
+            after = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM bio_samples WHERE metric IN ({placeholders})",
+                    metrics,
+                ).fetchone()[0]
+            )
+        new_rows = max(0, after - before)
+        dup_rows = max(0, len(rows) - new_rows)
+        return new_rows, dup_rows, after
+
+    def query_bio_samples(
+        self,
+        start_ms: int | None = None,
+        end_ms: int | None = None,
+        metrics: Sequence[str] | None = None,
+        sources: Sequence[str] | None = None,
+    ) -> list[BioSampleRow]:
+        """Query ``bio_samples`` over an optional UTC ms window, metrics, and sources."""
+        if self._conn is None:
+            return []
+        clauses: list[str] = []
+        args: list[object] = []
+        if start_ms is not None:
+            clauses.append("ts_ms >= ?")
+            args.append(int(start_ms))
+        if end_ms is not None:
+            clauses.append("ts_ms <= ?")
+            args.append(int(end_ms))
+        if metrics:
+            placeholders = ",".join("?" for _ in metrics)
+            clauses.append(f"metric IN ({placeholders})")
+            args.extend(metrics)
+        if sources:
+            placeholders = ",".join("?" for _ in sources)
+            clauses.append(f"source IN ({placeholders})")
+            args.extend(sources)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = (
+            f"SELECT metric, ts_ms, source, value, quality FROM bio_samples "
+            f"{where_sql} ORDER BY ts_ms ASC, metric ASC, source ASC"
+        )
+        return [
+            BioSampleRow(
+                metric=str(m),
+                ts_ms=int(ts),
+                source=str(src),
+                value=float(val),
+                quality=int(q) if q is not None else None,
+            )
+            for m, ts, src, val, q in self._conn.execute(sql, args)
+        ]
+
+    def upsert_bio_sleep(self, rows: Sequence[BioSleepRow]) -> tuple[int, int, int]:
+        """Batch-upsert sleep stage intervals into ``bio_sleep`` in a single transaction."""
+        conn = self._require_conn()
+        if not rows:
+            return 0, 0, 0
+        sources = sorted({r.source for r in rows})
+        placeholders = ",".join("?" for _ in sources)
+        params = [(r.start_ms, r.end_ms, r.source, r.stage) for r in rows]
+        with conn:
+            before = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM bio_sleep WHERE source IN ({placeholders})",
+                    sources,
+                ).fetchone()[0]
+            )
+            conn.executemany(
+                "INSERT OR REPLACE INTO bio_sleep (start_ms, end_ms, source, stage) VALUES (?, ?, ?, ?)",
+                params,
+            )
+            after = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM bio_sleep WHERE source IN ({placeholders})",
+                    sources,
+                ).fetchone()[0]
+            )
+        new_rows = max(0, after - before)
+        dup_rows = max(0, len(rows) - new_rows)
+        return new_rows, dup_rows, after
+
+    def query_bio_sleep(
+        self,
+        start_ms: int | None = None,
+        end_ms: int | None = None,
+        sources: Sequence[str] | None = None,
+    ) -> list[BioSleepRow]:
+        """Query ``bio_sleep`` intervals overlapping ``[start_ms, end_ms]``."""
+        if self._conn is None:
+            return []
+        clauses: list[str] = []
+        args: list[object] = []
+        if start_ms is not None:
+            clauses.append("end_ms >= ?")
+            args.append(int(start_ms))
+        if end_ms is not None:
+            clauses.append("start_ms <= ?")
+            args.append(int(end_ms))
+        if sources:
+            placeholders = ",".join("?" for _ in sources)
+            clauses.append(f"source IN ({placeholders})")
+            args.extend(sources)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = (
+            f"SELECT start_ms, end_ms, source, stage FROM bio_sleep "
+            f"{where_sql} ORDER BY start_ms ASC, end_ms ASC, source ASC"
+        )
+        return [
+            BioSleepRow(start_ms=int(s), end_ms=int(e), source=str(src), stage=str(stg))
+            for s, e, src, stg in self._conn.execute(sql, args)
+        ]
+
+    def upsert_bio_activities(self, rows: Sequence[BioActivityRow]) -> int:
+        """Batch-upsert ``bio_activities`` session headers and return rows processed."""
+        conn = self._require_conn()
+        if not rows:
+            return 0
+        params = [
+            (
+                r.activity_id, r.source, r.start_ms, r.end_ms, r.sport, r.sub_sport,
+                r.pack_weight_kg, r.active_kcal, r.avg_hr_bpm, r.max_hr_bpm,
+                r.avg_cadence_spm, r.ascent_m, r.descent_m, r.gpx_exported,
+            )
+            for r in rows
+        ]
+        with conn:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO bio_activities (
+                    activity_id, source, start_ms, end_ms, sport, sub_sport,
+                    pack_weight_kg, active_kcal, avg_hr_bpm, max_hr_bpm,
+                    avg_cadence_spm, ascent_m, descent_m, gpx_exported
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                params,
+            )
+        return len(rows)
+
+    def upsert_bio_activity_records(self, rows: Sequence[BioActivityRecordRow]) -> int:
+        """Batch-upsert 1 Hz physiological records into ``bio_activity_records``."""
+        conn = self._require_conn()
+        if not rows:
+            return 0
+        params = [
+            (r.activity_id, r.ts_ms, r.hr_bpm, r.cadence_spm, r.baro_ele_m, r.temp_c, r.stamina_pct, r.power_w)
+            for r in rows
+        ]
+        with conn:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO bio_activity_records (
+                    activity_id, ts_ms, hr_bpm, cadence_spm, baro_ele_m, temp_c, stamina_pct, power_w
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                params,
+            )
+        return len(rows)
+
+    def upsert_bio_daily(self, rows: Sequence[BioDailyRow]) -> int:
+        """Batch-upsert daily/nightly rollups into ``bio_daily``."""
+        conn = self._require_conn()
+        if not rows:
+            return 0
+        params = [
+            (
+                r.date_local, r.source, r.resting_hr, r.hrv_avg_ms, r.sleep_score,
+                r.bb_min, r.bb_max, r.readiness, r.vo2_max, r.active_kcal, r.bmr_kcal,
+            )
+            for r in rows
+        ]
+        with conn:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO bio_daily (
+                    date_local, source, resting_hr, hrv_avg_ms, sleep_score,
+                    bb_min, bb_max, readiness, vo2_max, active_kcal, bmr_kcal
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                params,
+            )
+        return len(rows)
+
+    def get_bio_source_summary(self) -> dict[str, tuple[int, int, int, int | None, int | None]]:
+        """Return ``{source: (step_rows, sample_rows, sleep_rows, min_ts_ms, max_ts_ms)}``."""
+        if self._conn is None:
+            return {}
+        summary: dict[str, list[int | None]] = {}
+
+        def _upd(src: str, idx: int, cnt: int, mn: int | None, mx: int | None) -> None:
+            rec = summary.setdefault(src, [0, 0, 0, None, None])
+            rec[idx] = int(cnt)
+            if mn is not None and (rec[3] is None or mn < rec[3]):
+                rec[3] = int(mn)
+            if mx is not None and (rec[4] is None or mx > rec[4]):
+                rec[4] = int(mx)
+
+        for src, cnt, mn, mx in self._conn.execute(
+            "SELECT source, COUNT(*), MIN(start_ms), MAX(end_ms) FROM bio_steps GROUP BY source"
+        ):
+            _upd(str(src), 0, int(cnt), mn, mx)
+        for src, cnt, mn, mx in self._conn.execute(
+            "SELECT source, COUNT(*), MIN(ts_ms), MAX(ts_ms) FROM bio_samples GROUP BY source"
+        ):
+            _upd(str(src), 1, int(cnt), mn, mx)
+        for src, cnt, mn, mx in self._conn.execute(
+            "SELECT source, COUNT(*), MIN(start_ms), MAX(end_ms) FROM bio_sleep GROUP BY source"
+        ):
+            _upd(str(src), 2, int(cnt), mn, mx)
+
+        return {
+            src: (int(v[0] or 0), int(v[1] or 0), int(v[2] or 0), v[3], v[4])
+            for src, v in sorted(summary.items())
+        }
 
     # -------------------------------------------------------------------------
     # Database Inventory / Diagnostics

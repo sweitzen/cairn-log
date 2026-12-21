@@ -21,6 +21,7 @@ from cairn_log.config import CairnConfig, load_config
 from cairn_log.core.descriptions import discover_description_files, parse_description_file
 from cairn_log.core.field_notes import FIELD_NOTES_TEMPLATE, load_field_notes
 from cairn_log.core.telemetry_db import read_telemetry_db_stats
+from cairn_log.core.biometrics import analyze_trip_biometrics, resolve_biometrics_store
 from cairn_log.core.weather import analyze_trip_weather, resolve_sensor_files
 from cairn_log.core.summaries import (
     discover_day_summary_files,
@@ -322,6 +323,25 @@ def run_status(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
         print(f"  Weather      : {', '.join(w_bits)}{cov_s}{art_s}")
     else:
         print("  Weather      : <none> (optional)")
+
+    b_store = resolve_biometrics_store(cfg)
+    if b_store is not None:
+        b_rep = analyze_trip_biometrics(cfg)
+        b_log_p = cfg.paths.output_dir / "biometrics_log.md"
+        b_chart_p = cfg.paths.output_dir / "biometrics_chart.png"
+        b_arts = [n for n, p in (("biometrics_log.md", b_log_p), ("biometrics_chart.png", b_chart_p)) if p.is_file()]
+        b_art_s = f" | outputs: {', '.join(b_arts)}" if b_arts else ""
+        if b_rep is not None:
+            days_cov = sum(1 for d in b_rep.days if d.day_total_steps > 0 or d.hr_sample_count > 0)
+            print(
+                f"  Biometrics   : {days_cov}/{len(b_rep.days)} day(s) ({b_store.scope} | "
+                f"{', '.join(b_rep.sources_used)}; {b_rep.total_trip_steps:,} steps, "
+                f"{len(b_rep.resolved_hr):,} HR, {len(b_rep.resolved_sleep):,} sleep){b_art_s}"
+            )
+        else:
+            print(f"  Biometrics   : store ready ({b_store.scope}, 0 trip-window rows){b_art_s}")
+    else:
+        print("  Biometrics   : <none> (optional)")
 
     xlsx_p = cfg.paths.output_xlsx
     xlsx_s = f"{xlsx_p} ({_format_bytes(xlsx_p.stat().st_size)})" if xlsx_p.is_file() else "<not generated>"

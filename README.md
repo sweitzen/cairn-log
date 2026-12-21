@@ -82,6 +82,7 @@ cairn-log/
         ├── waypoints.csv            # Optional named route landmarks
         ├── field_notes.md           # Optional timestamped/GPS/frame-anchored trail notes log
         ├── weather/                 # Optional trip-local tall UTC CSV slice (`cairn weather --archive-slice`)
+        ├── biometrics/              # Optional trip-local biometrics CSV slice (`cairn biometrics --archive-slice`)
         ├── gpx/                     # Recorded (.gpx) or synthesized (photo-*.gpx) tracks
         ├── descriptions/            # Master unit files + optional trip_summary.md & DayXX_summary.md
         └── output/                  # 100% disposable & regenerable outputs for this trip
@@ -89,6 +90,8 @@ cairn-log/
             ├── gpx_tracks.xlsx      # Includes optional Weather_Summary / Weather_Hourly tabs
             ├── weather_log.md       # Optional standalone weather log (`cairn weather`)
             ├── weather_chart.png    # Optional Temp/RH microclimate chart (`cairn weather --chart`)
+            ├── biometrics_log.md    # Optional movement, rest & stride log (`cairn biometrics`)
+            ├── biometrics_chart.png # Optional hourly steps/HR chart (`cairn biometrics --chart`)
             ├── trip_annotated.gpx
             ├── _bundles/            # Cross-day LLM review bundles (`cairn bundle` / `unbundle`)
             └── 2026-11-21/
@@ -122,6 +125,7 @@ cairn-log/
 | **`check`** | Read-only EXIF vs. GPX timestamp, timezone & spatial alignment diagnostic | `python cairn.py check` |
 | **`excel`** | Convert GPX tracks to multi-tab `output/gpx_tracks.xlsx` (plus auto `Weather_Summary` / opt-in `--weather-hourly`) & optional Google Sheet | `python cairn.py excel --local-only` / `python cairn.py excel --weather-hourly` |
 | **`weather`** | Ingest Govee ZIP/CSV exports into `shared/telemetry.sqlite` (`--ingest` / `--merge-zips`) & analyze microclimate (`weather_log.md`, `--chart`, `--archive-slice`) | `python cairn.py weather --ingest` / `python cairn.py weather --chart --archive-slice` |
+| **`biometrics`** | Ingest Google Fit Takeout / Fenix biometrics into `shared/telemetry.sqlite` (`--ingest`) & analyze steps, active/rest, stride & vehicle flags (`biometrics_log.md`, `--chart`, `--archive-slice`, `--export-wide`) | `python cairn.py biometrics --ingest` / `python cairn.py biometrics --chart --archive-slice` |
 | **`units`** | Partition media into ≤ 24-item story units (`DayXX_YY/`), `manifest.md` & optional contact sheets | `python cairn.py units --all` / `python cairn.py units --day 1 --sheets` |
 | **`sync-splits`** | Capture manual `output/<date>/DayXX_YY/` splits (`story_units.manual_splits`) and/or culled photos (`media.exclude_files`) into `trip.yml` | `python cairn.py sync-splits --with-excludes` / `python cairn.py sync-splits --excludes-only --dry-run` |
 | **`bundle`** | Combine unit descriptions (`DayXX_all.md`), build compact summary input (`--for-summary`), or bundle summaries (`--summaries`) | `python cairn.py bundle` / `python cairn.py bundle --for-summary` |
@@ -141,7 +145,8 @@ src/cairn_log/
 ├── cli.py                  # Unified `cairn` command parser & dispatcher
 ├── config.py               # Global config.yml + per-trip trip.yml layering, --trip resolver & _resolved_config.yml
 ├── adapters/               # Pure vendor parsers (never touch SQLite or pipeline/)
-│   └── govee.py            # Govee ZIP/CSV & tall UTC slice parser with DST fall-back fold tracking
+│   ├── govee.py            # Govee ZIP/CSV & tall UTC slice parser with DST fall-back fold tracking
+│   └── google_fit.py       # Google Fit Takeout ZIP parser (steps + optional historical HR & sleep)
 ├── core/                   # Pure shared foundations (used by all stages)
 │   ├── geo.py              # Haversine, unit conversions, Web Mercator math, framed bounds, durations
 │   ├── yaml_io.py          # Single shared YAML loader/dumper (PyYAML + compact fallback)
@@ -152,6 +157,7 @@ src/cairn_log/
 │   ├── field_notes.py      # Optional field_notes.md parser, privacy filter & GPX/unit matcher
 │   ├── telemetry_db.py     # Unified SQLite DB (`shared/telemetry.sqlite`): schema v1 DDL, migrations, ingest_log
 │   ├── weather.py          # Multi-device weather engine (trip CSV -> SQLite -> legacy CSV), calibration & classifier
+│   ├── biometrics.py       # Fenix-9-shaped biometrics engine: priority resolution, pro-rating, GPX stride/rest/vehicle
 │   └── summaries.py        # DayXX_summary.md & trip_summary.md parser + compact --for-summary bundler
 ├── terrain/                # Shared geospatial web services & disk caches
 │   ├── tiles.py            # Basemap presets (Esri.TopoHybrid, USGS.Hybrid, USTopo, OpenTopoMap) & XYZ stitcher
@@ -164,6 +170,7 @@ src/cairn_log/
     ├── alignment.py        # Multi-day EXIF vs. GPX alignment diagnostic
     ├── gpx_excel.py        # Flat Row-1-header Excel workbook (GPX + Weather tabs) & Google Sheets sync
     ├── weather_log.py      # `cairn weather` CLI, SQLite ingestion, two-panel Matplotlib chart & NAS slice archiver
+    ├── biometrics_log.py   # `cairn biometrics` CLI, SQLite ingestion, hourly chart, NAS slice & wide CSV export
     ├── story_units.py      # DP & manual story-unit partitioning, contact sheets & manifest.md
     ├── tagger.py           # Pre-flight filename validation & batched ExifTool metadata writer
     ├── annotated_gpx.py    # onX Backcountry annotated GPX & source GPX archiver
@@ -193,7 +200,14 @@ Drop exported Govee `.zip` archives (`thermo_hygro_a.zip`, `thermo_hygro_b.zip`,
 * `cairn excel` automatically adds a `Weather_Summary` tab (plus optional `--weather-hourly`), `cairn bundle --for-summary` includes a trip-wide weather table, and `cairn weather --chart --archive-slice` renders `output/weather_chart.png` and writes a self-contained tall UTC CSV slice (`trips/<slug>/weather/weather_samples.csv`) for NAS archival (legacy `trips/<slug>/weather/thermo_hygro_*.csv` slices remain 100% readable).
 * When no weather database or CSV slice exists, all pipeline stages skip weather silently with zero warnings and never create an empty SQLite file.
 
-### 5. Google Cloud OAuth (Optional — Only for `cairn excel` Google Sheets Upload)
+### 5. Google Fit / Fenix Biometrics Telemetry (Optional — `cairn biometrics`, `units`, `excel`, `bundle`)
+Drop a Google Takeout Fit `.zip` archive into `shared/` and run `python cairn.py biometrics --ingest` to populate the Fenix-9-shaped tables (`bio_steps`, `bio_samples`, `bio_sleep`) inside `shared/telemetry.sqlite` with SHA-256 `ingest_log` deduplication.
+* Only Fenix-9-compatible streams are imported (`estimated_steps` without synthetic `distance_m`, plus optional historical heart rate and sleep segments). Overlapping devices are resolved at query time using `biometrics.source_priority` in `config.yml`.
+* When present, `cairn biometrics --chart --archive-slice` writes `output/biometrics_log.md` (daily trail vs. camp steps, active/rest split, vehicle screening, and grade-band effective stride from smoothed GPX 3D distance ÷ steps), renders `output/biometrics_chart.png`, and archives human-readable UTC CSV slices into `trips/<slug>/biometrics/`.
+* Pass `--export-wide out.csv --freq 1min --with-weather` to project an on-demand Fenix-native wide CSV aligned with `weather_samples`.
+* `cairn units`, `cairn excel`, `cairn bundle --for-summary`, and `cairn status` automatically include biometrics when present and skip silently when absent (or with `--no-biometrics`).
+
+### 6. Google Cloud OAuth (Optional — Only for `cairn excel` Google Sheets Upload)
 `cairn excel --local-only` requires zero credentials. To upload and convert `output/gpx_tracks.xlsx` into a live Google Sheet updated in place:
 1. Enable the **Google Drive API** in [Google Cloud Console](https://console.cloud.google.com/).
 2. Configure an External OAuth consent screen, create a **Desktop app** OAuth client ID, and save the JSON as `credentials/client_secret.json`.

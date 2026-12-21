@@ -50,6 +50,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "trips_dir": "trips",
         "shared_timeline_json": "shared/Timeline.json",
         "shared_weather_dir": "shared",
+        "shared_biometrics_dir": "shared",
         "telemetry_db": "shared/telemetry.sqlite",
         "gpx_dir": "data/gpx",
         "photos_dir": "data/photos",
@@ -57,6 +58,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "waypoints_csv": "data/waypoints.csv",
         "field_notes": "data/field_notes.md",
         "weather_dir": "data/weather",
+        "biometrics_dir": "data/biometrics",
         "timeline_json": None,
         "output_dir": "output",
         "review_subdir": "_review",
@@ -215,6 +217,36 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "excel_hourly": False,
         "nights": {},
     },
+    "biometrics": {
+        "enabled": True,
+        "source_priority": [
+            "garmin_fenix9",
+            "fitbit",
+            "samsung_SM-S938U_healthconnect",
+            "samsung_SM-S908U",
+            "samsung_SM-N960U",
+            "ifit",
+            "omron_connect",
+        ],
+        "google_fit": {
+            "include_historical_hr": True,
+            "include_historical_sleep": True,
+            "drop_zero_step_intervals": True,
+        },
+        "analysis": {
+            "active_window_min": 2.0,
+            "active_min_cadence_spm": 15.0,
+            "vehicle_min_speed_mph": 8.0,
+            "vehicle_max_steps_per_mile": 400.0,
+            "roughness_window_min": 3.0,
+            "archive_buffer_days": 1,
+            "pack_weight_lbs": None,
+        },
+        "manifest_injection": True,
+        "summary_injection": True,
+        "excel_summary": True,
+        "excel_hourly": False,
+    },
 }
 
 FIXED_OFFSET_RE = re.compile(r"^(?:UTC)?\s*([+-]?)(\d{1,2})(?::(\d{2}))?$", re.IGNORECASE)
@@ -250,6 +282,7 @@ class PathsConfig:
     trips_dir: Path
     shared_timeline_json: Path | None
     shared_weather_dir: Path
+    shared_biometrics_dir: Path
     telemetry_db: Path
     gpx_dir: Path
     photos_dir: Path
@@ -257,6 +290,7 @@ class PathsConfig:
     waypoints_csv: Path
     field_notes: Path
     weather_dir: Path
+    biometrics_dir: Path
     timeline_json: Path | None
     output_dir: Path
     review_subdir: str
@@ -480,6 +514,28 @@ class WeatherConfig:
 
 
 @dataclass(frozen=True)
+class BiometricsConfig:
+    """Fenix-9-shaped biometrics ingestion, priority resolution, trail analysis, and pipeline hooks."""
+
+    enabled: bool
+    source_priority: tuple[str, ...]
+    google_fit_include_hr: bool
+    google_fit_include_sleep: bool
+    google_fit_drop_zero_steps: bool
+    active_window_min: float
+    active_min_cadence_spm: float
+    vehicle_min_speed_mph: float
+    vehicle_max_steps_per_mile: float
+    roughness_window_min: float
+    archive_buffer_days: int
+    pack_weight_lbs: float | None
+    manifest_injection: bool
+    summary_injection: bool
+    excel_summary: bool
+    excel_hourly: bool
+
+
+@dataclass(frozen=True)
 class CairnConfig:
     """Complete, validated ``cairn-log`` configuration object."""
 
@@ -501,6 +557,7 @@ class CairnConfig:
     alignment: AlignmentConfig
     telemetry_db: TelemetryDbConfig
     weather: WeatherConfig
+    biometrics: BiometricsConfig
 
 
 def format_utc_offset(dt_or_delta: datetime | timedelta | None) -> str:
@@ -823,6 +880,7 @@ def config_to_serializable_dict(cfg: CairnConfig) -> dict[str, Any]:
             "trips_dir": _p(cfg.paths.trips_dir),
             "shared_timeline_json": _p(cfg.paths.shared_timeline_json),
             "shared_weather_dir": _p(cfg.paths.shared_weather_dir),
+            "shared_biometrics_dir": _p(cfg.paths.shared_biometrics_dir),
             "telemetry_db": _p(cfg.paths.telemetry_db),
             "gpx_dir": _p(cfg.paths.gpx_dir),
             "photos_dir": _p(cfg.paths.photos_dir),
@@ -830,6 +888,7 @@ def config_to_serializable_dict(cfg: CairnConfig) -> dict[str, Any]:
             "waypoints_csv": _p(cfg.paths.waypoints_csv),
             "field_notes": _p(cfg.paths.field_notes),
             "weather_dir": _p(cfg.paths.weather_dir),
+            "biometrics_dir": _p(cfg.paths.biometrics_dir),
             "timeline_json": _p(cfg.paths.timeline_json),
             "output_dir": _p(cfg.paths.output_dir),
             "review_subdir": cfg.paths.review_subdir,
@@ -999,6 +1058,28 @@ def config_to_serializable_dict(cfg: CairnConfig) -> dict[str, Any]:
                 for d_key, ov in sorted(cfg.weather.nights.items())
             },
         },
+        "biometrics": {
+            "enabled": cfg.biometrics.enabled,
+            "source_priority": list(cfg.biometrics.source_priority),
+            "google_fit": {
+                "include_historical_hr": cfg.biometrics.google_fit_include_hr,
+                "include_historical_sleep": cfg.biometrics.google_fit_include_sleep,
+                "drop_zero_step_intervals": cfg.biometrics.google_fit_drop_zero_steps,
+            },
+            "analysis": {
+                "active_window_min": cfg.biometrics.active_window_min,
+                "active_min_cadence_spm": cfg.biometrics.active_min_cadence_spm,
+                "vehicle_min_speed_mph": cfg.biometrics.vehicle_min_speed_mph,
+                "vehicle_max_steps_per_mile": cfg.biometrics.vehicle_max_steps_per_mile,
+                "roughness_window_min": cfg.biometrics.roughness_window_min,
+                "archive_buffer_days": cfg.biometrics.archive_buffer_days,
+                "pack_weight_lbs": cfg.biometrics.pack_weight_lbs,
+            },
+            "manifest_injection": cfg.biometrics.manifest_injection,
+            "summary_injection": cfg.biometrics.summary_injection,
+            "excel_summary": cfg.biometrics.excel_summary,
+            "excel_hourly": cfg.biometrics.excel_hourly,
+        },
     }
 
 
@@ -1098,6 +1179,7 @@ def load_config(
     trip_path_overrides = trip_overrides.get("paths") if isinstance(trip_overrides.get("paths"), dict) else {}
     shared_tl_path = _optional_path(p_sec.get("shared_timeline_json"))
     shared_weather_dir = Path(str(p_sec.get("shared_weather_dir") or "shared"))
+    shared_biometrics_dir = Path(str(p_sec.get("shared_biometrics_dir") or "shared"))
     telemetry_db_path = Path(str(p_sec.get("telemetry_db") or "shared/telemetry.sqlite"))
 
     if trip_root is not None:
@@ -1116,6 +1198,9 @@ def load_config(
         )
         weather_dir = _resolve_trip_relative_path(
             trip_path_overrides.get("weather_dir"), trip_root, trip_root / "weather"
+        )
+        biometrics_dir = _resolve_trip_relative_path(
+            trip_path_overrides.get("biometrics_dir"), trip_root, trip_root / "biometrics"
         )
         output_dir = _resolve_trip_relative_path(
             trip_path_overrides.get("output_dir"), trip_root, trip_root / "output"
@@ -1136,6 +1221,7 @@ def load_config(
         waypoints_csv = Path(str(p_sec["waypoints_csv"]))
         field_notes = Path(str(p_sec["field_notes"]))
         weather_dir = Path(str(p_sec.get("weather_dir") or "data/weather"))
+        biometrics_dir = Path(str(p_sec.get("biometrics_dir") or "data/biometrics"))
         output_dir = Path(str(p_sec["output_dir"]))
         output_xlsx = Path(str(p_sec["output_xlsx"]))
         timeline_json = _resolve_effective_timeline_path(
@@ -1146,6 +1232,7 @@ def load_config(
         trips_dir=trips_dir,
         shared_timeline_json=shared_tl_path,
         shared_weather_dir=shared_weather_dir,
+        shared_biometrics_dir=shared_biometrics_dir,
         telemetry_db=telemetry_db_path,
         gpx_dir=gpx_dir,
         photos_dir=photos_dir,
@@ -1153,6 +1240,7 @@ def load_config(
         waypoints_csv=waypoints_csv,
         field_notes=field_notes,
         weather_dir=weather_dir,
+        biometrics_dir=biometrics_dir,
         timeline_json=timeline_json,
         output_dir=output_dir,
         review_subdir=str(p_sec["review_subdir"] or "").strip(),
@@ -1495,6 +1583,33 @@ def load_config(
         nights=nights_map,
     )
 
+    b_sec = merged.get("biometrics") if isinstance(merged.get("biometrics"), dict) else {}
+    b_gf = b_sec.get("google_fit") if isinstance(b_sec.get("google_fit"), dict) else {}
+    b_an = b_sec.get("analysis") if isinstance(b_sec.get("analysis"), dict) else {}
+    raw_prio = b_sec.get("source_priority") or []
+    src_prio = tuple(str(x).strip() for x in raw_prio if str(x).strip()) if isinstance(raw_prio, list) else ()
+    raw_pack_lbs = b_an.get("pack_weight_lbs")
+    pack_lbs = float(raw_pack_lbs) if raw_pack_lbs is not None else None
+
+    biometrics_cfg = BiometricsConfig(
+        enabled=bool(b_sec.get("enabled", True)),
+        source_priority=src_prio,
+        google_fit_include_hr=bool(b_gf.get("include_historical_hr", True)),
+        google_fit_include_sleep=bool(b_gf.get("include_historical_sleep", True)),
+        google_fit_drop_zero_steps=bool(b_gf.get("drop_zero_step_intervals", True)),
+        active_window_min=max(0.5, float(b_an.get("active_window_min", 2.0))),
+        active_min_cadence_spm=max(1.0, float(b_an.get("active_min_cadence_spm", 15.0))),
+        vehicle_min_speed_mph=max(1.0, float(b_an.get("vehicle_min_speed_mph", 8.0))),
+        vehicle_max_steps_per_mile=max(0.0, float(b_an.get("vehicle_max_steps_per_mile", 400.0))),
+        roughness_window_min=max(0.5, float(b_an.get("roughness_window_min", 3.0))),
+        archive_buffer_days=max(0, int(b_an.get("archive_buffer_days", 1))),
+        pack_weight_lbs=pack_lbs,
+        manifest_injection=bool(b_sec.get("manifest_injection", True)),
+        summary_injection=bool(b_sec.get("summary_injection", True)),
+        excel_summary=bool(b_sec.get("excel_summary", True)),
+        excel_hourly=bool(b_sec.get("excel_hourly", False)),
+    )
+
     return CairnConfig(
         source_path=resolved_global,
         trip_root=trip_root,
@@ -1514,4 +1629,5 @@ def load_config(
         alignment=alignment_cfg,
         telemetry_db=telemetry_db_cfg,
         weather=weather_cfg,
+        biometrics=biometrics_cfg,
     )

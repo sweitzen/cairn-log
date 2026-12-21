@@ -134,6 +134,7 @@ from dataclasses import replace
 from cairn_log.config import CairnConfig, DEFAULT_CONFIG_PATH, load_config, save_resolved_config
 from cairn_log.core.geo import extract_date_str, format_hhmmss, haversine_m, m_to_ft, m_to_mi
 from cairn_log.core.gpx_io import pretty_route_title
+from cairn_log.core.biometrics import TripBiometricsReport, analyze_trip_biometrics
 from cairn_log.core.weather import TripWeatherReport, analyze_trip_weather
 
 
@@ -904,12 +905,76 @@ def populate_weather_hourly_sheet(
     style_and_finalize_sheet(ws, col_formats, max_width=24)
 
 
+def populate_biometrics_summary_sheet(
+    ws: Worksheet,
+    report: TripBiometricsReport,
+    tz_label: str = "MST",
+) -> None:
+    """Write a flat Row-1-header ``Biometrics_Summary`` tab (one row per trip day)."""
+    tz_suf = _header_tz_suffix(tz_label)
+    headers = [
+        "Day", "Date", "Route", "Primary_Source", f"Start_{tz_suf}", f"End_{tz_suf}",
+        "Day_Total_Steps", "Trail_Steps", "Off_Trail_Steps", "GPX_Duration_min",
+        "Step_Active_min", "Step_Rest_min", "Step_Rest_pct", "Avg_Cadence_spm",
+        "Peak_Cadence_spm", "Eff_Stride_ft", "Eff_Stride_m", "Vehicle_Flag_min",
+        "HR_Avg_bpm", "HR_Max_bpm", "Sleep_Hours",
+    ]
+    col_formats: list[str | None] = [
+        None, None, None, None, None, None,
+        "#,##0", "#,##0", "#,##0", "0.0",
+        "0.0", "0.0", "0.0%", "0.0",
+        "0.0", "0.00", "0.000", "0.0",
+        "0.0", "0.0", "0.00",
+    ]
+    ws.append(headers)
+    for d in report.days:
+        ws.append([
+            f"Day{d.day_num:02d}", d.date_str, d.route_title, d.primary_source or "",
+            d.start_local.strftime("%Y-%m-%d %H:%M"), d.end_local.strftime("%Y-%m-%d %H:%M"),
+            d.day_total_steps, d.trail_steps, d.off_trail_steps,
+            round(d.gpx_duration_min, 1), round(d.step_active_min, 1), round(d.step_rest_min, 1),
+            round(d.step_rest_pct, 4) if d.step_rest_pct is not None else None,
+            round(d.avg_active_cadence_spm, 1) if d.avg_active_cadence_spm is not None else None,
+            round(d.peak_cadence_spm, 1) if d.peak_cadence_spm is not None else None,
+            round(d.effective_stride_ft, 2) if d.effective_stride_ft is not None else None,
+            round(d.effective_stride_m, 3) if d.effective_stride_m is not None else None,
+            round(d.vehicle_flagged_min, 1),
+            round(d.hr_avg_bpm, 1) if d.hr_avg_bpm is not None else None,
+            round(d.hr_max_bpm, 1) if d.hr_max_bpm is not None else None,
+            round(d.sleep_total_min / 60.0, 2) if d.sleep_total_min is not None else None,
+        ])
+    style_and_finalize_sheet(ws, col_formats, max_width=32)
+
+
+def populate_biometrics_hourly_sheet(
+    ws: Worksheet,
+    report: TripBiometricsReport,
+    tz_label: str = "MST",
+) -> None:
+    """Write an optional flat ``Biometrics_Hourly`` tab covering all trail and camp hours."""
+    tz_suf = _header_tz_suffix(tz_label)
+    headers = [f"Hour_{tz_suf}", "Phase", "Steps", "Avg_Cadence_spm", "HR_Avg_bpm", "HR_Max_bpm", "Source"]
+    col_formats: list[str | None] = [None, None, "#,##0", "0.0", "0.0", "0.0", None]
+    ws.append(headers)
+    for row in report.hourly_rows:
+        ws.append([
+            row.hour_local.strftime("%Y-%m-%d %H:%M"), row.phase, row.steps,
+            round(row.cadence_spm, 1),
+            round(row.hr_avg_bpm, 1) if row.hr_avg_bpm is not None else None,
+            round(row.hr_max_bpm, 1) if row.hr_max_bpm is not None else None,
+            row.source or "",
+        ])
+    style_and_finalize_sheet(ws, col_formats, max_width=28)
+
+
 def convert_gpx_dir_to_excel(
     gpx_dir: Path,
     output_xlsx: Path,
     include_summary: bool = True,
     include_weather: bool = True,
     include_weather_hourly: bool | None = None,
+    include_biometrics: bool = True,
+    include_biometrics_hourly: bool | None = None,
     cfg: CairnConfig | None = None,
 ) -> Path:
     """Convert all ``.gpx`` files in ``gpx_dir`` into one multi-sheet Excel workbook.
@@ -960,6 +1025,19 @@ def convert_gpx_dir_to_excel(
             if do_w_hourly:
                 used_sheet_names.add("weather_hourly")
 
+    bio_report: TripBiometricsReport | None = None
+    do_b_summary = include_biometrics and cfg.biometrics.enabled and cfg.biometrics.excel_summary
+    do_b_hourly = include_biometrics and cfg.biometrics.enabled and (
+        cfg.biometrics.excel_hourly if include_biometrics_hourly is None else include_biometrics_hourly
+    )
+    if do_b_summary or do_b_hourly:
+        bio_report = analyze_trip_biometrics(cfg, gpx_tracks=tracks)
+        if bio_report is not None:
+            if do_b_summary:
+                used_sheet_names.add("biometrics_summary")
+            if do_b_hourly:
+                used_sheet_names.add("biometrics_hourly")
+
     # Assign Excel-safe, unique worksheet names up front
     tracks_with_names: list[tuple[str, dict]] = []
     for idx, trk in enumerate(tracks, start=1):
@@ -991,6 +1069,14 @@ def convert_gpx_dir_to_excel(
         ws_wh = wb.create_sheet(title="Weather_Hourly")
         populate_weather_hourly_sheet(ws_wh, weather_report, tz_label=tz_lbl)
 
+    # 5. Optional Biometrics_Summary & Biometrics_Hourly tabs
+    if bio_report is not None and do_b_summary:
+        ws_bs = wb.create_sheet(title="Biometrics_Summary")
+        populate_biometrics_summary_sheet(ws_bs, bio_report, tz_label=tz_lbl)
+    if bio_report is not None and do_b_hourly:
+        ws_bh = wb.create_sheet(title="Biometrics_Hourly")
+        populate_biometrics_hourly_sheet(ws_bh, bio_report, tz_label=tz_lbl)
+
     output_xlsx.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output_xlsx)
 
@@ -1013,6 +1099,10 @@ def convert_gpx_dir_to_excel(
         print(f"  [TAB] Weather_Summary ({len(weather_report.days)} day(s), {len(weather_report.nights)} night(s))")
     if weather_report is not None and do_w_hourly:
         print(f"  [TAB] Weather_Hourly ({len(weather_report.hourly_rows)} hourly row(s))")
+    if bio_report is not None and do_b_summary:
+        print(f"  [TAB] Biometrics_Summary ({len(bio_report.days)} day(s), {bio_report.total_trip_steps:,} steps)")
+    if bio_report is not None and do_b_hourly:
+        print(f"  [TAB] Biometrics_Hourly ({len(bio_report.hourly_rows)} hourly row(s))")
     print(f"\nSaved Excel workbook -> {output_xlsx.resolve()}")
     return output_xlsx
 
@@ -1272,6 +1362,8 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--no-summary", action="store_true", help="Omit the leading Summary tab.")
     parser.add_argument("--no-weather", action="store_true", help="Omit Weather_Summary / Weather_Hourly tabs.")
     parser.add_argument("--weather-hourly", action="store_true", help="Also add a Weather_Hourly tab (~1 row/hr across the trip).")
+    parser.add_argument("--no-biometrics", action="store_true", help="Omit Biometrics_Summary / Biometrics_Hourly tabs.")
+    parser.add_argument("--biometrics-hourly", action="store_true", help="Also add a Biometrics_Hourly tab (~1 row/hr across the trip).")
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--local-only", action="store_true", help="Build local Excel workbook only (skip Google Drive upload).")
     mode_group.add_argument("--upload-only", action="store_true", help="Skip rebuilding from GPX and upload existing .xlsx.")
@@ -1307,12 +1399,18 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
             cfg = replace(cfg, weather=replace(cfg.weather, excel_summary=False, excel_hourly=False))
         elif getattr(args, "weather_hourly", False):
             cfg = replace(cfg, weather=replace(cfg.weather, excel_hourly=True))
+        if getattr(args, "no_biometrics", False):
+            cfg = replace(cfg, biometrics=replace(cfg.biometrics, excel_summary=False, excel_hourly=False))
+        elif getattr(args, "biometrics_hourly", False):
+            cfg = replace(cfg, biometrics=replace(cfg.biometrics, excel_hourly=True))
         xlsx_path = convert_gpx_dir_to_excel(
             gpx_dir=gpx_dir,
             output_xlsx=xlsx_path,
             include_summary=not args.no_summary,
             include_weather=not getattr(args, "no_weather", False),
             include_weather_hourly=True if getattr(args, "weather_hourly", False) else None,
+            include_biometrics=not getattr(args, "no_biometrics", False),
+            include_biometrics_hourly=True if getattr(args, "biometrics_hourly", False) else None,
             cfg=cfg,
         )
         snap = save_resolved_config(cfg, command_name="excel")

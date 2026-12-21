@@ -1155,5 +1155,230 @@ class TestTier3EndToEndWorkflow(unittest.TestCase):
                 os.chdir(orig_cwd)
 
 
+    def test_biometrics_google_fit_priority_prorate_excel_and_manifest(self) -> None:
+        """Verify Google Fit Takeout ingest, source priority, exact pro-rating, stride/vehicle analytics, chart, Excel & manifest."""
+        import csv as csv_mod
+        import zipfile as zf_mod
+        from datetime import timedelta
+        from zoneinfo import ZoneInfo
+        from openpyxl import load_workbook
+        from cairn_log.cli import main as cli_main
+        from cairn_log.config import load_config
+        from cairn_log.core.biometrics import (
+            analyze_trip_biometrics,
+            resample_steps_to_bins,
+            resolve_steps_by_priority,
+        )
+        from cairn_log.core.telemetry_db import BioStepRow, dt_to_utc_ms, read_telemetry_db_stats
+        from cairn_log.core.yaml_io import load_yaml_file
+
+        # 1. Pure unit check: source-priority interval resolution + exact pro-rating conservation
+        t0 = 1_795_200_000_000
+        mixed_steps = [
+            BioStepRow(t0, t0 + 60_000, "garmin_fenix9", 100),
+            BioStepRow(t0, t0 + 120_000, "samsung_SM-S938U_healthconnect", 180),
+        ]
+        resolved = resolve_steps_by_priority(mixed_steps, ["garmin_fenix9", "samsung_SM-S938U_healthconnect"])
+        self.assertEqual(len(resolved), 2)
+        self.assertEqual(resolved[0].source, "garmin_fenix9")
+        self.assertEqual(resolved[0].steps, 100)
+        self.assertEqual(resolved[1].source, "samsung_SM-S938U_healthconnect")
+        self.assertEqual(resolved[1].steps, 90)
+        bins_30s = [(t0 + k * 30_000, t0 + (k + 1) * 30_000) for k in range(4)]
+        prorated = resample_steps_to_bins(resolved, bins_30s)
+        self.assertAlmostEqual(sum(prorated), 190.0, places=6)
+        self.assertAlmostEqual(prorated[0], 50.0, places=6)
+        self.assertAlmostEqual(prorated[2], 45.0, places=6)
+
+        orig_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ws = t / "repo_bio"
+            ws.mkdir()
+            shutil.copy2(REPO_ROOT / "config.yml", ws / "config.yml")
+
+            raw_dir = t / "raw_photos"
+            for day_i, d_str in enumerate(("2026-11-22", "2026-11-23"), start=1):
+                d_compact = d_str.replace("-", "")
+                for k in range(6):
+                    hh = 10 + k // 2
+                    mm = (k % 2) * 30
+                    hhmm = f"{hh:02d}:{mm:02d}:00"
+                    lat = 36.060 + day_i * 0.01 + k * 0.004
+                    lon = -112.210 - k * 0.002
+                    alt = 1600.0 - k * 35.0 if day_i == 1 else 1300.0 + k * 40.0
+                    fn = f"{d_compact}_{hhmm.replace(':', '')}.jpg"
+                    _make_geotagged_jpg(raw_dir / d_str / fn, f"{d_str.replace('-', ':')} {hhmm}", lat, lon, alt)
+
+            try:
+                os.chdir(ws)
+                self.assertEqual(
+                    cli_main([
+                        "init", "2026-11-22-bio-test", "--tz", "America/Phoenix", "--tz-label", "MST",
+                        "--photos", str(raw_dir / "2026-11-22"), str(raw_dir / "2026-11-23"),
+                    ]),
+                    0,
+                )
+                trip_dir = ws / "trips/2026-11-22-bio-test"
+                self.assertEqual(cli_main(["synth", "--all", "--mode", "breadcrumb", "--elevation", "exif"]), 0)
+
+                # 2. Silent absence when no biometrics exist (must NOT create telemetry.sqlite)
+                db_p = ws / "shared/telemetry.sqlite"
+                self.assertEqual(cli_main(["biometrics"]), 0)
+                self.assertFalse(db_p.exists())
+                self.assertEqual(cli_main(["units", "--all"]), 0)
+                self.assertNotIn("## Biometrics & Movement", (trip_dir / "output/2026-11-22/_review/manifest.md").read_text(encoding="utf-8"))
+                self.assertEqual(cli_main(["excel", "--local-only"]), 0)
+                self.assertNotIn("Biometrics_Summary", load_workbook(trip_dir / "output/gpx_tracks.xlsx").sheetnames)
+
+                # 3. Synthesize realistic Google Fit Takeout ZIP (steps + historical HR + sleep + zero-step heartbeat)
+                step_pts: list[dict] = []
+                hr_pts: list[dict] = []
+                sleep_pts: list[dict] = []
+                mst = ZoneInfo("America/Phoenix")
+
+                for day_d in (22, 23):
+                    for m_off in range(10):
+                        dt_s = datetime(2026, 11, day_d, 8, m_off, 0, tzinfo=mst)
+                        s_ns = dt_to_utc_ms(dt_s) * 1_000_000
+                        e_ns = (dt_to_utc_ms(dt_s) + 30_000) * 1_000_000
+                        step_pts.append({
+                            "startTimeNanos": s_ns,
+                            "endTimeNanos": e_ns,
+                            "originDataSourceId": "raw:com.google.step_count.delta:com.android.healthconnect.phone.abc:samsung:SM-S938U::health_platform",
+                            "fitValue": [{"value": {"intVal": 25}}],
+                        })
+                    t_cur = datetime(2026, 11, day_d, 10, 0, 0, tzinfo=mst)
+                    t_stop = datetime(2026, 11, day_d, 12, 30, 0, tzinfo=mst)
+                    while t_cur < t_stop:
+                        s_ms = dt_to_utc_ms(t_cur)
+                        in_rest = (t_cur.hour == 11 and t_cur.minute < 20)
+                        st_cnt = 0 if in_rest else 42
+                        step_pts.append({
+                            "startTimeNanos": s_ms * 1_000_000,
+                            "endTimeNanos": (s_ms + 30_000) * 1_000_000,
+                            "originDataSourceId": "raw:com.google.step_count.delta:com.android.healthconnect.phone.abc:samsung:SM-S938U::health_platform",
+                            "fitValue": [{"value": {"intVal": st_cnt}}],
+                        })
+                        hr_pts.append({
+                            "startTimeNanos": s_ms * 1_000_000,
+                            "endTimeNanos": s_ms * 1_000_000,
+                            "originDataSourceId": "raw:com.google.heart_rate.bpm:com.fitbit.FitbitMobile:health_platform",
+                            "fitValue": [{"value": {"fpVal": 128.0 if not in_rest else 84.0}}],
+                        })
+                        t_cur += timedelta(minutes=1)
+
+                    hr_pts.append({
+                        "startTimeNanos": dt_to_utc_ms(datetime(2026, 11, day_d, 10, 5, 0, tzinfo=mst)) * 1_000_000,
+                        "endTimeNanos": dt_to_utc_ms(datetime(2026, 11, day_d, 10, 5, 0, tzinfo=mst)) * 1_000_000,
+                        "originDataSourceId": "raw:com.google.heart_rate.bpm:com.fitbit.FitbitMobile:health_platform",
+                        "fitValue": [{"value": {"fpVal": 0.0}}],
+                    })
+
+                sl_t0 = dt_to_utc_ms(datetime(2026, 11, 22, 22, 0, 0, tzinfo=mst))
+                for code, hrs in [(4, 3), (5, 2), (1, 1), (6, 2)]:
+                    sl_e = sl_t0 + hrs * 3_600_000
+                    sleep_pts.append({
+                        "startTimeNanos": sl_t0 * 1_000_000,
+                        "endTimeNanos": sl_e * 1_000_000,
+                        "originDataSourceId": "raw:com.google.sleep.segment:com.fitbit.FitbitMobile:health_platform",
+                        "fitValue": [{"value": {"intVal": code}}],
+                    })
+                    sl_t0 = sl_e
+
+                shared_dir = ws / "shared"
+                shared_dir.mkdir(exist_ok=True)
+                takeout_zip = shared_dir / "takeout-test-fit.zip"
+                with zf_mod.ZipFile(takeout_zip, "w", compression=zf_mod.ZIP_DEFLATED) as zout:
+                    zout.writestr(
+                        "Takeout/Fit/All Data/derived_com.google.step_count.delta_com.google.android.gms_estimated_steps.json",
+                        json.dumps({"Data Points": step_pts}).encode("utf-8"),
+                    )
+                    zout.writestr(
+                        "Takeout/Fit/All Data/derived_com.google.heart_rate.bpm_com.google.android.gms_merge_heart_rate_bpm.json",
+                        json.dumps({"Data Points": hr_pts}).encode("utf-8"),
+                    )
+                    zout.writestr(
+                        "Takeout/Fit/All Data/derived_com.google.sleep.segment_com.google.android.gms_merged.json",
+                        json.dumps({"Data Points": sleep_pts}).encode("utf-8"),
+                    )
+
+                # 4. `cairn biometrics --ingest` (dry-run, real ingest, SHA-256 skip)
+                self.assertEqual(cli_main(["biometrics", "--ingest", "--dry-run"]), 0)
+                self.assertFalse(db_p.exists())
+                self.assertEqual(cli_main(["biometrics", "--ingest"]), 0)
+                self.assertTrue(db_p.is_file())
+                st1 = read_telemetry_db_stats(db_p)
+                self.assertEqual(st1.bio_step_rows, 280)
+                self.assertEqual(st1.bio_sample_rows, 300)
+                self.assertEqual(st1.bio_sleep_rows, 4)
+
+                self.assertEqual(cli_main(["biometrics", "--ingest"]), 0)
+                self.assertEqual(read_telemetry_db_stats(db_p).bio_step_rows, 280)
+
+                # 5. `cairn biometrics --chart --archive-slice --export-wide`
+                wide_p = trip_dir / "output/wide_bio.csv"
+                self.assertEqual(
+                    cli_main(["biometrics", "--chart", "--archive-slice", "--export-wide", str(wide_p), "--freq", "5min"]),
+                    0,
+                )
+                bio_log = trip_dir / "output/biometrics_log.md"
+                bio_chart = trip_dir / "output/biometrics_chart.png"
+                self.assertTrue(bio_log.is_file())
+                self.assertTrue(bio_chart.is_file() and bio_chart.stat().st_size > 5000)
+                self.assertTrue((trip_dir / "biometrics/biometrics_steps.csv").is_file())
+                self.assertTrue((trip_dir / "biometrics/biometrics_samples.csv").is_file())
+                self.assertTrue((trip_dir / "biometrics/biometrics_sleep.csv").is_file())
+                self.assertTrue(wide_p.is_file())
+                with wide_p.open("r", encoding="utf-8") as wf:
+                    w_hdr = next(csv_mod.reader(wf))
+                self.assertIn("hr_bpm", w_hdr)
+                self.assertIn("stress", w_hdr)
+                self.assertNotIn("distance_m", w_hdr)
+
+                log_txt = bio_log.read_text(encoding="utf-8")
+                self.assertIn("Effective Stride & Cadence by Terrain Grade", log_txt)
+                self.assertIn("samsung_SM-S938U_healthconnect", log_txt)
+
+                rep_slice = analyze_trip_biometrics(load_config())
+                self.assertIsNotNone(rep_slice)
+                self.assertEqual(rep_slice.store.scope, "trip")
+                self.assertEqual(rep_slice.total_trip_steps, 11420)
+                self.assertEqual(rep_slice.days[1].sleep_total_min, 420.0)
+
+                # 6. `cairn units --all` injects ## Biometrics & Movement + Biometrics Cue
+                self.assertEqual(cli_main(["units", "--all"]), 0)
+                m1_bio = (trip_dir / "output/2026-11-22/_review/manifest.md").read_text(encoding="utf-8")
+                self.assertIn("## Biometrics & Movement", m1_bio)
+                self.assertIn("- **Biometrics Cue:**", m1_bio)
+                self.assertEqual(cli_main(["units", "--day", "1", "--no-copy", "--no-biometrics"]), 0)
+                m1_nobio = (trip_dir / "output/2026-11-22/_review/manifest.md").read_text(encoding="utf-8")
+                self.assertNotIn("## Biometrics & Movement", m1_nobio)
+
+                # 7. `cairn excel --local-only --biometrics-hourly` adds Biometrics_Summary + Biometrics_Hourly
+                self.assertEqual(cli_main(["excel", "--local-only", "--biometrics-hourly"]), 0)
+                wb_bio = load_workbook(trip_dir / "output/gpx_tracks.xlsx")
+                self.assertIn("Biometrics_Summary", wb_bio.sheetnames)
+                self.assertIn("Biometrics_Hourly", wb_bio.sheetnames)
+                self.assertEqual(wb_bio["Biometrics_Summary"].max_row, 3)
+                self.assertGreater(wb_bio["Biometrics_Hourly"].max_row, 20)
+
+                self.assertEqual(cli_main(["excel", "--local-only", "--no-biometrics"]), 0)
+                wb_nobio = load_workbook(trip_dir / "output/gpx_tracks.xlsx")
+                self.assertNotIn("Biometrics_Summary", wb_nobio.sheetnames)
+                self.assertNotIn("Biometrics_Hourly", wb_nobio.sheetnames)
+
+                # 8. `cairn bundle --for-summary`, `cairn status`, and `_resolved_config.yml`
+                self.assertEqual(cli_main(["bundle", "--for-summary"]), 0)
+                sum_in = (trip_dir / "output/_bundles/trip_summary_input.md").read_text(encoding="utf-8")
+                self.assertIn("## Biometrics & Movement Summary", sum_in)
+                self.assertEqual(cli_main(["status"]), 0)
+                snap = load_yaml_file(trip_dir / "output/_resolved_config.yml")
+                self.assertIn("biometrics", snap)
+                self.assertIn("garmin_fenix9", snap["biometrics"]["source_priority"])
+            finally:
+                os.chdir(orig_cwd)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -19,6 +19,7 @@ from cairn_log.core.descriptions import bundle_descriptions, split_descriptions
 from cairn_log.core.summaries import build_summary_input_bundle, bundle_summary_files
 from cairn_log.pipeline import (
     alignment,
+    biometrics_log,
     gpx_excel,
     maps,
     story_units,
@@ -98,6 +99,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  3. cairn check                 Verify EXIF timestamp/GPS alignment against GPX tracks\n"
             "  4. cairn excel                 Convert GPX tracks to Excel & optional Google Sheet\n"
             "     cairn weather               (Optional) Ingest Govee ZIPs into SQLite & analyze microclimate\n"
+            "     cairn biometrics            (Optional) Ingest Google Fit / Fenix biometrics & analyze movement\n"
             "  5. cairn units --all           Partition into story units, manifest.md & contact sheets\n"
             "  6. cairn sync-splits           (Optional) Lock manual output/ folder splits into trip.yml\n"
             "  7. cairn tag --all --verify    Validate descriptions & embed ExifTool metadata\n"
@@ -161,6 +163,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     weather_log.add_cli_arguments(p_weather)
     p_weather.set_defaults(handler=weather_log.run)
+
+    p_bio = sub.add_parser(
+        "biometrics",
+        parents=[global_parent],
+        help="Ingest Google Fit / Fenix biometrics into SQLite & analyze steps, cadence, rest & stride.",
+    )
+    biometrics_log.add_cli_arguments(p_bio)
+    p_bio.set_defaults(handler=biometrics_log.run)
 
     p_units = sub.add_parser(
         "units",

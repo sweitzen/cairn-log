@@ -54,6 +54,7 @@ paths:
   # Trip folders can also override with their own `Timeline.json` or `weather/` CSV archive slice.
   shared_timeline_json: "shared/Timeline.json"
   shared_weather_dir: "shared"
+  shared_biometrics_dir: "shared"
   telemetry_db: "shared/telemetry.sqlite"
 
   # Legacy single-trip fallback paths (used ONLY when no trip workspace is active)
@@ -63,6 +64,7 @@ paths:
   waypoints_csv: "data/waypoints.csv"
   field_notes: "data/field_notes.md"     # Optional trail notes log (trip workspace uses trips/<slug>/field_notes.md)
   weather_dir: "data/weather"            # Optional trip-local weather CSVs (trip workspace uses trips/<slug>/weather/)
+  biometrics_dir: "data/biometrics"      # Optional trip-local biometrics CSV slice (trips/<slug>/biometrics/)
   timeline_json: null
   output_dir: "output"
   output_xlsx: "output/gpx_tracks.xlsx"
@@ -299,3 +301,40 @@ weather:
 
   # Optional per-night shelter/placement overrides (typically set per-trip in trips/<slug>/trip.yml)
   nights: {}
+
+# -----------------------------------------------------------------------------
+# Biometrics & Movement Telemetry (`cairn biometrics`, `units`, `excel`, `bundle`)
+# -----------------------------------------------------------------------------
+biometrics:
+  enabled: true
+  # Highest-to-lowest device priority when overlapping sources exist in telemetry.sqlite
+  source_priority:
+    - "garmin_fenix9"
+    - "fitbit"
+    - "samsung_SM-S938U_healthconnect"
+    - "samsung_SM-S908U"
+    - "samsung_SM-N960U"
+    - "ifit"
+    - "omron_connect"
+
+  # Google Fit Takeout adapter filters (only Fenix-9-compatible streams are imported)
+  google_fit:
+    include_historical_hr: true          # Import 2022–2024 Fitbit/iFit HR into bio_samples
+    include_historical_sleep: true       # Import 2023 Fitbit sleep segments into bio_sleep
+    drop_zero_step_intervals: true       # Strip 0-step sensor heartbeats on ingest
+
+  # Trail movement, rest, vehicle, and terrain-roughness analysis parameters
+  analysis:
+    active_window_min: 2.0               # Rolling bin size (minutes) for active vs. rest detection
+    active_min_cadence_spm: 15.0         # Bins >= this steps/min count as active movement
+    vehicle_min_speed_mph: 8.0           # Combined with max_steps_per_mile to flag vehicle segments
+    vehicle_max_steps_per_mile: 400.0
+    roughness_window_min: 3.0            # Rolling bin size (minutes) for grade-normalized stride
+    archive_buffer_days: 1               # Include ±N buffer days around trip in --archive-slice
+    pack_weight_lbs: null                # Optional per-trip fallback in trip.yml (until Fenix 9 .FIT)
+
+  # Downstream pipeline integration toggles (all silently no-op if no biometrics exist)
+  manifest_injection: true               # Inject `## Biometrics & Movement` into each day's manifest.md
+  summary_injection: true                # Inject compact biometrics table into trip_summary_input.md
+  excel_summary: true                    # Add `Biometrics_Summary` tab to gpx_tracks.xlsx
+  excel_hourly: false                    # Optional `Biometrics_Hourly` tab (or `cairn excel --biometrics-hourly`)
