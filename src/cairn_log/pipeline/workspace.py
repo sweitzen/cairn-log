@@ -20,6 +20,12 @@ from typing import Any
 from cairn_log.config import CairnConfig, load_config
 from cairn_log.core.descriptions import discover_description_files, parse_description_file
 from cairn_log.core.field_notes import FIELD_NOTES_TEMPLATE, load_field_notes
+from cairn_log.core.summaries import (
+    discover_day_summary_files,
+    find_trip_summary_file,
+    parse_day_summary_file,
+    parse_trip_summary_file,
+)
 from cairn_log.core.media_io import extract_media_item
 from cairn_log.core.photo_sources import format_source_summary, in_date_range, match_exclude_pattern, scan_media_files
 from cairn_log.core.yaml_io import dump_yaml_text, load_yaml_file
@@ -228,6 +234,31 @@ def run_status(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
     total_desc = sum(len(v) for v in desc_units_by_date.values())
     print(f"  Descriptions : {total_desc} unit file(s) in {cfg.paths.descriptions_dir}")
 
+    day_summary_dates: set[str] = set()
+    day_summary_count = 0
+    for sm in discover_day_summary_files(cfg.paths.descriptions_dir):
+        day_summary_count += 1
+        try:
+            ds = parse_day_summary_file(sm)
+            dk = ds.date or sm.parent.name
+            if dk:
+                day_summary_dates.add(dk)
+        except Exception:
+            pass
+    trip_sum_path = find_trip_summary_file(cfg.paths.descriptions_dir)
+    sum_parts: list[str] = []
+    if trip_sum_path is not None:
+        try:
+            ts = parse_trip_summary_file(trip_sum_path)
+            sec_bits = [lbl for lbl, val in (("Intro", ts.intro), ("Outro", ts.outro)) if val]
+            sec_s = f" ({' + '.join(sec_bits)})" if sec_bits else " (empty)"
+        except Exception:
+            sec_s = " (parse error)"
+        sum_parts.append(f"{trip_sum_path.name}{sec_s}")
+    if day_summary_count:
+        sum_parts.append(f"{day_summary_count} day summary file(s)")
+    print(f"  Summaries    : {', '.join(sum_parts) if sum_parts else '<none> (optional)'}")
+
     fn_doc = load_field_notes(cfg.paths.field_notes, cfg.trip.tz)
     if fn_doc is not None:
         priv_s = f", {fn_doc.private_count} private" if fn_doc.private_count else ""
@@ -254,7 +285,7 @@ def run_status(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
 
     if day_dirs:
         print("\nEXPORTED DAYS UNDER OUTPUT/")
-        hdr = f"{'Date':<12} {'Units':>6} {'Items':>6} {'Descs':>7} {'Manifest':>8} {'Maps':>6} {'onX GPX':>8} {'ManualSplit':>12}"
+        hdr = f"{'Date':<12} {'Units':>6} {'Items':>6} {'Descs':>7} {'DaySum':>6} {'Manifest':>8} {'Maps':>6} {'onX GPX':>8} {'ManualSplit':>12}"
         print(hdr)
         print("-" * len(hdr))
         for ddir in day_dirs:
@@ -272,10 +303,11 @@ def run_status(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
             maps_dir = ddir / cfg.maps.output_subdir if cfg.maps.output_subdir else ddir
             n_maps = len(list(maps_dir.glob("*_map.jpg"))) if maps_dir.is_dir() else 0
             n_onx = len(list(maps_dir.glob("*_annotated.gpx"))) if maps_dir.is_dir() else 0
+            has_daysum = "YES" if d_str in day_summary_dates else "-"
             has_manual = "YES" if d_str in cfg.story_units.manual_splits else "-"
             print(
                 f"{d_str:<12} {len(u_dirs):>6} {n_items:>6} {f'{n_desc}/{len(u_dirs)}':>7} "
-                f"{has_manifest:>8} {n_maps:>6} {n_onx:>8} {has_manual:>12}"
+                f"{has_daysum:>6} {has_manifest:>8} {n_maps:>6} {n_onx:>8} {has_manual:>12}"
             )
     else:
         print("\nNo exported day folders under output/ yet (run `python cairn.py units --all`).")

@@ -165,6 +165,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "tagging": {
         "sync_to_review": False,
+        "tag_overview_maps": False,
         "google_photos_warn_chars": 1000,
         "iptc_max_bytes": 2000,
         "instagram_story_max_chars": 2200,
@@ -362,9 +363,10 @@ class GoogleDriveConfig:
 
 @dataclass(frozen=True)
 class TaggingConfig:
-    """Metadata length thresholds and optional ``_review/`` copy controls."""
+    """Metadata length thresholds, overview-map tagging, and optional ``_review/`` copy controls."""
 
     sync_to_review: bool
+    tag_overview_maps: bool
     google_photos_warn_chars: int
     iptc_max_bytes: int
     instagram_story_max_chars: int
@@ -836,6 +838,7 @@ def config_to_serializable_dict(cfg: CairnConfig) -> dict[str, Any]:
         },
         "tagging": {
             "sync_to_review": cfg.tagging.sync_to_review,
+            "tag_overview_maps": cfg.tagging.tag_overview_maps,
             "google_photos_warn_chars": cfg.tagging.google_photos_warn_chars,
             "iptc_max_bytes": cfg.tagging.iptc_max_bytes,
             "instagram_story_max_chars": cfg.tagging.instagram_story_max_chars,
@@ -1222,6 +1225,7 @@ def load_config(
     tag_sec = merged["tagging"]
     tagging_cfg = TaggingConfig(
         sync_to_review=bool(tag_sec["sync_to_review"]),
+        tag_overview_maps=bool(tag_sec["tag_overview_maps"]),
         google_photos_warn_chars=int(tag_sec["google_photos_warn_chars"]),
         iptc_max_bytes=int(tag_sec["iptc_max_bytes"]),
         instagram_story_max_chars=int(tag_sec["instagram_story_max_chars"]),

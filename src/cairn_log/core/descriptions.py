@@ -28,6 +28,7 @@ UNIT_DAY_RE = re.compile(r"^Day(\d+)_", re.IGNORECASE)
 BUNDLE_BEGIN_RE = re.compile(r"^<!-- BEGIN FILE: (.+?) -->$")
 BUNDLE_END_RE = re.compile(r"^<!-- END FILE: (.+?) -->$")
 BUNDLE_DAY_RE = re.compile(r"^(Day\d{2})_\d{2}_descriptions\.md$")
+SUMMARY_FILE_RE = re.compile(r"^(?:trip_summary|Day\d+_summary)\.md$", re.IGNORECASE)
 
 
 @dataclass
@@ -199,6 +200,7 @@ def discover_description_files(descriptions_dir: Path) -> list[Path]:
         if p.is_file()
         and not p.name.startswith("_")
         and p.name.lower() not in {"readme.md", "manifest.md"}
+        and not SUMMARY_FILE_RE.match(p.name)
     )
 
 
@@ -278,12 +280,17 @@ def bundle_descriptions(src_root: Path, out_dir: Path, dry_run: bool = False) ->
     return written
 
 
-def split_descriptions(bundle_path: Path, dst_root: Path, dry_run: bool = False) -> int:
-    """Split edited ``DayXX_all.md`` bundle file(s) back into per-unit description files."""
+def split_descriptions(
+    bundle_path: Path,
+    dst_root: Path,
+    dry_run: bool = False,
+    glob_pattern: str = "Day*_all.md",
+) -> int:
+    """Split edited bundle file(s) (``DayXX_all.md`` or ``trip_summaries.md``) back into ``descriptions/``."""
     if not bundle_path.exists():
         raise FileNotFoundError(f"Bundle target not found: {bundle_path.resolve()}")
 
-    targets = sorted(bundle_path.glob("Day*_all.md")) if bundle_path.is_dir() else [bundle_path]
+    targets = sorted(bundle_path.glob(glob_pattern)) if bundle_path.is_dir() else [bundle_path]
     written = 0
 
     for bfile in targets:
@@ -317,5 +324,5 @@ def split_descriptions(bundle_path: Path, dst_root: Path, dry_run: bool = False)
         if current_rel is not None:
             raise ValueError(f"Unclosed BEGIN marker in {bfile}: {current_rel}")
 
-    print(f"Done ({written} unit file(s) {'checked' if dry_run else 'written'}).")
+    print(f"Done ({written} file(s) {'checked' if dry_run else 'written'}).")
     return written

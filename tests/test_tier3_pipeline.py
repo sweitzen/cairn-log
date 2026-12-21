@@ -622,5 +622,196 @@ class TestTier3EndToEndWorkflow(unittest.TestCase):
                 os.chdir(orig_cwd)
 
 
+    def test_day_summaries_trip_summary_and_overview_map_tagging(self) -> None:
+        """Verify Option A summaries (trip_summary.md + DayXX_summary.md), --for-summary bundle, unbundle, status, and overview-map tagging."""
+        from cairn_log.cli import main as cli_main
+        from cairn_log.core.descriptions import discover_description_files
+        from cairn_log.core.summaries import (
+            discover_day_summary_files,
+            find_trip_summary_file,
+            parse_day_summary_file,
+            parse_trip_summary_file,
+        )
+        from cairn_log.core.yaml_io import load_yaml_file
+
+        orig_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ws = t / "repo_ws"
+            ws.mkdir()
+            shutil.copy2(REPO_ROOT / "config.yml", ws / "config.yml")
+
+            raw_dir = t / "raw_photos/2026-11-22"
+            shots = [
+                ("20261122_140000.jpg", "2026:11:22 14:00:00", 36.0607, -112.2121),
+                ("20261122_140500.jpg", "2026:11:22 14:05:00", 36.0604, -112.2140),
+                ("20261122_141000.jpg", "2026:11:22 14:10:00", 36.0602, -112.2160),
+                ("20261122_141500.jpg", "2026:11:22 14:15:00", 36.0600, -112.2190),
+            ]
+            for fn, dt_s, lat, lon in shots:
+                _make_geotagged_jpg(raw_dir / fn, dt_s, lat, lon, 1800.0)
+
+            # Create a lightweight fake exiftool executable (Python script) to verify exact JSON records written!
+            exif_log = t / "exiftool_invocations.json"
+            mock_exif = t / "mock_exiftool.py"
+            mock_exif.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"log_path = Path({str(exif_log)!r})\n"
+                "args = sys.argv[1:]\n"
+                "json_arg = [a for a in args if a.startswith('-json=')]\n"
+                "if json_arg:\n"
+                "    rec_path = Path(json_arg[0].split('=', 1)[1])\n"
+                "    recs = json.loads(rec_path.read_text(encoding='utf-8'))\n"
+                "    prev = json.loads(log_path.read_text(encoding='utf-8')) if log_path.exists() else []\n"
+                "    prev.extend(recs)\n"
+                "    log_path.write_text(json.dumps(prev, indent=2), encoding='utf-8')\n"
+                "    print(f'    {len(recs)} image files updated')\n"
+                "elif '-json' in args:\n"
+                "    recs = json.loads(log_path.read_text(encoding='utf-8')) if log_path.exists() else []\n"
+                "    out = []\n"
+                "    for r in recs:\n"
+                "        out.append({\n"
+                "            'SourceFile': r['SourceFile'],\n"
+                "            'Title': r.get('XMP-dc:Title'),\n"
+                "            'Description': r.get('XMP-dc:Description'),\n"
+                "            'Subject': r.get('XMP-dc:Subject'),\n"
+                "        })\n"
+                "    print(json.dumps(out))\n",
+                encoding="utf-8",
+            )
+            mock_exif.chmod(0o755)
+
+            try:
+                os.chdir(ws)
+                self.assertEqual(
+                    cli_main(["init", "2026-11-22-sum-test", "--tz", "America/Phoenix", "--tz-label", "MST", "--photos", str(raw_dir)]),
+                    0,
+                )
+                trip_dir = ws / "trips/2026-11-22-sum-test"
+                self.assertEqual(cli_main(["synth", "--all", "--mode", "breadcrumb", "--elevation", "exif", "--title", "hermit-trail"]), 0)
+                self.assertEqual(cli_main(["units", "--all"]), 0)
+
+                # Populate field_notes.md (1 public, 1 private) + 1 unit description
+                (trip_dir / "field_notes.md").write_text(
+                    "## Trip\n- Public trip reflection.\n- [private] Secret trip note.\n\n"
+                    "## 2026-11-22\n- [14:05] Steep switchbacks off the rim.\n",
+                    encoding="utf-8",
+                )
+                desc_day = trip_dir / "descriptions/2026-11-22"
+                desc_day.mkdir(parents=True, exist_ok=True)
+                (desc_day / "Day01_01_descriptions.md").write_text(
+                    '---\nunit: Day01_01\ndate: 2026-11-22\ntitle: "Hermit Trail Rim Descent"\n'
+                    'location: "Hermit Trail"\ntrail_mile: "0.00 → 0.45 mi"\n'
+                    'elevation_ft: "5,906 → 5,906 ft"\ntime: "2:00 PM – 2:15 PM MST"\n'
+                    'expected_count: 4\ntags:\n  - Grand Canyon\n  - Day01_01\n---\n\n'
+                    '## Story\n\nStepped off the South Rim onto the Hermit Trail.\n\n'
+                    '## Media\n\n'
+                    '- **#01** (`20261122_140000.jpg`): MEDIA_ONLY_MARKER_01.\n'
+                    '- **#02** (`20261122_140500.jpg`): MEDIA_ONLY_MARKER_02.\n'
+                    '- **#03** (`20261122_141000.jpg`): MEDIA_ONLY_MARKER_03.\n'
+                    '- **#04** (`20261122_141500.jpg`): MEDIA_ONLY_MARKER_04.\n',
+                    encoding="utf-8",
+                )
+
+                # 1. `cairn bundle --for-summary` builds compact trip_summary_input.md (strips ## Media & private notes)
+                self.assertEqual(cli_main(["bundle", "--for-summary"]), 0)
+                sum_in = trip_dir / "output/_bundles/trip_summary_input.md"
+                self.assertTrue(sum_in.is_file())
+                sum_in_txt = sum_in.read_text(encoding="utf-8")
+                self.assertIn("Stepped off the South Rim onto the Hermit Trail.", sum_in_txt)
+                self.assertIn("Public trip reflection.", sum_in_txt)
+                self.assertIn("Steep switchbacks off the rim.", sum_in_txt)
+                self.assertNotIn("MEDIA_ONLY_MARKER_01", sum_in_txt)
+                self.assertNotIn("Secret trip note.", sum_in_txt)
+                self.assertIn("2026-11-22/Day01_summary.md", sum_in_txt)
+                self.assertIn("trip_summary.md", sum_in_txt)
+
+                # 2. Simulate LLM returning `output/_bundles/trip_summaries.md`, then `cairn unbundle --summaries`
+                bundles_dir = trip_dir / "output/_bundles"
+                (bundles_dir / "trip_summaries.md").write_text(
+                    "<!-- BEGIN FILE: trip_summary.md -->\n"
+                    "---\n"
+                    'trip: "2026-11-22-sum-test"\n'
+                    'title: "Grand Canyon Hermit Loop"\n'
+                    'dates: "2026-11-22 → 2026-11-22"\n'
+                    "days: 1\n"
+                    'distance_mi: "0.45 mi"\n'
+                    "tags:\n  - Grand Canyon\n"
+                    "---\n\n"
+                    "## Intro\n\nOpening arc for the canyon test.\n\n"
+                    "## Outro\n\nClosing reflection back on the rim.\n"
+                    "<!-- END FILE: trip_summary.md -->\n\n"
+                    "<!-- BEGIN FILE: 2026-11-22/Day01_summary.md -->\n"
+                    "---\n"
+                    "day: Day01\n"
+                    "date: 2026-11-22\n"
+                    'title: "Day 1: South Rim Descent"\n'
+                    'route: "Hermit Trail"\n'
+                    'distance_mi: "0.45 mi"\n'
+                    'elevation_ft: "5,906 → 5,906 ft"\n'
+                    "tags:\n  - Grand Canyon\n  - Day01\n"
+                    "---\n\n"
+                    "## Summary\n\nCool afternoon descent off the South Rim into Hermit Gorge.\n"
+                    "<!-- END FILE: 2026-11-22/Day01_summary.md -->\n",
+                    encoding="utf-8",
+                )
+
+                self.assertEqual(cli_main(["unbundle", "--summaries", "--dry-run"]), 0)
+                self.assertFalse((trip_dir / "descriptions/trip_summary.md").exists())
+
+                self.assertEqual(cli_main(["unbundle", "--summaries"]), 0)
+                self.assertTrue((trip_dir / "descriptions/trip_summary.md").is_file())
+                self.assertTrue((trip_dir / "descriptions/2026-11-22/Day01_summary.md").is_file())
+
+                # 3. Verify unit discovery ignores summaries & parsers read them cleanly
+                unit_mds = discover_description_files(trip_dir / "descriptions")
+                self.assertEqual([p.name for p in unit_mds], ["Day01_01_descriptions.md"])
+                self.assertEqual(len(discover_day_summary_files(trip_dir / "descriptions")), 1)
+                ts = parse_trip_summary_file(find_trip_summary_file(trip_dir / "descriptions"))
+                self.assertIn("Opening arc", ts.intro)
+                self.assertIn("Closing reflection", ts.outro)
+                ds = parse_day_summary_file(trip_dir / "descriptions/2026-11-22/Day01_summary.md")
+                self.assertEqual(ds.overview_map_filename, "Day01_overview_map.jpg")
+
+                # Re-bundling existing summaries works cleanly
+                self.assertEqual(cli_main(["bundle", "--summaries", "--dry-run"]), 0)
+
+                # 4. Before maps exist, `--overview-maps-only --dry-run` gracefully skips unrendered overview map
+                self.assertEqual(cli_main(["tag", "--overview-maps-only", "--dry-run"]), 0)
+                # Regular unit dry-run ignores summaries by default and passes cleanly
+                self.assertEqual(cli_main(["tag", "--all", "--dry-run"]), 0)
+
+                # 5. Render offline map cards (creates Day01_overview_map.jpg) then tag it via mock ExifTool!
+                self.assertEqual(cli_main(["maps", "--all", "--offline"]), 0)
+                ov_map = trip_dir / "output/2026-11-22/_maps/Day01_overview_map.jpg"
+                self.assertTrue(ov_map.is_file())
+
+                self.assertEqual(cli_main(["tag", "--overview-maps-only", "--dry-run", "--strict"]), 0)
+                self.assertEqual(
+                    cli_main(["tag", "--overview-maps-only", "--verify", "--exiftool", str(mock_exif)]),
+                    0,
+                )
+
+                # Verify exact ExifTool metadata payload written for Day01_overview_map.jpg
+                logged = json.loads(exif_log.read_text(encoding="utf-8"))
+                self.assertEqual(len(logged), 1)
+                rec = logged[0]
+                self.assertTrue(rec["SourceFile"].endswith("Day01_overview_map.jpg"))
+                self.assertEqual(rec["XMP-dc:Title"], "Day 1: South Rim Descent")
+                self.assertEqual(rec["IPTC:ObjectName"], "Day 1: South Rim Descent")
+                self.assertEqual(rec["XMP-dc:Description"], "Cool afternoon descent off the South Rim into Hermit Gorge.")
+                self.assertEqual(rec["IPTC:Caption-Abstract"], "Cool afternoon descent off the South Rim into Hermit Gorge.")
+                self.assertEqual(rec["XMP-dc:Subject"], ["Grand Canyon", "Day01"])
+
+                # 6. `status` and `_resolved_config.yml` both reflect summaries & tag_overview_maps
+                self.assertEqual(cli_main(["status"]), 0)
+                snap = load_yaml_file(trip_dir / "output/_resolved_config.yml")
+                self.assertIn("tag_overview_maps", snap["tagging"])
+            finally:
+                os.chdir(orig_cwd)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

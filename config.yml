@@ -227,6 +227,7 @@ google_drive:
 # -----------------------------------------------------------------------------
 tagging:
   sync_to_review: false          # Opt-in: copy descriptions into _review/ (unneeded in trips/<slug>/)
+  tag_overview_maps: false       # Opt-in: embed DayXX_summary.md into DayXX_overview_map.jpg via ExifTool
   google_photos_warn_chars: 1000
   iptc_max_bytes: 2000
   instagram_story_max_chars: 2200

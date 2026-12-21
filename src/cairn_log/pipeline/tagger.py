@@ -18,6 +18,13 @@ from typing import Any
 
 from cairn_log.config import CairnConfig, DEFAULT_CONFIG_PATH, load_config, save_resolved_config
 from cairn_log.core.photo_sources import match_exclude_pattern
+from cairn_log.core.summaries import (
+    DaySummary,
+    discover_day_summary_files,
+    filter_day_summaries,
+    find_duplicate_day_summaries,
+    parse_day_summary_file,
+)
 from cairn_log.core.descriptions import (
     MediaEntry,
     StoryUnitDescription,
@@ -566,6 +573,190 @@ def verify_sample_readback(
 
 
 
+@dataclass
+class OverviewMapValidationResult:
+    """Validation outcome pairing one ``DayXX_summary.md`` with its ``DayXX_overview_map.jpg``."""
+
+    summary: DaySummary
+    map_path: Path | None
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    missing_map: bool = False
+
+    @property
+    def ok(self) -> bool:
+        """Return ``True`` when the summary is valid and its target overview map exists."""
+        return (not self.errors) and (not self.missing_map) and (self.map_path is not None)
+
+
+def resolve_overview_map_path(
+    summary: DaySummary,
+    output_root: Path,
+    maps_subdir: str = "_maps",
+) -> Path | None:
+    """Locate ``output/<date>/_maps/DayXX_overview_map.jpg`` for a parsed ``DaySummary``."""
+    if not output_root.exists():
+        return None
+
+    target_name = summary.overview_map_filename
+    if summary.date:
+        day_dir = output_root / summary.date
+        maps_dir = day_dir / maps_subdir if maps_subdir else day_dir
+        direct = maps_dir / target_name
+        if direct.is_file():
+            return direct
+        if maps_dir.is_dir():
+            low_target = target_name.lower()
+            for cand in maps_dir.iterdir():
+                if cand.is_file() and cand.name.lower() == low_target:
+                    return cand
+
+    # Fallback search across date directories if date is omitted or differs
+    pattern = f"*/{maps_subdir}/{target_name}" if maps_subdir else f"*/{target_name}"
+    matches = sorted(p for p in output_root.glob(pattern) if p.is_file())
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def validate_day_summary(
+    summary: DaySummary,
+    output_root: Path,
+    maps_subdir: str = "_maps",
+    strict: bool = False,
+    cfg: CairnConfig | None = None,
+) -> OverviewMapValidationResult:
+    """Validate one ``DayXX_summary.md`` against IPTC/XMP limits and locate ``DayXX_overview_map.jpg``."""
+    iptc_max = cfg.tagging.iptc_max_bytes if cfg else IPTC_CAPTION_MAX_BYTES
+    insta_max = cfg.tagging.instagram_story_max_chars if cfg else INSTAGRAM_STORY_MAX_CHARS
+
+    map_path = resolve_overview_map_path(summary, output_root, maps_subdir=maps_subdir)
+    res = OverviewMapValidationResult(
+        summary=summary,
+        map_path=map_path,
+        missing_map=(map_path is None),
+    )
+
+    if not summary.summary.strip():
+        res.errors.append(f"{summary.source_path.name}: Empty ## Summary section — nothing to embed.")
+
+    if summary.title and len(summary.title) > 64:
+        msg = (
+            f"Frontmatter title is {len(summary.title)} chars (> 64-char legacy IPTC:ObjectName limit); "
+            "XMP-dc:Title and EXIF:XPTitle keep the full string."
+        )
+        if strict:
+            res.errors.append(msg)
+        else:
+            res.warnings.append(msg)
+
+    sum_bytes = len(summary.summary.encode("utf-8"))
+    if sum_bytes > iptc_max:
+        msg = (
+            f"## Summary is {sum_bytes:,} UTF-8 bytes (> {iptc_max:,}-byte IPTC:Caption-Abstract cap); "
+            "XMP-dc:Description and EXIF:XPComment preserve the full text."
+        )
+        if strict:
+            res.errors.append(msg)
+        else:
+            res.warnings.append(msg)
+    elif len(summary.summary) > insta_max:
+        msg = f"## Summary is {len(summary.summary):,} chars (exceeds {insta_max:,}-char limit)."
+        if strict:
+            res.errors.append(msg)
+        else:
+            res.warnings.append(msg)
+
+    return res
+
+
+def apply_overview_map_metadata(
+    validation: OverviewMapValidationResult,
+    exiftool_bin: Path,
+    cfg: CairnConfig | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Embed a validated ``DayXX_summary.md`` title, tags, and summary into ``DayXX_overview_map.jpg``."""
+    assert validation.map_path is not None
+    video_exts = cfg.media.video_exts if cfg else VIDEO_EXTS
+    summary = validation.summary
+    record = build_exiftool_record(
+        file_path=validation.map_path,
+        description=summary.summary,
+        title=summary.title,
+        tags=summary.tags,
+        video_exts=video_exts,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="cairn_exif_map_") as tmp_dir:
+        tmp = Path(tmp_dir)
+        json_path = tmp / "metadata.json"
+        files_path = tmp / "files.txt"
+        json_path.write_text(json.dumps([record], ensure_ascii=False, indent=2), encoding="utf-8")
+        files_path.write_text(record["SourceFile"] + "\n", encoding="utf-8")
+
+        cmd = [
+            str(exiftool_bin),
+            f"-json={json_path}",
+            "-charset", "utf8",
+            "-charset", "filename=utf8",
+            "-charset", "iptc=utf8",
+            "-api", "LargeFileSupport=1",
+            "-overwrite_original",
+            "-P",
+            "-@", str(files_path),
+        ]
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+
+
+def verify_overview_map_readback(map_path: Path, exiftool_bin: Path) -> list[str]:
+    """Read back written EXIF/IPTC/XMP tags from a tagged ``DayXX_overview_map.jpg``."""
+    cmd = [
+        str(exiftool_bin),
+        "-json",
+        "-charset", "utf8",
+        "-charset", "filename=utf8",
+        "-XMP-dc:Title",
+        "-XMP-dc:Description",
+        "-XMP-dc:Subject",
+        "-IPTC:Caption-Abstract",
+        "-EXIF:XPComment",
+        str(map_path.resolve()),
+    ]
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return [f"  [VERIFY-WARN] Could not read back tags: {proc.stderr.strip()}"]
+    try:
+        parsed = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return ["  [VERIFY-WARN] Unexpected non-JSON response during read-back."]
+
+    lines: list[str] = []
+    for item in parsed:
+        fname = Path(item.get("SourceFile", "")).name
+        title_v = item.get("Title") or "-"
+        desc_v = item.get("Description") or item.get("Caption-Abstract") or item.get("XPComment") or "-"
+        if isinstance(desc_v, str) and len(desc_v) > 72:
+            desc_v = desc_v[:69] + "..."
+        subj_v = item.get("Subject")
+        tags_s = ", ".join(subj_v) if isinstance(subj_v, list) else str(subj_v or "-")
+        lines.append(f"  [VERIFY] {fname}: Title='{title_v}' | Tags=[{tags_s}] | Desc='{desc_v}'")
+    return lines
+
+
 def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
     """Register ``tag`` subcommand arguments onto ``parser``."""
     parser.add_argument("--unit", nargs="+", help="Specific story-unit ID(s) to process (e.g., Day01_01 Day01_02).")
@@ -577,6 +768,25 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
     rev_group = parser.add_mutually_exclusive_group()
     rev_group.add_argument("--copy-review", dest="copy_review", action="store_true", default=None, help="Copy validated descriptions into _review/ (off by default).")
     rev_group.add_argument("--no-copy-review", dest="copy_review", action="store_false", help="Skip copying validated descriptions into _review/.")
+    ov_group = parser.add_mutually_exclusive_group()
+    ov_group.add_argument(
+        "--tag-overview-maps",
+        dest="tag_overview_maps",
+        action="store_true",
+        default=None,
+        help="Embed DayXX_summary.md title, tags, and summary into DayXX_overview_map.jpg (off by default).",
+    )
+    ov_group.add_argument(
+        "--no-tag-overview-maps",
+        dest="tag_overview_maps",
+        action="store_false",
+        help="Skip embedding DayXX_summary.md into DayXX_overview_map.jpg even if enabled in config.",
+    )
+    parser.add_argument(
+        "--overview-maps-only",
+        action="store_true",
+        help="Only tag DayXX_overview_map.jpg files from DayXX_summary.md (skip story-unit media).",
+    )
     parser.add_argument("--descriptions-dir", type=Path, default=None, help="Override paths.descriptions_dir.")
     parser.add_argument("--output-dir", type=Path, default=None, help="Override paths.output_dir.")
     parser.add_argument("--exiftool", type=Path, default=None, help="Override paths.exiftool_path.")
@@ -600,37 +810,63 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
     descriptions_dir = args.descriptions_dir or cfg.paths.descriptions_dir
     output_dir = args.output_dir or cfg.paths.output_dir
     copy_to_review = cfg.tagging.sync_to_review if args.copy_review is None else args.copy_review
+    overview_maps_only = bool(getattr(args, "overview_maps_only", False))
+    tag_ov_arg = getattr(args, "tag_overview_maps", None)
+    do_overview_maps = True if overview_maps_only else (
+        cfg.tagging.tag_overview_maps if tag_ov_arg is None else tag_ov_arg
+    )
     review_subdir = cfg.paths.review_subdir
+    maps_subdir = cfg.maps.output_subdir
 
     print("=" * 96)
     print(
         f"CAIRN-LOG :: MEDIA METADATA TAGGER  "
         f"(dry_run={args.dry_run}, strict={args.strict}, verify={args.verify}, "
-        f"sync_review={copy_to_review})"
+        f"sync_review={copy_to_review}, overview_maps={do_overview_maps})"
     )
     print("=" * 96)
 
-    md_files = discover_description_files(descriptions_dir)
-    if not md_files:
-        print(f"No .md description files found in {descriptions_dir.resolve()}.")
-        return 0
-
-    parsed: list[StoryUnitDescription] = []
+    targets: list[StoryUnitDescription] = []
     parse_errors = 0
-    for md_path in md_files:
-        try:
-            parsed.append(parse_description_file(md_path))
-        except Exception as exc:
-            parse_errors += 1
-            print(f"[PARSE ERROR] {md_path}: {exc}")
+    if not overview_maps_only:
+        md_files = discover_description_files(descriptions_dir)
+        if not md_files and not do_overview_maps:
+            print(f"No .md description files found in {descriptions_dir.resolve()}.")
+            return 0
+        parsed: list[StoryUnitDescription] = []
+        for md_path in md_files:
+            try:
+                parsed.append(parse_description_file(md_path))
+            except Exception as exc:
+                parse_errors += 1
+                print(f"[PARSE ERROR] {md_path}: {exc}")
+        targets = parsed if args.all else filter_descriptions(parsed, args.unit, args.day)
+        targets.sort(key=lambda d: (d.date or "", d.unit.lower(), str(d.source_path)))
 
-    targets = parsed if args.all else filter_descriptions(parsed, args.unit, args.day)
-    if not targets:
-        print("No matching description files for the requested --unit / --day filter.")
+    # Discover optional DayXX_summary.md files when overview-map tagging is enabled
+    ov_targets: list[DaySummary] = []
+    run_ov_stage = do_overview_maps and (overview_maps_only or not args.unit or bool(args.day) or bool(args.all))
+    if run_ov_stage:
+        summary_files = discover_day_summary_files(descriptions_dir)
+        parsed_ov: list[DaySummary] = []
+        for sm_path in summary_files:
+            try:
+                parsed_ov.append(parse_day_summary_file(sm_path))
+            except Exception as exc:
+                parse_errors += 1
+                print(f"[PARSE ERROR] {sm_path}: {exc}")
+        ov_targets = parsed_ov if (args.all or not args.day) else filter_day_summaries(parsed_ov, args.day)
+        ov_targets.sort(key=lambda s: (s.date or "", s.canonical_day_id.lower(), str(s.source_path)))
+
+    if not targets and not ov_targets:
+        if overview_maps_only:
+            print(f"No matching DayXX_summary.md files found in {descriptions_dir.resolve()}.")
+        else:
+            print("No matching description files for the requested --unit / --day filter.")
         return 1 if parse_errors else 0
 
-    targets.sort(key=lambda d: (d.date or "", d.unit.lower(), str(d.source_path)))
     dup_units = find_duplicate_units(targets)
+    dup_days = find_duplicate_day_summaries(ov_targets)
 
     exiftool_bin: Path | None = None
     if not args.dry_run:
@@ -641,7 +877,10 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
     units_failed = parse_errors
     total_files_tagged = 0
     total_review_synced = 0
+    ov_ok = 0
+    ov_skipped = 0
     reported_dup_units: set[str] = set()
+    reported_dup_days: set[str] = set()
 
     for desc in targets:
         uid_low = desc.unit.lower()
@@ -730,6 +969,81 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
             for vline in verify_sample_readback(val, exiftool_bin, cfg=cfg):
                 print(vline)
 
+    # Optional stage: embed DayXX_summary.md metadata into DayXX_overview_map.jpg
+    for summary in ov_targets:
+        did_low = summary.canonical_day_id.lower()
+        if did_low in dup_days:
+            if did_low not in reported_dup_days:
+                reported_dup_days.add(did_low)
+                units_failed += 1
+                dups = ", ".join(str(s.source_path) for s in dup_days[did_low])
+                print(f"\n[{summary.canonical_day_id} overview] [ERROR] Duplicate day summary files found:")
+                print(f"  Files : {dups}")
+                print("  [SKIP]  Remove or archive the duplicate summary — overview map untouched.")
+            continue
+
+        ov_val = validate_day_summary(summary, output_dir, maps_subdir=maps_subdir, strict=args.strict, cfg=cfg)
+        rel_src = summary.source_path
+        try:
+            rel_src = summary.source_path.relative_to(descriptions_dir)
+        except ValueError:
+            pass
+
+        print(f"\n[{summary.canonical_day_id} overview] {rel_src} -> {ov_val.map_path or '<NOT RENDERED YET>'}")
+        if summary.title:
+            print(f"  Title   : {summary.title}")
+        if summary.tags:
+            print(f"  Tags    : {', '.join(summary.tags)}")
+        print(f"  Summary : {len(summary.summary):,} chars ({len(summary.summary.encode('utf-8')):,} UTF-8 bytes)")
+
+        for warn in ov_val.warnings:
+            print(f"  [WARN]  {warn}")
+
+        if ov_val.errors:
+            units_failed += 1
+            for err in ov_val.errors:
+                print(f"  [ERROR] {err}")
+            print("  [SKIP]  Validation failed — overview map untouched.")
+            continue
+
+        if ov_val.missing_map:
+            ov_skipped += 1
+            print(
+                f"  [SKIP]  {summary.overview_map_filename} not found under {output_dir} "
+                "(run `cairn maps` first, then `cairn tag --overview-maps-only`)."
+            )
+            continue
+
+        assert ov_val.map_path is not None
+        if args.dry_run:
+            ov_ok += 1
+            print(f"  [DRY-RUN OK] Ready to embed day summary into {ov_val.map_path.name}.")
+            continue
+
+        assert exiftool_bin is not None
+        proc = apply_overview_map_metadata(ov_val, exiftool_bin, cfg=cfg)
+        if proc.returncode != 0:
+            units_failed += 1
+            print(f"  [EXIFTOOL ERROR] exit={proc.returncode}")
+            if proc.stdout.strip():
+                print(f"    stdout: {proc.stdout.strip()}")
+            if proc.stderr.strip():
+                print(f"    stderr: {proc.stderr.strip()}")
+            continue
+
+        ov_ok += 1
+        total_files_tagged += 1
+        summary_line = " | ".join(ln.strip() for ln in proc.stdout.splitlines() if ln.strip())
+        print(f"  [OK] Tagged overview map {ov_val.map_path.name}. ({summary_line or 'done'})")
+        if proc.stderr.strip():
+            for err_ln in proc.stderr.splitlines():
+                if err_ln.strip():
+                    print(f"  [EXIFTOOL NOTE] {err_ln.strip()}")
+
+        if args.verify:
+            for vline in verify_overview_map_readback(ov_val.map_path, exiftool_bin):
+                print(vline)
+
     print("\n" + "=" * 96)
     if args.dry_run:
         mode_lbl = "VALIDATED (dry-run)"
@@ -738,11 +1052,15 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
             f", {total_review_synced} synced" if copy_to_review else ""
         )
         mode_lbl = f"TAGGED ({total_files_tagged} files{sync_lbl})"
-    if (not args.dry_run) and units_ok > 0:
+    if (not args.dry_run) and (units_ok > 0 or ov_ok > 0):
         snap = save_resolved_config(cfg, command_name="tag")
         print(f"Config snap : {snap}")
 
-    print(f"SUMMARY: {units_ok} unit(s) {mode_lbl}, {units_failed} failed.")
+    ov_part = ""
+    if ov_ok or ov_skipped:
+        skip_s = f", {ov_skipped} unrendered skipped" if ov_skipped else ""
+        ov_part = f", {ov_ok} overview map(s){skip_s}"
+    print(f"SUMMARY: {units_ok} unit(s){ov_part} {mode_lbl}, {units_failed} failed.")
     return 1 if units_failed > 0 else 0
 
 

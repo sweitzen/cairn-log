@@ -82,7 +82,7 @@ cairn-log/
         ├── waypoints.csv            # Optional named route landmarks
         ├── field_notes.md           # Optional timestamped/GPS/frame-anchored trail notes log
         ├── gpx/                     # Recorded (.gpx) or synthesized (photo-*.gpx) tracks
-        ├── descriptions/            # Master human-edited DayXX_YY_descriptions.md files
+        ├── descriptions/            # Master unit files + optional trip_summary.md & DayXX_summary.md
         └── output/                  # 100% disposable & regenerable outputs for this trip
             ├── _resolved_config.yml # Auto-saved exact effective config snapshot for future rebuilds
             ├── gpx_tracks.xlsx
@@ -120,9 +120,9 @@ cairn-log/
 | **`excel`** | Convert GPX tracks to multi-tab `output/gpx_tracks.xlsx` & optional Google Sheet | `python cairn.py excel --local-only` / `python cairn.py excel --sheet-title "Trip GPX"` |
 | **`units`** | Partition media into ≤ 24-item story units (`DayXX_YY/`), `manifest.md` & optional contact sheets | `python cairn.py units --all` / `python cairn.py units --day 1 --sheets` |
 | **`sync-splits`** | Capture manual `output/<date>/DayXX_YY/` splits (`story_units.manual_splits`) and/or culled photos (`media.exclude_files`) into `trip.yml` | `python cairn.py sync-splits --with-excludes` / `python cairn.py sync-splits --excludes-only --dry-run` |
-| **`bundle`** | Combine daily `DayXX_YY_descriptions.md` files into `output/_bundles/DayXX_all.md` for cross-day LLM editing | `python cairn.py bundle` |
-| **`unbundle`** | Split edited `DayXX_all.md` review bundle(s) back into per-unit description files | `python cairn.py unbundle --dry-run` / `python cairn.py unbundle` |
-| **`tag`** | Validate 1-to-1 filename alignment & embed UTF-8 EXIF/IPTC/XMP/QuickTime tags via ExifTool | `python cairn.py tag --all --dry-run` / `python cairn.py tag --day 1 --verify` |
+| **`bundle`** | Combine unit descriptions (`DayXX_all.md`), build compact summary input (`--for-summary`), or bundle summaries (`--summaries`) | `python cairn.py bundle` / `python cairn.py bundle --for-summary` |
+| **`unbundle`** | Split edited `DayXX_all.md` or `trip_summaries.md` (`--summaries`) back into `descriptions/` | `python cairn.py unbundle --dry-run` / `python cairn.py unbundle --summaries` |
+| **`tag`** | Validate descriptions & embed UTF-8 EXIF/IPTC/XMP/QuickTime tags (plus optional `DayXX_overview_map.jpg` summaries) | `python cairn.py tag --all --verify` / `python cairn.py tag --overview-maps-only --verify` |
 | **`maps`** | Render `Esri.TopoHybrid` / `USGS.Hybrid` map cards (3DEP vector contours + GNIS names + 3-tier camera view wedges) & export optional onX GPX | `python cairn.py maps --all --gpx --combine-gpx` / `python cairn.py maps --day 1 --offline` |
 | **`clean-cache`** | Report or wipe disposable `.cache/` map tiles & OpenRouteService routes | `python cairn.py clean-cache` / `python cairn.py clean-cache --yes` |
 
@@ -143,7 +143,8 @@ src/cairn_log/
 │   ├── media_io.py         # Unified EXIF + MP4 mvhd metadata extraction & HEIC registration
 │   ├── photo_sources.py    # Non-destructive sources.yml / local folder discovery & collision checks
 │   ├── descriptions.py     # Decoupled DayXX_YY_descriptions.md parser, filter & bundle/unbundle
-│   └── field_notes.py      # Optional field_notes.md parser, privacy filter & GPX/unit matcher
+│   ├── field_notes.py      # Optional field_notes.md parser, privacy filter & GPX/unit matcher
+│   └── summaries.py        # DayXX_summary.md & trip_summary.md parser + compact --for-summary bundler
 ├── terrain/                # Shared geospatial web services & disk caches
 │   ├── tiles.py            # Basemap presets (Esri.TopoHybrid, USGS.Hybrid, USTopo, OpenTopoMap) & XYZ stitcher
 │   ├── dem.py              # USGS 3DEP 10m F32 DEM fetcher, bilinear sampler, vector contours & dynamic labels
@@ -503,6 +504,87 @@ untouched unless you spot a clear error), specifically flagging:
 
 Report what still stands out first; once I approve, apply a focused `## Story`-only polish pass in clean multi-day
 batches.
+````
+
+---
+
+### Phase 3: Day-Level Summaries & Trip Intro / Outro *(Optional)*
+
+Once Phase 2's whole-trip audit is locked in, you can optionally add the upper two zoom levels of your archive—**`DayXX_summary.md`** chapter arcs (pairing 1-to-1 with `DayXX_overview_map.jpg`) and **`trip_summary.md`** (`## Intro` + `## Outro`)—stored cleanly alongside your unit files under `trips/<slug>/descriptions/`:
+
+```text
+descriptions/
+├── trip_summary.md                   # Trip-wide ## Intro & ## Outro
+└── 2026-11-22/
+    ├── Day01_summary.md              # Day 1 chapter arc (optional EXIF/IPTC caption for Day01_overview_map.jpg)
+    ├── Day01_01_descriptions.md
+    └── ...
+```
+
+1. **Generate a compact summary input packet:**
+   ```bash
+   python cairn.py bundle --for-summary
+   ```
+   Writes `trips/<slug>/output/_bundles/trip_summary_input.md`—combining exact GPX telemetry tables, your audited `## Story` unit narratives (stripping `## Media` per-photo lines to cut token size by ~75%), and non-private `field_notes.md` entries (add `--include-private-notes` to include `[private]` notes).
+2. **Draft all day chapters + trip intro/outro in one fresh chat:**
+   Upload `trip_summary_input.md` with the prompt below and save the returned downloadable file to `trips/<slug>/output/_bundles/trip_summaries.md`.
+3. **Unpack into `descriptions/` & check status:**
+   ```bash
+   python cairn.py unbundle --summaries --dry-run
+   python cairn.py unbundle --summaries
+   python cairn.py status
+   ```
+   *(To audit or edit existing summaries later, run `python cairn.py bundle --summaries` to repackage them into `output/_bundles/trip_summaries.md`.)*
+4. **Optionally embed `DayXX_summary.md` into `DayXX_overview_map.jpg`:**
+   After rendering map cards with `cairn maps`, embed each day's title, tags, and `## Summary` directly into `output/<date>/_maps/DayXX_overview_map.jpg` so overview maps carry their chapter narrative in Google Photos, Windows Explorer, and Lightroom:
+   ```bash
+   # Tag ONLY rendered DayXX_overview_map.jpg files (~1 second; leaves unit photos untouched)
+   python cairn.py tag --overview-maps-only --dry-run
+   python cairn.py tag --overview-maps-only --verify
+
+   # Or enable alongside regular unit tagging (or set `tagging.tag_overview_maps: true` in config.yml / trip.yml)
+   python cairn.py tag --all --tag-overview-maps --verify
+   ```
+   *(Note: if you re-render overview maps later with `cairn maps`, re-run `cairn tag --overview-maps-only` afterward to re-embed their captions.)*
+
+#### Suggested Day Summaries & Trip Intro/Outro Prompt (Phase 3)
+
+Upload `trips/<slug>/output/_bundles/trip_summary_input.md` into a fresh chat and paste:
+
+````text
+Attached is `trip_summary_input.md`, containing exact GPX telemetry, all audited `## Story` unit narratives, and my
+field notes for [Trip Name].
+
+Generate the upper two narrative layers for this trip archive:
+1. **`trip_summary.md`** (`## Intro` and `## Outro`) — bookending the full trip.
+2. **One `DayXX_summary.md` per day** (`## Summary`) — a cohesive chapter opener that pairs with
+   `DayXX_overview_map.jpg` (and may also be embedded as its EXIF/IPTC caption).
+
+### Writing Guidelines
+- **Arc, Not Recap:** Do NOT produce a unit-by-unit bullet recap. Each `DayXX_summary.md` should capture the day's
+  overall arc—terrain transition, pacing, weather/microclimate shift, standout moments or encounters, physical toll,
+  and mood—complementing the individual story units rather than repeating them.
+- **Trip Intro & Outro:** `## Intro` sets up the route, goals, crew, season, and stakes without spoiling the ending.
+  `## Outro` reflects on the complete journey—physical and mental payoff, lessons learned, standout contrasts, and
+  returning to everyday life.
+- **Exact Telemetry & Grounded First-Person Voice:** Use exact mileage, elevation, and date numbers from the telemetry
+  table (do not recalculate). Write in first person (**I / me / my**, **we / us / our**) with the same grounded,
+  field-tested hiker tone as the audited stories—avoid AI clichés (*tapestry, cathedral, breathtaking, stark, nestled,
+  bathed, testament to, prow, ramparts, bastion, tucked, perched, crisp, ribbon*), em-dash chains, and neat-bow
+  wrap-ups.
+
+### Schema & Length Guardrails (`cairn tag` Compatible)
+- **`trip_summary.md` frontmatter:** `trip`, `title` (≤ 64 chars), `dates`, `days`, `distance_mi`,
+  `elevation_gain_ft`, `elevation_loss_ft`, `tags`, followed by `## Intro` and `## Outro`.
+- **Each `DayXX_summary.md` frontmatter:** `day` (`Day01`, `Day02`, ...), `date` (`YYYY-MM-DD`), `title` (**strictly
+  ≤ 64 characters**), `route`, `distance_mi`, `elevation_ft` (using Unicode `→`), `time`, and `tags` (include `DayXX`
+  plus key landmarks/themes), followed by `## Summary` (**comfortably ≤ 1,900 UTF-8 bytes** so `IPTC:Caption-Abstract`
+  never truncates when embedded into `DayXX_overview_map.jpg`).
+
+### Output Format (For `cairn unbundle --summaries`)
+Output all files inside one **downloadable `trip_summaries.md` file**, wrapping each file with the exact
+`<!-- BEGIN FILE: <path> -->` and `<!-- END FILE: <path> -->` markers listed at the bottom of
+`trip_summary_input.md` (i.e., `trip_summary.md` and `<YYYY-MM-DD>/DayXX_summary.md`).
 ````
 
 ---

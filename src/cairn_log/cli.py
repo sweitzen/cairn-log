@@ -16,6 +16,7 @@ from pathlib import Path
 from cairn_log import __version__
 from cairn_log.config import DEFAULT_CONFIG_PATH, load_config
 from cairn_log.core.descriptions import bundle_descriptions, split_descriptions
+from cairn_log.core.summaries import build_summary_input_bundle, bundle_summary_files
 from cairn_log.pipeline import (
     alignment,
     gpx_excel,
@@ -49,16 +50,33 @@ def _run_bundle(args: argparse.Namespace) -> int:
     """CLI handler for ``cairn bundle``."""
     cfg = load_config(getattr(args, "config", None), trip=getattr(args, "trip", None))
     src = args.src or cfg.paths.descriptions_dir
-    out = args.out or (cfg.paths.output_dir / cfg.paths.bundles_subdir)
-    bundle_descriptions(src, out, dry_run=args.dry_run)
+    out_dir = args.out or (cfg.paths.output_dir / cfg.paths.bundles_subdir)
+    if getattr(args, "for_summary", False):
+        out_path = out_dir if out_dir.suffix.lower() == ".md" else (out_dir / "trip_summary_input.md")
+        build_summary_input_bundle(
+            cfg,
+            out_path=out_path,
+            include_private_notes=bool(getattr(args, "include_private_notes", False)),
+            dry_run=args.dry_run,
+        )
+        return 0
+    if getattr(args, "summaries", False):
+        out_path = out_dir if out_dir.suffix.lower() == ".md" else (out_dir / "trip_summaries.md")
+        bundle_summary_files(src, out_path, dry_run=args.dry_run)
+        return 0
+    bundle_descriptions(src, out_dir, dry_run=args.dry_run)
     return 0
 
 
 def _run_unbundle(args: argparse.Namespace) -> int:
     """CLI handler for ``cairn unbundle``."""
     cfg = load_config(getattr(args, "config", None), trip=getattr(args, "trip", None))
-    target = args.target or (cfg.paths.output_dir / cfg.paths.bundles_subdir)
     dst = args.dst or cfg.paths.descriptions_dir
+    if getattr(args, "summaries", False):
+        target = args.target or (cfg.paths.output_dir / cfg.paths.bundles_subdir / "trip_summaries.md")
+        split_descriptions(target, dst, dry_run=args.dry_run, glob_pattern="trip_summaries*.md")
+        return 0
+    target = args.target or (cfg.paths.output_dir / cfg.paths.bundles_subdir)
     split_descriptions(target, dst, dry_run=args.dry_run)
     return 0
 
@@ -167,19 +185,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_bundle = sub.add_parser(
         "bundle",
         parents=[global_parent],
-        help="Combine daily DayXX_YY_descriptions.md files into output/_bundles/DayXX_all.md.",
+        help="Combine daily unit descriptions into DayXX_all.md, or build a compact summary input/review bundle.",
     )
     p_bundle.add_argument("--src", type=Path, default=None, help="Override descriptions directory.")
-    p_bundle.add_argument("--out", type=Path, default=None, help="Override bundle output directory (default: output/_bundles).")
+    p_bundle.add_argument("--out", type=Path, default=None, help="Override bundle output directory or .md path (default: output/_bundles).")
+    b_mode = p_bundle.add_mutually_exclusive_group()
+    b_mode.add_argument(
+        "--for-summary",
+        action="store_true",
+        help="Build compact output/_bundles/trip_summary_input.md (GPX telemetry + ## Story + field_notes, stripping ## Media).",
+    )
+    b_mode.add_argument(
+        "--summaries",
+        action="store_true",
+        help="Bundle existing trip_summary.md and DayXX_summary.md into output/_bundles/trip_summaries.md.",
+    )
+    p_bundle.add_argument(
+        "--include-private-notes",
+        action="store_true",
+        help="Include [private] field_notes.md entries when using --for-summary (omitted by default).",
+    )
     p_bundle.add_argument("--dry-run", action="store_true", help="Preview bundles without writing files.")
     p_bundle.set_defaults(handler=_run_bundle)
 
     p_unbundle = sub.add_parser(
         "unbundle",
         parents=[global_parent],
-        help="Split edited DayXX_all.md review bundle(s) back into per-unit description files.",
+        help="Split edited DayXX_all.md or trip_summaries.md bundle(s) back into descriptions/.",
     )
-    p_unbundle.add_argument("target", type=Path, nargs="?", default=None, help="Edited DayXX_all.md file or folder (default: output/_bundles).")
+    p_unbundle.add_argument("target", type=Path, nargs="?", default=None, help="Bundle file or folder (default: output/_bundles).")
+    p_unbundle.add_argument(
+        "--summaries",
+        action="store_true",
+        help="Unpack output/_bundles/trip_summaries.md into descriptions/trip_summary.md and DayXX_summary.md.",
+    )
     p_unbundle.add_argument("--dst", type=Path, default=None, help="Override descriptions destination directory.")
     p_unbundle.add_argument("--dry-run", action="store_true", help="Preview file updates without writing.")
     p_unbundle.set_defaults(handler=_run_unbundle)
