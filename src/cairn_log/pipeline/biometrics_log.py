@@ -22,6 +22,7 @@ from cairn_log.core.biometrics import (
     TripBiometricsReport,
     analyze_trip_biometrics,
     archive_biometrics_slice,
+    export_garmin_gpx_for_trip,
     export_wide_trip_csv,
     ingest_biometrics_sources,
     render_biometrics_log_markdown,
@@ -197,6 +198,11 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
         help="Join UTC weather_samples columns onto --export-wide output when available.",
     )
     parser.add_argument(
+        "--export-gpx",
+        action="store_true",
+        help="Export GPS + barometric tracks from Garmin .FIT files into trips/<slug>/gpx/fenix-*.gpx.",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         default=None,
@@ -225,6 +231,7 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
     ingest_only = bool(getattr(args, "ingest", False)) and not (
         bool(getattr(args, "chart", False))
         or bool(getattr(args, "archive_slice", False))
+        or bool(getattr(args, "export_gpx", False))
         or getattr(args, "export_wide", None) is not None
         or getattr(args, "output", None) is not None
     )
@@ -267,6 +274,19 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
                     )
         if ingest_only:
             return 0
+
+    if getattr(args, "export_gpx", False):
+        gpx_exported = export_garmin_gpx_for_trip(
+            cfg,
+            source_paths=getattr(args, "source_paths", None),
+            dry_run=args.dry_run,
+        )
+        if not gpx_exported:
+            print("No Garmin .FIT tracks with GPS coordinates found to export.")
+        else:
+            for gp in gpx_exported:
+                prefix = "[DRY-RUN]" if args.dry_run else "[OK]"
+                print(f"  {prefix} Exported Fenix GPX track -> {gp}")
 
     report = analyze_trip_biometrics(cfg)
     if report is None:

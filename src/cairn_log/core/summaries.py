@@ -29,7 +29,7 @@ from cairn_log.core.descriptions import (
 )
 from cairn_log.core.field_notes import load_field_notes
 from cairn_log.core.geo import format_duration
-from cairn_log.core.gpx_io import load_gpx_file
+from cairn_log.core.gpx_io import load_gpx_dir_resolved
 from cairn_log.core.biometrics import analyze_trip_biometrics, format_summary_input_biometrics_section
 from cairn_log.core.weather import analyze_trip_weather, format_summary_input_weather_section
 from cairn_log.core.yaml_io import load_yaml_text
@@ -362,9 +362,8 @@ def build_summary_input_bundle(
     # 1. Load GPX tracks keyed by local date
     gpx_by_date: dict[str, dict] = {}
     if cfg.paths.gpx_dir.is_dir():
-        for gf in sorted(cfg.paths.gpx_dir.glob("*.gpx")):
-            g = load_gpx_file(gf, cfg)
-            if g["date_local"]:
+        for g in load_gpx_dir_resolved(cfg.paths.gpx_dir, cfg, tolerate_errors=True):
+            if g.get("date_local") and not g.get("error"):
                 gpx_by_date[g["date_local"]] = g
 
     # 2. Load audited story-unit descriptions grouped by date (or day_num fallback)

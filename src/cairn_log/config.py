@@ -74,6 +74,19 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "video_exts": [".mp4", ".mov", ".m4v"],
         "exclude_files": [],
     },
+    "gpx": {
+        "source_priority": [
+            "garmin_fenix",
+            "onx",
+            "gps_logger",
+            "timeline",
+            "routed",
+            "breadcrumb",
+            "recorded",
+        ],
+        "splice_gaps": True,
+        "gap_splice_min": 5.0,
+    },
     "telemetry": {
         "ele_smooth_window": 5,
         "ele_deadband_ft": 12.0,
@@ -317,6 +330,23 @@ class MediaConfig:
 
 
 @dataclass(frozen=True)
+class GpxConfig:
+    """Multi-source GPX track priority and gap-splicing settings."""
+
+    source_priority: tuple[str, ...] = (
+        "garmin_fenix",
+        "onx",
+        "gps_logger",
+        "timeline",
+        "routed",
+        "breadcrumb",
+        "recorded",
+    )
+    splice_gaps: bool = True
+    gap_splice_min: float = 5.0
+
+
+@dataclass(frozen=True)
 class TelemetryConfig:
     """Shared elevation smoothing, off-site detection, and pace/grade knobs."""
 
@@ -546,6 +576,7 @@ class CairnConfig:
     trip: TripConfig
     paths: PathsConfig
     media: MediaConfig
+    gpx: GpxConfig
     telemetry: TelemetryConfig
     story_units: StoryUnitsConfig
     contact_sheet: ContactSheetConfig
@@ -904,6 +935,11 @@ def config_to_serializable_dict(cfg: CairnConfig) -> dict[str, Any]:
             "video_exts": sorted(cfg.media.video_exts),
             "exclude_files": list(cfg.media.exclude_files),
         },
+        "gpx": {
+            "source_priority": list(cfg.gpx.source_priority),
+            "splice_gaps": cfg.gpx.splice_gaps,
+            "gap_splice_min": cfg.gpx.gap_splice_min,
+        },
         "telemetry": {
             "ele_smooth_window": cfg.telemetry.ele_smooth_window,
             "ele_deadband_ft": cfg.telemetry.ele_deadband_ft,
@@ -1257,6 +1293,15 @@ def load_config(
         image_exts=_normalize_exts(m_sec["image_exts"], "media.image_exts"),
         video_exts=_normalize_exts(m_sec["video_exts"], "media.video_exts"),
         exclude_files=_normalize_exclude_files(m_sec.get("exclude_files")),
+    )
+
+    gpx_sec = merged.get("gpx") if isinstance(merged.get("gpx"), dict) else {}
+    raw_gpx_prio = gpx_sec.get("source_priority") or DEFAULT_CONFIG["gpx"]["source_priority"]
+    gpx_prio = tuple(str(x).strip().lower() for x in raw_gpx_prio if str(x).strip()) if isinstance(raw_gpx_prio, list) else ()
+    gpx_cfg = GpxConfig(
+        source_priority=gpx_prio or tuple(DEFAULT_CONFIG["gpx"]["source_priority"]),
+        splice_gaps=bool(gpx_sec.get("splice_gaps", True)),
+        gap_splice_min=max(0.5, float(gpx_sec.get("gap_splice_min", 5.0))),
     )
 
     tel_sec = merged["telemetry"]
@@ -1618,6 +1663,7 @@ def load_config(
         trip=trip_cfg,
         paths=paths_cfg,
         media=media_cfg,
+        gpx=gpx_cfg,
         telemetry=telemetry_cfg,
         story_units=units_cfg,
         contact_sheet=sheet_cfg,

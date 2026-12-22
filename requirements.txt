@@ -25,3 +25,6 @@ google-auth-oauthlib>=1.2.0
 # --- Media metadata tagging (`tag` command) ---
 # Requires the standalone ExifTool binary (https://exiftool.org/) on PATH,
 # in C:\Tools\ExifTool\, or configured via paths.exiftool_path in config.yml.
+
+# --- Optional Garmin Fenix .FIT binary adapter (`cairn biometrics --ingest`) ---
+# garmin-fit-sdk>=21.141.0   # Optional pure-Python SDK; only needed for binary .fit files

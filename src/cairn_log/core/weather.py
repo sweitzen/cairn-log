@@ -31,7 +31,7 @@ from cairn_log.adapters.govee import (
     parse_govee_zip,
 )
 from cairn_log.config import CairnConfig, WeatherNightOverride, WeatherSensorConfig
-from cairn_log.core.gpx_io import load_gpx_file
+from cairn_log.core.gpx_io import load_gpx_dir_resolved
 from cairn_log.core.telemetry_db import (
     DeviceRecord,
     IngestLogRecord,
@@ -1143,8 +1143,7 @@ def analyze_trip_weather(
     if gpx_tracks is not None:
         tracks = [g for g in gpx_tracks if g.get("start_local") and g.get("end_local")]
     elif cfg.paths.gpx_dir.is_dir():
-        for gf in sorted(cfg.paths.gpx_dir.glob("*.gpx")):
-            g = load_gpx_file(gf, cfg)
+        for g in load_gpx_dir_resolved(cfg.paths.gpx_dir, cfg):
             if g.get("start_local") and g.get("end_local"):
                 tracks.append(g)
 

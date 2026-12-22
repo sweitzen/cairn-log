@@ -146,11 +146,12 @@ src/cairn_log/
 ├── config.py               # Global config.yml + per-trip trip.yml layering, --trip resolver & _resolved_config.yml
 ├── adapters/               # Pure vendor parsers (never touch SQLite or pipeline/)
 │   ├── govee.py            # Govee ZIP/CSV & tall UTC slice parser with DST fall-back fold tracking
-│   └── google_fit.py       # Google Fit Takeout ZIP parser (steps + optional historical HR & sleep)
+│   ├── google_fit.py       # Google Fit Takeout ZIP parser (steps + optional historical HR & sleep)
+│   └── garmin_fit.py       # Garmin Fenix 9 binary .FIT parser (lazy `garmin-fit-sdk`) & GPX 1.1 exporter
 ├── core/                   # Pure shared foundations (used by all stages)
 │   ├── geo.py              # Haversine, unit conversions, Web Mercator math, framed bounds, durations
 │   ├── yaml_io.py          # Single shared YAML loader/dumper (PyYAML + compact fallback)
-│   ├── gpx_io.py           # Unified GPX parser, elevation smoothing, interpolation, track slicing, waypoints
+│   ├── gpx_io.py           # Unified GPX parser, multi-source priority & gap splicing, smoothing, interpolation
 │   ├── media_io.py         # Unified EXIF + MP4 mvhd metadata extraction & HEIC registration
 │   ├── photo_sources.py    # Non-destructive sources.yml / local folder discovery & collision checks
 │   ├── descriptions.py     # Decoupled DayXX_YY_descriptions.md parser, filter & bundle/unbundle
@@ -205,6 +206,8 @@ Drop a Google Takeout Fit `.zip` archive into `shared/` and run `python cairn.py
 * Only Fenix-9-compatible streams are imported (`estimated_steps` without synthetic `distance_m`, plus optional historical heart rate and sleep segments). Overlapping devices are resolved at query time using `biometrics.source_priority` in `config.yml`.
 * When present, `cairn biometrics --chart --archive-slice` writes `output/biometrics_log.md` (daily trail vs. camp steps, active/rest split, vehicle screening, and grade-band effective stride from smoothed GPX 3D distance ÷ steps), renders `output/biometrics_chart.png`, and archives human-readable UTC CSV slices into `trips/<slug>/biometrics/`.
 * Pass `--export-wide out.csv --freq 1min --with-weather` to project an on-demand Fenix-native wide CSV aligned with `weather_samples`.
+* **Garmin Fenix 9 (`.FIT`) ready:** Drop `.fit` files into `shared/garmin/` (or a Garmin export `.zip` in `shared/`) and install the optional pure-Python SDK (`pip install garmin-fit-sdk` or `pip install -e ".[garmin]"`). `cairn biometrics --ingest` populates all six Fenix tables (`bio_steps`, `bio_samples`, `bio_sleep`, `bio_activities`, `bio_activity_records`, `bio_daily`) with automatic sentinel sanitization, and `cairn biometrics --export-gpx` extracts multi-band GNSS + barometric elevation into `trips/<slug>/gpx/fenix-*.gpx`.
+* **Multi-Source GPX Priority & Gap Splicing:** When multiple `.gpx` tracks exist for the same day (e.g., `fenix-*.gpx` alongside `onx-*.gpx` or `gpslogger-*.gpx`), `core/gpx_io.py` automatically resolves them using `gpx.source_priority` (`garmin_fenix` → `onx` → `gps_logger` → `timeline` → `routed`) and splices in fallback segments across primary dropouts > `gpx.gap_splice_min` minutes—surfacing provenance in `cairn check`, `cairn status`, `manifest.md`, and `gpx_tracks.xlsx`.
 * `cairn units`, `cairn excel`, `cairn bundle --for-summary`, and `cairn status` automatically include biometrics when present and skip silently when absent (or with `--no-biometrics`).
 
 ### 6. Google Cloud OAuth (Optional — Only for `cairn excel` Google Sheets Upload)

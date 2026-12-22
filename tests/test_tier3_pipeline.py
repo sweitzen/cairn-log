@@ -97,6 +97,9 @@ def _ensure_gpxpy_available() -> None:
 
     def _fake_parse(f):
         root = ET.fromstring(f.read())
+        for elem in root.iter():
+            if "}" in elem.tag:
+                elem.tag = elem.tag.split("}", 1)[1]
         g = _GPX()
         g.creator = root.attrib.get("creator", "")
         meta = root.find("metadata")
@@ -1378,6 +1381,260 @@ class TestTier3EndToEndWorkflow(unittest.TestCase):
                 self.assertIn("garmin_fenix9", snap["biometrics"]["source_priority"])
             finally:
                 os.chdir(orig_cwd)
+
+
+    def test_gpx_multi_source_priority_and_gap_splicing(self) -> None:
+        """Verify GPX source priority (garmin_fenix > onx > breadcrumb), gap splicing, and provenance across CLI stages."""
+        import gpxpy.gpx as mod_gpx
+        from datetime import timedelta
+        from openpyxl import load_workbook
+        from cairn_log.cli import main as cli_main
+        from cairn_log.config import load_config
+        from cairn_log.core.gpx_io import format_gpx_provenance, load_gpx_dir_resolved
+
+        def _write_gpx(path: Path, creator: str, times_min: list[int], ele_offset_m: float = 0.0) -> None:
+            g = mod_gpx.GPX()
+            g.creator = creator
+            trk = mod_gpx.GPXTrack(name=path.stem)
+            seg = mod_gpx.GPXTrackSegment()
+            base_utc = datetime(2026, 11, 22, 17, 0, 0, tzinfo=timezone.utc)
+            for m in times_min:
+                t_dt = base_utc + timedelta(minutes=m)
+                seg.points.append(
+                    mod_gpx.GPXTrackPoint(
+                        36.060 + m * 0.0005,
+                        -112.210 - m * 0.0003,
+                        elevation=1600.0 + ele_offset_m - m * 2.0,
+                        time=t_dt,
+                    )
+                )
+            trk.segments.append(seg)
+            g.tracks.append(trk)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(g.to_xml(version="1.1"), encoding="utf-8")
+
+        orig_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ws = t / "repo_gpx_prio"
+            ws.mkdir()
+            shutil.copy2(REPO_ROOT / "config.yml", ws / "config.yml")
+
+            raw_dir = t / "raw_photos/2026-11-22"
+            for m in (0, 10, 20, 30, 40, 50):
+                hh = 10 + m // 60
+                mm = m % 60
+                _make_geotagged_jpg(
+                    raw_dir / f"20261122_{hh:02d}{mm:02d}00.jpg",
+                    f"2026:11:22 {hh:02d}:{mm:02d}:00",
+                    36.060 + m * 0.0005,
+                    -112.210 - m * 0.0003,
+                    1600.0 - m * 2.0,
+                )
+
+            try:
+                os.chdir(ws)
+                self.assertEqual(
+                    cli_main([
+                        "init", "2026-11-22-prio-test", "--tz", "America/Phoenix", "--tz-label", "MST",
+                        "--photos", str(raw_dir),
+                    ]),
+                    0,
+                )
+                trip_dir = ws / "trips/2026-11-22-prio-test"
+                gpx_dir = trip_dir / "gpx"
+
+                fenix_mins = list(range(0, 16)) + list(range(35, 51))
+                onx_mins = list(range(0, 51))
+                _write_gpx(gpx_dir / "fenix-20261122-hermit-trail.gpx", "Garmin Fenix 9 (cairn-log)", fenix_mins)
+                _write_gpx(gpx_dir / "onx-20261122-hermit-trail.gpx", "onX Backcountry", onx_mins, ele_offset_m=5.0)
+                _write_gpx(gpx_dir / "photo-20261122-breadcrumb.gpx", "cairn-log", [0, 25, 50])
+
+                cfg = load_config()
+                resolved = load_gpx_dir_resolved(gpx_dir, cfg)
+                self.assertEqual(len(resolved), 1)
+                day_gpx = resolved[0]
+                self.assertEqual(day_gpx["gpx_source_tag"], "garmin_fenix")
+                self.assertEqual(day_gpx["spliced_sources"], ["onx"])
+                self.assertEqual(len(day_gpx["points"]), 51)
+                self.assertAlmostEqual(day_gpx["source_provenance"]["garmin_fenix"], 32 / 51, places=3)
+                self.assertAlmostEqual(day_gpx["source_provenance"]["onx"], 19 / 51, places=3)
+                self.assertLessEqual(day_gpx["max_gap_min"], 1.1)
+                prov_str = format_gpx_provenance(day_gpx)
+                self.assertIn("garmin_fenix", prov_str)
+                self.assertIn("onx", prov_str)
+
+                self.assertEqual(cli_main(["check"]), 0)
+                self.assertEqual(cli_main(["excel", "--local-only"]), 0)
+                wb = load_workbook(trip_dir / "output/gpx_tracks.xlsx")
+                day_sheets = [s for s in wb.sheetnames if s.startswith("D0")]
+                self.assertEqual(len(day_sheets), 1)
+                self.assertEqual(wb[day_sheets[0]].max_row, 52)
+
+                self.assertEqual(cli_main(["units", "--all"]), 0)
+                man = (trip_dir / "output/2026-11-22/_review/manifest.md").read_text(encoding="utf-8")
+                self.assertIn("multi-source spliced:", man)
+                self.assertIn("garmin_fenix", man)
+                self.assertEqual(cli_main(["status"]), 0)
+
+                trip_yml = trip_dir / "trip.yml"
+                trip_yml.write_text(
+                    trip_yml.read_text(encoding="utf-8")
+                    + "\ngpx:\n  source_priority:\n    - onx\n    - garmin_fenix\n",
+                    encoding="utf-8",
+                )
+                resolved_rev = load_gpx_dir_resolved(gpx_dir, load_config())
+                self.assertEqual(resolved_rev[0]["gpx_source_tag"], "onx")
+                self.assertEqual(resolved_rev[0]["spliced_sources"], [])
+            finally:
+                os.chdir(orig_cwd)
+
+    def test_garmin_fit_adapter_mapping_sanitization_and_gpx_export(self) -> None:
+        """Verify Garmin Fenix 9 FIT message mapping, sentinel sanitization, SQLite persistence, and GPX 1.1 export."""
+        from zoneinfo import ZoneInfo
+        from cairn_log.adapters.garmin_fit import (
+            SEMICIRCLES_TO_DEGREES,
+            export_garmin_track_to_gpx,
+            is_garmin_fit_file,
+            parse_garmin_fit_messages,
+        )
+        from cairn_log.config import load_config
+        from cairn_log.core.gpx_io import load_gpx_file
+        from cairn_log.core.telemetry_db import TelemetryDB, read_telemetry_db_stats
+
+        t0 = datetime(2027, 2, 10, 15, 0, 0, tzinfo=timezone.utc)
+        t1 = datetime(2027, 2, 10, 15, 0, 1, tzinfo=timezone.utc)
+        t2 = datetime(2027, 2, 10, 15, 15, 0, tzinfo=timezone.utc)
+
+        messages = {
+            "file_id_mesgs": [{"garmin_product": "fenix9_pro"}],
+            "session_mesgs": [
+                {
+                    "start_time": t0,
+                    "timestamp": t2,
+                    "total_elapsed_time": 900.0,
+                    "sport": "hiking",
+                    "sub_sport": "rucking",
+                    "pack_weight_kg": 15.5,
+                    "total_calories": 210,
+                    "avg_heart_rate": 134,
+                    "max_heart_rate": 158,
+                    "avg_cadence": 55,
+                    "total_ascent": 180.0,
+                    "total_descent": 25.0,
+                }
+            ],
+            "record_mesgs": [
+                {
+                    "timestamp": t0,
+                    "heart_rate": 130,
+                    "cadence": 54,
+                    "fractional_cadence": 0.5,
+                    "enhanced_altitude": 1450.2,
+                    "temperature": 14.0,
+                    "stamina": 92,
+                    "power": 185,
+                    "position_lat": int(round(36.065 / SEMICIRCLES_TO_DEGREES)),
+                    "position_long": int(round(-112.215 / SEMICIRCLES_TO_DEGREES)),
+                },
+                {
+                    "timestamp": t1,
+                    "heart_rate": 0,
+                    "cadence": 255,
+                    "enhanced_altitude": 1451.0,
+                    "temperature": 127,
+                    "stamina": 255,
+                    "power": 65535,
+                    "position_lat": int(round(36.066 / SEMICIRCLES_TO_DEGREES)),
+                    "position_long": int(round(-112.216 / SEMICIRCLES_TO_DEGREES)),
+                },
+            ],
+            "monitoring_mesgs": [
+                {"timestamp": t0, "steps": 1000, "stress": -2, "body_battery": 82, "respiration_rate": 15.5, "spo2": 97},
+                {"timestamp": t2, "steps": 1420, "stress": 34, "body_battery": 78, "respiration_rate": 16.0, "spo2": 255},
+            ],
+            "hrv_value_mesgs": [
+                {"timestamp": t0, "value": 58.5},
+                {"timestamp": t1, "value": 65535},
+            ],
+            "sleep_level_mesgs": [
+                {"timestamp": datetime(2027, 2, 10, 6, 0, 0, tzinfo=timezone.utc), "sleep_level": "light"},
+                {"timestamp": datetime(2027, 2, 10, 8, 0, 0, tzinfo=timezone.utc), "sleep_level": "deep"},
+                {"timestamp": datetime(2027, 2, 10, 9, 30, 0, tzinfo=timezone.utc), "sleep_level": "rem"},
+                {"timestamp": datetime(2027, 2, 10, 11, 0, 0, tzinfo=timezone.utc), "sleep_level": "awake"},
+            ],
+            "daily_summary_mesgs": [
+                {
+                    "date_local": "2027-02-10",
+                    "resting_heart_rate": 52,
+                    "hrv_avg_ms": 61.2,
+                    "sleep_score": 84,
+                    "bb_min": 28,
+                    "bb_max": 91,
+                    "training_readiness": 77,
+                    "vo2_max": 48.5,
+                    "active_kcal": 1150,
+                    "bmr_kcal": 1780,
+                }
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fake_fit = t / "activity.fit"
+            fake_fit.write_bytes(b"\x0e\x10\x00\x00\x00\x00\x00\x00.FIT\x00\x00")
+            self.assertTrue(is_garmin_fit_file(fake_fit))
+
+            parsed = parse_garmin_fit_messages(messages, source_path=fake_fit, source_id="garmin_fenix9")
+            self.assertEqual(len(parsed.activities), 1)
+            self.assertEqual(parsed.activities[0].pack_weight_kg, 15.5)
+            self.assertEqual(parsed.activities[0].avg_cadence_spm, 110.0)
+            self.assertEqual(len(parsed.activity_records), 2)
+            self.assertEqual(parsed.activity_records[0].hr_bpm, 130)
+            self.assertEqual(parsed.activity_records[0].cadence_spm, 109.0)
+            self.assertIsNone(parsed.activity_records[1].hr_bpm)
+            self.assertIsNone(parsed.activity_records[1].cadence_spm)
+            self.assertIsNone(parsed.activity_records[1].temp_c)
+            self.assertIsNone(parsed.activity_records[1].stamina_pct)
+            self.assertIsNone(parsed.activity_records[1].power_w)
+
+            self.assertEqual(len(parsed.steps), 1)
+            self.assertEqual(parsed.steps[0].steps, 420)
+            metrics_seen = {(s.metric, s.value) for s in parsed.samples}
+            self.assertIn(("stress", 34.0), metrics_seen)
+            self.assertNotIn(("stress", -2.0), metrics_seen)
+            self.assertIn(("spo2_pct", 97.0), metrics_seen)
+            self.assertIn(("hrv_ms", 58.5), metrics_seen)
+            self.assertEqual(len(parsed.sleep), 3)
+            self.assertEqual([s.stage for s in parsed.sleep], ["light", "deep", "rem"])
+            self.assertEqual(len(parsed.daily), 1)
+            self.assertEqual(parsed.daily[0].resting_hr, 52)
+
+            db_p = t / "telemetry.sqlite"
+            with TelemetryDB(db_p, create=True) as db:
+                for dev in parsed.devices:
+                    db.register_device(dev)
+                db.upsert_bio_steps(parsed.steps)
+                db.upsert_bio_samples(parsed.samples)
+                db.upsert_bio_sleep(parsed.sleep)
+                db.upsert_bio_activities(parsed.activities)
+                db.upsert_bio_activity_records(parsed.activity_records)
+                db.upsert_bio_daily(parsed.daily)
+            st = read_telemetry_db_stats(db_p)
+            self.assertEqual(st.bio_step_rows, 1)
+            self.assertEqual(st.bio_sleep_rows, 3)
+            self.assertEqual(st.bio_activity_rows, 1)
+            self.assertEqual(st.bio_daily_rows, 1)
+
+            gpx_out = export_garmin_track_to_gpx(parsed, t / "gpx", ZoneInfo("America/Phoenix"))
+            self.assertIsNotNone(gpx_out)
+            self.assertTrue(gpx_out.is_file())
+            self.assertEqual(gpx_out.name, "fenix-20270210-hiking.gpx")
+            cfg = load_config(REPO_ROOT / "config.yml", trip=None, allow_auto_trip=False)
+            loaded = load_gpx_file(gpx_out, cfg)
+            self.assertEqual(loaded["gpx_source_tag"], "garmin_fenix")
+            self.assertEqual(len(loaded["points"]), 2)
+            self.assertAlmostEqual(loaded["points"][0]["lat"], 36.065, places=4)
 
 
 if __name__ == "__main__":

@@ -28,13 +28,21 @@ from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Sequence
 
+from cairn_log.adapters.garmin_fit import (
+    GarminFitParseResult,
+    export_garmin_track_to_gpx,
+    is_garmin_fit_file,
+    is_garmin_fit_zip,
+    parse_garmin_fit_file,
+    parse_garmin_fit_zip,
+)
 from cairn_log.adapters.google_fit import (
     is_google_fit_takeout_zip,
     parse_google_fit_takeout_zip,
 )
 from cairn_log.config import CairnConfig
 from cairn_log.core.geo import haversine_m, m_to_mi
-from cairn_log.core.gpx_io import load_gpx_file
+from cairn_log.core.gpx_io import load_gpx_dir_resolved
 from cairn_log.core.telemetry_db import (
     BioSampleRow,
     BioSleepRow,
@@ -103,6 +111,10 @@ class BiometricsIngestResult:
     last_timestamp: str | None
     dry_run: bool
     skipped_by_hash: bool = False
+    activity_rows_total: int = 0
+    activity_record_rows_total: int = 0
+    daily_rows_total: int = 0
+    exported_gpx: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -660,6 +672,7 @@ def ingest_biometrics_file_to_db(
                     skipped_by_hash=True,
                 )
 
+    garmin_parsed: GarminFitParseResult | None = None
     if is_google_fit_takeout_zip(source_path):
         parsed = parse_google_fit_takeout_zip(
             source_path,
@@ -668,15 +681,27 @@ def ingest_biometrics_file_to_db(
             include_sleep=cfg.biometrics.google_fit_include_sleep,
         )
         adapter_name = "google_fit_takeout"
+    elif is_garmin_fit_file(source_path):
+        garmin_parsed = parse_garmin_fit_file(source_path)
+        parsed = garmin_parsed
+        adapter_name = "garmin_fit"
+    elif is_garmin_fit_zip(source_path):
+        garmin_parsed = parse_garmin_fit_zip(source_path)
+        parsed = garmin_parsed
+        adapter_name = "garmin_fit_zip"
     else:
         raise ValueError(
             f"Unsupported biometrics archive {source_path.name} "
-            "(expected a Google Fit Takeout .zip containing estimated_steps.json)."
+            "(expected a Google Fit Takeout .zip or Garmin Fenix .fit/.zip file)."
         )
 
     first_iso = utc_ms_to_iso(parsed.min_ts_ms, omit_zero_ms=True) if parsed.min_ts_ms is not None else None
     last_iso = utc_ms_to_iso(parsed.max_ts_ms, omit_zero_ms=True) if parsed.max_ts_ms is not None else None
     src_ids = tuple(d.device_id for d in parsed.devices)
+
+    act_rows = garmin_parsed.activities if garmin_parsed is not None else ()
+    actrec_rows = garmin_parsed.activity_records if garmin_parsed is not None else ()
+    daily_rows = garmin_parsed.daily if garmin_parsed is not None else ()
 
     if dry_run:
         return BiometricsIngestResult(
@@ -694,6 +719,9 @@ def ingest_biometrics_file_to_db(
             last_timestamp=last_iso,
             dry_run=True,
             skipped_by_hash=False,
+            activity_rows_total=len(act_rows),
+            activity_record_rows_total=len(actrec_rows),
+            daily_rows_total=len(daily_rows),
         )
 
     with TelemetryDB(db_path, journal_mode=cfg.telemetry_db.journal_mode, create=True) as db:
@@ -702,13 +730,16 @@ def ingest_biometrics_file_to_db(
         st_new, _st_dup, st_tot = db.upsert_bio_steps(parsed.steps)
         sa_new, _sa_dup, sa_tot = db.upsert_bio_samples(parsed.samples)
         sl_new, _sl_dup, sl_tot = db.upsert_bio_sleep(parsed.sleep)
+        act_tot = db.upsert_bio_activities(act_rows) if act_rows else 0
+        rec_tot = db.upsert_bio_activity_records(actrec_rows) if actrec_rows else 0
+        day_tot = db.upsert_bio_daily(daily_rows) if daily_rows else 0
         db.record_ingest(
             IngestLogRecord(
                 file_sha256=sha256,
                 filename=source_path.name,
                 adapter=adapter_name,
                 ingested_ts_ms=dt_to_utc_ms(datetime.now(timezone.utc)),
-                row_count=len(parsed.steps) + len(parsed.samples) + len(parsed.sleep),
+                row_count=len(parsed.steps) + len(parsed.samples) + len(parsed.sleep) + act_tot + rec_tot + day_tot,
                 min_ts_ms=parsed.min_ts_ms,
                 max_ts_ms=parsed.max_ts_ms,
             )
@@ -729,6 +760,9 @@ def ingest_biometrics_file_to_db(
         last_timestamp=last_iso,
         dry_run=False,
         skipped_by_hash=False,
+        activity_rows_total=act_tot,
+        activity_record_rows_total=rec_tot,
+        daily_rows_total=day_tot,
     )
 
 
@@ -756,10 +790,55 @@ def ingest_biometrics_sources(
         for zp in sorted(s_dir.glob("*.zip")):
             if zp.resolve() in seen:
                 continue
-            if is_google_fit_takeout_zip(zp):
+            if is_google_fit_takeout_zip(zp) or is_garmin_fit_zip(zp):
                 seen.add(zp.resolve())
                 results.append(ingest_biometrics_file_to_db(cfg, zp, force=force, dry_run=dry_run))
+        for fp in sorted(list(s_dir.glob("*.fit")) + list((s_dir / "garmin").rglob("*.fit") if (s_dir / "garmin").is_dir() else [])):
+            if fp.resolve() in seen:
+                continue
+            if is_garmin_fit_file(fp):
+                seen.add(fp.resolve())
+                results.append(ingest_biometrics_file_to_db(cfg, fp, force=force, dry_run=dry_run))
     return results
+
+
+def export_garmin_gpx_for_trip(
+    cfg: CairnConfig,
+    source_paths: list[Path] | None = None,
+    dry_run: bool = False,
+) -> list[Path]:
+    """Export GPS + barometric tracks from Garmin ``.fit``/``.zip`` files into ``cfg.paths.gpx_dir``."""
+    candidates: list[Path] = []
+    if source_paths:
+        candidates = list(source_paths)
+    else:
+        for s_dir in (cfg.paths.biometrics_dir, cfg.paths.shared_biometrics_dir):
+            if not s_dir.is_dir():
+                continue
+            for fp in sorted(list(s_dir.glob("*.fit")) + list((s_dir / "garmin").rglob("*.fit") if (s_dir / "garmin").is_dir() else [])):
+                if is_garmin_fit_file(fp):
+                    candidates.append(fp)
+            for zp in sorted(s_dir.glob("*.zip")):
+                if is_garmin_fit_zip(zp):
+                    candidates.append(zp)
+
+    exported: list[Path] = []
+    seen: set[Path] = set()
+    for src in candidates:
+        res_p = src.resolve()
+        if res_p in seen:
+            continue
+        seen.add(res_p)
+        if is_garmin_fit_file(src):
+            parsed = parse_garmin_fit_file(src)
+        elif is_garmin_fit_zip(src):
+            parsed = parse_garmin_fit_zip(src)
+        else:
+            continue
+        out_p = export_garmin_track_to_gpx(parsed, cfg.paths.gpx_dir, cfg.trip.tz, dry_run=dry_run)
+        if out_p is not None:
+            exported.append(out_p)
+    return exported
 
 
 # =============================================================================
@@ -857,8 +936,7 @@ def analyze_trip_biometrics(
     if gpx_tracks is not None:
         tracks = [g for g in gpx_tracks if g.get("start_local") and g.get("end_local")]
     elif cfg.paths.gpx_dir.is_dir():
-        for gf in sorted(cfg.paths.gpx_dir.glob("*.gpx")):
-            g = load_gpx_file(gf, cfg)
+        for g in load_gpx_dir_resolved(cfg.paths.gpx_dir, cfg):
             if g.get("start_local") and g.get("end_local"):
                 tracks.append(g)
 

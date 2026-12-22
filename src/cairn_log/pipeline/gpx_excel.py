@@ -133,7 +133,7 @@ from dataclasses import replace
 
 from cairn_log.config import CairnConfig, DEFAULT_CONFIG_PATH, load_config, save_resolved_config
 from cairn_log.core.geo import extract_date_str, format_hhmmss, haversine_m, m_to_ft, m_to_mi
-from cairn_log.core.gpx_io import pretty_route_title
+from cairn_log.core.gpx_io import format_gpx_provenance, load_gpx_dir_resolved, pretty_route_title
 from cairn_log.core.biometrics import TripBiometricsReport, analyze_trip_biometrics
 from cairn_log.core.weather import TripWeatherReport, analyze_trip_weather
 
@@ -967,6 +967,152 @@ def populate_biometrics_hourly_sheet(
     style_and_finalize_sheet(ws, col_formats, max_width=28)
 
 
+def _enrich_resolved_gpx_for_excel(resolved: dict, cfg: CairnConfig) -> dict:
+    """Enrich a multi-source spliced GPX track from ``load_gpx_dir_resolved`` for Excel export."""
+    local_tz = cfg.trip.tz
+    tel = cfg.telemetry
+    raw_pts = resolved.get("points") or []
+    pts: list[dict] = []
+    for p in raw_pts:
+        dt_utc = p["time_utc"]
+        ele_ft = p.get("ele_ft")
+        ele_m = (ele_ft / 3.280839895013123) if ele_ft is not None else None
+        pts.append(
+            {
+                "segment": 1,
+                "time_utc": dt_utc,
+                "time_local": dt_utc.astimezone(local_tz),
+                "ts": p["ts"],
+                "lat": p["lat"],
+                "lon": p["lon"],
+                "ele_m": ele_m,
+                "ele_ft": ele_ft,
+                "smooth_ele_ft": p.get("smooth_ele_ft"),
+            }
+        )
+
+    start_ts = pts[0]["ts"] if pts else None
+    start_ele = next((p["ele_ft"] for p in pts if p["ele_ft"] is not None), None)
+    cum_2d_m = 0.0
+    cum_3d_m = 0.0
+    cum_gain_ft = 0.0
+    cum_loss_ft = 0.0
+    anchor = next((p["smooth_ele_ft"] for p in pts if p["smooth_ele_ft"] is not None), None)
+    moving_sec = 0.0
+    stopped_sec = 0.0
+
+    for i, pt in enumerate(pts):
+        pt["point_index"] = i + 1
+        pt["elapsed_min"] = (pt["ts"] - start_ts) / 60.0 if start_ts is not None else None
+        if i == 0:
+            pt["step_sec"] = 0.0
+            pt["step_2d_ft"] = 0.0
+            pt["step_3d_ft"] = 0.0
+            pt["step_speed_mph"] = 0.0
+            pt["step_grade_pct"] = 0.0
+            pt["moving"] = False
+        else:
+            prev = pts[i - 1]
+            step_sec = max(0.0, pt["ts"] - prev["ts"])
+            d2_m = haversine_m(prev["lat"], prev["lon"], pt["lat"], pt["lon"])
+            dz_m = (
+                (pt["ele_m"] - prev["ele_m"])
+                if (pt["ele_m"] is not None and prev["ele_m"] is not None)
+                else 0.0
+            )
+            d3_m = math.hypot(d2_m, dz_m)
+            cum_2d_m += d2_m
+            cum_3d_m += d3_m
+            d2_ft = m_to_ft(d2_m)
+            d3_ft = m_to_ft(d3_m)
+            spd_mph = (m_to_mi(d2_m) / (step_sec / 3600.0)) if step_sec > 0 else 0.0
+            is_moving = (step_sec <= tel.max_moving_gap_sec) and (spd_mph >= tel.moving_min_speed_mph)
+            if is_moving:
+                moving_sec += step_sec
+            else:
+                stopped_sec += step_sec
+            if d2_ft >= tel.min_grade_step_ft and pt["smooth_ele_ft"] is not None and prev["smooth_ele_ft"] is not None:
+                raw_g = ((pt["smooth_ele_ft"] - prev["smooth_ele_ft"]) / d2_ft) * 100.0
+                grade_pct = max(-tel.max_abs_grade_pct, min(tel.max_abs_grade_pct, raw_g))
+            else:
+                grade_pct = None
+            pt["step_sec"] = step_sec
+            pt["step_2d_ft"] = d2_ft
+            pt["step_3d_ft"] = d3_ft
+            pt["step_speed_mph"] = spd_mph
+            pt["step_grade_pct"] = grade_pct
+            pt["moving"] = is_moving
+
+        s_ele = pt["smooth_ele_ft"]
+        if s_ele is not None and anchor is not None:
+            diff = s_ele - anchor
+            if diff >= tel.ele_deadband_ft:
+                cum_gain_ft += diff
+                anchor = s_ele
+            elif diff <= -tel.ele_deadband_ft:
+                cum_loss_ft += -diff
+                anchor = s_ele
+        pt["cum_2d_mi"] = m_to_mi(cum_2d_m)
+        pt["cum_3d_mi"] = m_to_mi(cum_3d_m)
+        pt["net_ele_ft"] = (pt["ele_ft"] - start_ele) if (pt["ele_ft"] is not None and start_ele is not None) else None
+        pt["cum_gain_ft"] = cum_gain_ft
+        pt["cum_loss_ft"] = cum_loss_ft
+
+    first_dt = pts[0]["time_local"] if pts else None
+    last_dt = pts[-1]["time_local"] if pts else None
+    total_sec = (pts[-1]["ts"] - pts[0]["ts"]) if len(pts) >= 2 else None
+    total_2d_mi = m_to_mi(cum_2d_m)
+    total_3d_mi = m_to_mi(cum_3d_m)
+    all_eles = [p["ele_ft"] for p in pts if p["ele_ft"] is not None]
+    end_ele = all_eles[-1] if all_eles else None
+    net_ele = (end_ele - start_ele) if (start_ele is not None and end_ele is not None) else None
+    overall_mph = (total_2d_mi / (total_sec / 3600.0)) if (total_sec and total_sec > 0) else None
+    moving_mph = (total_2d_mi / (moving_sec / 3600.0)) if moving_sec > 0 else None
+    rest_pct = (stopped_sec / total_sec) if (total_sec and total_sec > 0) else None
+
+    wpts = [
+        {
+            "source_file": resolved["name"],
+            "name": w["name"],
+            "lat": w["lat"],
+            "lon": w["lon"],
+            "ele_m": (w["ele_ft"] / 3.280839895013123) if w.get("ele_ft") is not None else None,
+            "ele_ft": w.get("ele_ft"),
+            "description": "",
+        }
+        for w in (resolved.get("waypoints") or [])
+    ]
+
+    return {
+        "path": resolved["path"],
+        "filename": resolved["name"],
+        "route_title": resolved["route_title"],
+        "date_local": resolved["date_local"],
+        "sort_ts": start_ts if start_ts is not None else float("inf"),
+        "segments": 1,
+        "points": pts,
+        "waypoints": wpts,
+        "start_local": first_dt,
+        "end_local": last_dt,
+        "duration_sec": total_sec,
+        "moving_sec": moving_sec if total_sec is not None else None,
+        "stopped_sec": stopped_sec if total_sec is not None else None,
+        "rest_pct": rest_pct,
+        "total_2d_mi": total_2d_mi,
+        "total_3d_mi": total_3d_mi,
+        "start_ele_ft": start_ele,
+        "end_ele_ft": end_ele,
+        "min_ele_ft": min(all_eles) if all_eles else None,
+        "max_ele_ft": max(all_eles) if all_eles else None,
+        "net_ele_ft": net_ele,
+        "cum_gain_ft": cum_gain_ft,
+        "cum_loss_ft": cum_loss_ft,
+        "overall_mph": overall_mph,
+        "moving_mph": moving_mph,
+        "source_provenance_str": format_gpx_provenance(resolved),
+    }
+
+
 def convert_gpx_dir_to_excel(
     gpx_dir: Path,
     output_xlsx: Path,
@@ -996,8 +1142,17 @@ def convert_gpx_dir_to_excel(
     if not gpx_files:
         raise FileNotFoundError(f"No .gpx files found in: {gpx_dir.resolve()}")
 
-    # Parse every GPX file and sort tracks chronologically by first timestamp
-    tracks = [parse_gpx_track(gf, cfg) for gf in gpx_files]
+    # Resolve competing same-day GPX files via gpx.source_priority & optional gap splicing
+    resolved_gpx = load_gpx_dir_resolved(gpx_dir, cfg)
+    tracks: list[dict] = []
+    if resolved_gpx:
+        for rg in resolved_gpx:
+            if rg.get("spliced_sources"):
+                tracks.append(_enrich_resolved_gpx_for_excel(rg, cfg))
+            else:
+                tracks.append(parse_gpx_track(rg["path"], cfg))
+    else:
+        tracks = [parse_gpx_track(gf, cfg) for gf in gpx_files]
     tracks.sort(key=lambda t: (t["sort_ts"], t["filename"]))
 
     wb = Workbook()

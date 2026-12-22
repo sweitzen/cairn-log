@@ -17,7 +17,13 @@ from pathlib import Path
 
 from cairn_log.config import CairnConfig, DEFAULT_CONFIG_PATH, load_config
 from cairn_log.core.geo import haversine_m, m_to_ft
-from cairn_log.core.gpx_io import interpolate_gpx_strict, load_gpx_file, min_dist_to_track_ft
+from cairn_log.core.gpx_io import (
+    format_gpx_provenance,
+    interpolate_gpx_strict,
+    load_gpx_file,
+    min_dist_to_track_ft,
+    resolve_day_gpx_tracks,
+)
 from cairn_log.core.media_io import HEIF_ENABLED, extract_media_item
 from cairn_log.core.photo_sources import (
     find_filename_collisions,
@@ -196,6 +202,13 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
             f"{', '.join(scan.unmatched_exclude_patterns)}"
         )
     print(f"Discovered   : {len(photo_dates)} photo date(s) and {len(gpx_files)} GPX file(s).")
+    multi_src_days = [d for d, gl in sorted(gpx_by_date.items()) if len(gl) > 1]
+    if multi_src_days:
+        resolved_preview = {g["date_local"]: g for g in resolve_day_gpx_tracks(loaded_gpx, cfg)}
+        for md in multi_src_days:
+            rg = resolved_preview.get(md)
+            if rg:
+                print(f"GPX priority : {md} -> primary `{rg['name']}` ({format_gpx_provenance(rg)})")
     if skipped_date_range:
         print(f"Date filter  : Skipped {skipped_date_range} photo(s) outside sources.yml date_range.")
     if scan.other_exts:

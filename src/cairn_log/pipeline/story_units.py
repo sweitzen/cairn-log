@@ -25,6 +25,8 @@ from cairn_log.core.field_notes import (
 from cairn_log.core.geo import format_duration, haversine_m, m_to_mi
 from cairn_log.core.gpx_io import (
     interpolate_gpx,
+    format_gpx_provenance,
+    load_gpx_dir_resolved,
     load_gpx_file,
     load_optional_waypoints,
     nearest_waypoint,
@@ -634,7 +636,11 @@ def write_day_manifest(
             else (
                 " *(photo-derived routed via OpenRouteService)*"
                 if gpx.get("gpx_source_mode") == "routed"
-                else ""
+                else (
+                    f" *(multi-source spliced: {format_gpx_provenance(gpx)})*"
+                    if gpx.get("spliced_sources")
+                    else ""
+                )
             )
         ),
         f"- **Active Track Window:** {gpx['start_local']:%H:%M:%S} – {gpx['end_local']:%H:%M:%S} {tz_lbl} "
@@ -853,8 +859,7 @@ def build_trip_plan(cfg: CairnConfig | None = None) -> tuple[list[dict], list[di
             f"({field_notes_doc.total_count} note(s) across {len(field_notes_doc.dates)} day(s){priv_s})"
         )
     gpx_by_date: dict[str, dict] = {}
-    for gf in sorted(gpx_dir.glob("*.gpx")):
-        g = load_gpx_file(gf, cfg)
+    for g in load_gpx_dir_resolved(gpx_dir, cfg):
         if g["date_local"]:
             gpx_by_date[g["date_local"]] = g
             shared_waypoints.extend(g["waypoints"])

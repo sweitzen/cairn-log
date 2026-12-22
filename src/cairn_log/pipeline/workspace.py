@@ -20,6 +20,7 @@ from typing import Any
 from cairn_log.config import CairnConfig, load_config
 from cairn_log.core.descriptions import discover_description_files, parse_description_file
 from cairn_log.core.field_notes import FIELD_NOTES_TEMPLATE, load_field_notes
+from cairn_log.core.gpx_io import format_gpx_provenance, load_gpx_dir_resolved
 from cairn_log.core.telemetry_db import read_telemetry_db_stats
 from cairn_log.core.biometrics import analyze_trip_biometrics, resolve_biometrics_store
 from cairn_log.core.weather import analyze_trip_weather, resolve_sensor_files
@@ -223,7 +224,17 @@ def run_status(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
     gpx_files = sorted(cfg.paths.gpx_dir.glob("*.gpx")) if cfg.paths.gpx_dir.is_dir() else []
     n_synth = sum(1 for g in gpx_files if g.name.lower().startswith("photo-"))
     n_rec = len(gpx_files) - n_synth
-    print(f"  GPX tracks   : {len(gpx_files)} file(s) ({n_rec} recorded, {n_synth} synthesized) in {cfg.paths.gpx_dir}")
+    resolved_gpx_days = load_gpx_dir_resolved(cfg.paths.gpx_dir, cfg, tolerate_errors=True) if gpx_files else []
+    spliced_notes = [
+        f"{g['date_local']}: {format_gpx_provenance(g)}"
+        for g in resolved_gpx_days
+        if g.get("spliced_sources")
+    ]
+    splice_s = f" | spliced: {'; '.join(spliced_notes)}" if spliced_notes else ""
+    print(
+        f"  GPX tracks   : {len(gpx_files)} file(s) -> {len(resolved_gpx_days)} resolved day(s) "
+        f"({n_rec} recorded, {n_synth} synthesized) in {cfg.paths.gpx_dir}{splice_s}"
+    )
 
     desc_units_by_date: dict[str, set[str]] = {}
     if cfg.paths.descriptions_dir.is_dir():
