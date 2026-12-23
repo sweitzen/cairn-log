@@ -9,9 +9,11 @@ Supports the upper two narrative layers stored cleanly inside ``descriptions/``:
   1-to-1 with ``output/<YYYY-MM-DD>/_maps/DayXX_overview_map.jpg``
 
 Also builds a compact ``output/_bundles/trip_summary_input.md`` packet combining
-exact GPX telemetry, audited story-unit ``## Story`` prose (with ``## Media``
-lines stripped to save ~75% context), and non-private ``field_notes.md`` entries
-so an LLM can draft all day chapters plus the trip intro/outro in one pass.
+exact GPX telemetry, optional weather, biometrics/CGM, and Looney LCDA
+energy/pack-weight summary tables, audited story-unit ``## Story`` prose (with
+``## Media`` lines stripped to save ~75% context), and non-private
+``field_notes.md`` entries so an LLM can draft all day chapters plus the trip
+intro/outro in one pass.
 """
 
 from __future__ import annotations

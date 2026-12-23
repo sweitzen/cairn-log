@@ -329,9 +329,19 @@ class TestEnergyEngineAndPipeline(unittest.TestCase):
             self.assertGreater(rep_climb.days[0].trail_active_kcal, rep_flat.days[0].trail_active_kcal + 100.0)
 
             # Water level must stay strictly anchored (never drops to 0; hits 3.2 before refill & 7.2 after)
-            w_before = rep_climb._state_timeline.evaluate(datetime(2026, 11, 28, 9, 59, tzinfo=mst).timestamp()).water_lb * 0.45359237
-            w_after = rep_climb._state_timeline.evaluate(datetime(2026, 11, 28, 10, 1, tzinfo=mst).timestamp()).water_lb * 0.45359237
-            w_camp = rep_climb._state_timeline.evaluate(datetime(2026, 11, 28, 11, 59, tzinfo=mst).timestamp()).water_lb * 0.45359237
+            st_before = rep_climb.evaluate_pack_at(datetime(2026, 11, 28, 9, 59, tzinfo=mst).timestamp())
+            st_after = rep_climb.evaluate_pack_at(datetime(2026, 11, 28, 10, 1, tzinfo=mst).timestamp())
+            st_camp = rep_climb.evaluate_pack_at(datetime(2026, 11, 28, 11, 59, tzinfo=mst).timestamp())
+            self.assertIsNotNone(st_before)
+            self.assertIsNotNone(st_after)
+            self.assertIsNotNone(st_camp)
+            w_before = st_before.water_lb * 0.45359237
+            w_after = st_after.water_lb * 0.45359237
+            w_camp = st_camp.water_lb * 0.45359237
+            # Post-finish water drain must freeze after 12:00 camp end (still 6.0 L at 23:00!)
+            st_late = rep_climb.evaluate_pack_at(datetime(2026, 11, 28, 23, 0, tzinfo=mst).timestamp())
+            self.assertIsNotNone(st_late)
+            self.assertAlmostEqual(st_late.water_lb * 0.45359237, 6.0, delta=0.05)
             self.assertAlmostEqual(w_before, 3.2, delta=0.1)
             self.assertAlmostEqual(w_after, 7.2, delta=0.1)
             self.assertAlmostEqual(w_camp, 6.0, delta=0.1)
@@ -345,7 +355,7 @@ class TestEnergyEngineAndPipeline(unittest.TestCase):
         """Verify named scenarios (with extends), ad-hoc --what-if, --compare chart, --sweep curve & isolation."""
         from datetime import timezone
         from cairn_log.cli import main as cli_main
-        from cairn_log.core.energy import parse_sweep_spec
+        from cairn_log.core.energy_scenarios import SWEEP_PARAM_SPECS, format_param_with_unit, parse_sweep_spec
 
         # Verify range & list sweep syntax parsing
         p1, v1 = parse_sweep_spec("base_weight_lb=10,12,14.4,18")
@@ -354,6 +364,8 @@ class TestEnergyEngineAndPipeline(unittest.TestCase):
         p2, v2 = parse_sweep_spec("eta=1.0:1.4:0.2")
         self.assertEqual(p2, "terrain_factor")
         self.assertEqual(v2, [1.0, 1.2, 1.4])
+        pretty_tf, unit_tf = SWEEP_PARAM_SPECS["terrain_factor"]
+        self.assertEqual(format_param_with_unit(pretty_tf, unit_tf), "Terrain Factor (η)")
 
         mst = timezone(timedelta(hours=-7))
         orig_cwd = Path.cwd()
@@ -505,6 +517,201 @@ class TestEnergyEngineAndPipeline(unittest.TestCase):
                     self.assertIn("Average Sensitivity:", sw_md.read_text(encoding="utf-8"))
                     # Still zero canonical files touched
                     self.assertFalse((td / "output" / "energy_log.md").exists())
+            finally:
+                os.chdir(orig_cwd)
+
+
+    def test_dst_partial_hour_eod_food_nas_snapshot_vehicle_steps_and_garmin_fit_kcal(self) -> None:
+        """Verify 25h DST day, proportional partial-hour camp burn, EOD food/trash, NAS snapshot, step-vehicle check & Garmin FIT kcal."""
+        from datetime import timezone
+        from zoneinfo import ZoneInfo
+        from openpyxl import load_workbook
+        from cairn_log.adapters.garmin_fit import parse_garmin_fit_messages
+        from cairn_log.cli import main as cli_main
+        from cairn_log.config import load_config
+        from cairn_log.core.biometrics import archive_biometrics_slice, analyze_trip_biometrics
+        from cairn_log.core.energy import (
+            RESOLVED_ENERGY_SNAPSHOT_FILENAME,
+            analyze_trip_energy,
+            format_energy_log_markdown,
+            save_resolved_energy_snapshot,
+        )
+        from cairn_log.core.telemetry_db import BioStepRow, DeviceRecord, TelemetryDB, dt_to_utc_ms
+
+        denver = ZoneInfo("America/Denver")  # 2026-11-01 is a 25-hour DST fall-back day!
+        orig_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            shutil.copy2(REPO_ROOT / "config.yml", t / "config.yml")
+            (t / "shared").mkdir()
+            (t / "shared" / "athlete_profile.yml").write_text(
+                "body_weight_lb: 165.0\nheight_in: 65.0\nage: 56\nsex: male\n",
+                encoding="utf-8",
+            )
+            (t / "shared" / "food_catalog.yml").write_text(
+                "items:\n"
+                "  recpak_chocolate:\n"
+                "    label: 'RecPak: Chocolate'\n"
+                "    gross_g: 188.0\n"
+                "    net_g: 166.0\n"
+                "    kcal: 700\n"
+                "    carbs_g: 86\n"
+                "    fat_g: 20\n"
+                "    protein_g: 43\n"
+                "    water_mix_ml: 0\n",
+                encoding="utf-8",
+            )
+
+            td = t / "trips" / "2026-11-01-dst-garmin"
+            (td / "gpx").mkdir(parents=True)
+            (td / "output").mkdir(parents=True)
+            (td / "trip.yml").write_text(
+                "trip:\n  timezone: America/Denver\n  timezone_label: MDT\n",
+                encoding="utf-8",
+            )
+
+            # Build a GPX track on 2026-11-01 ending at 14:50 local (partial hour: 50m trail + 10m camp)
+            # First 15 min: fast trail run at ~8.6 mph (will have high step count -> NOT vehicle!)
+            # Next 35 min: hike to camp at ~2.0 mph
+            t_start = datetime(2026, 11, 1, 14, 0, tzinfo=denver)
+            t_run_end = datetime(2026, 11, 1, 14, 15, tzinfo=denver)
+            t_end = datetime(2026, 11, 1, 14, 50, tzinfo=denver)
+
+            gpx_lines = [
+                '<?xml version="1.0" encoding="UTF-8"?>',
+                '<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1">',
+                "  <trk><name>DST Ridge Run</name><trkseg>",
+            ]
+            lat_cur = 39.7000
+            # 15-min run leg: ~2.15 mi (~0.0311 deg lat)
+            for k in range(16):
+                tk = (t_start + timedelta(minutes=k)).astimezone(timezone.utc)
+                lat = lat_cur + (k / 15.0) * 0.0311
+                gpx_lines.append(
+                    f'    <trkpt lat="{lat:.6f}" lon="-105.000000"><ele>1800.0</ele><time>{tk:%Y-%m-%dT%H:%M:%SZ}</time></trkpt>'
+                )
+            lat_cur += 0.0311
+            # 35-min hike leg: ~1.15 mi (~0.0167 deg lat)
+            for k in range(1, 36):
+                tk = (t_run_end + timedelta(minutes=k)).astimezone(timezone.utc)
+                lat = lat_cur + (k / 35.0) * 0.0167
+                gpx_lines.append(
+                    f'    <trkpt lat="{lat:.6f}" lon="-105.000000"><ele>{1800.0 + k * 2.0:.1f}</ele><time>{tk:%Y-%m-%dT%H:%M:%SZ}</time></trkpt>'
+                )
+            gpx_lines.extend(["  </trkseg></trk>", "</gpx>"])
+            (td / "gpx" / "20261101-dst-run.gpx").write_text("\n".join(gpx_lines), encoding="utf-8")
+
+            # Camp dinner happens at 18:30 AFTER GPX end (14:50) -> food_end_lb & trash_end_lb must reflect it!
+            (td / "fuel_log.yml").write_text(
+                "schema_version: 1\n"
+                "pack:\n"
+                "  base_weight_lb: 14.0\n"
+                "  food_container_lb: 1.0\n"
+                "  initial_water_l: 2.0\n"
+                "days:\n"
+                "  '2026-11-01':\n"
+                "    intake:\n"
+                "      - item: recpak_chocolate\n"
+                "        qty: 1\n"
+                "        phase: camp\n"
+                "        time: '18:30'\n",
+                encoding="utf-8",
+            )
+
+            # Populate SQLite with high-cadence running steps (3,600 steps in 14:00-14:15 -> ~1,675 steps/mi)
+            # AND a Garmin FIT activity with total_calories=520 & total_resting_calories=60 -> net 460 active_kcal!
+            fit_parsed = parse_garmin_fit_messages(
+                {
+                    "file_id_mesgs": [{"garmin_product": "fenix9"}],
+                    "session_mesgs": [
+                        {
+                            "start_time": t_start.astimezone(timezone.utc),
+                            "timestamp": t_end.astimezone(timezone.utc),
+                            "total_elapsed_time": 3000.0,
+                            "sport": "hiking",
+                            "total_calories": 520,
+                            "total_resting_calories": 60,
+                        }
+                    ],
+                },
+                source_path=t / "hike.fit",
+                source_id="garmin_fenix9",
+            )
+            self.assertEqual(fit_parsed.activities[0].active_kcal, 460)
+
+            db_p = t / "shared" / "telemetry.sqlite"
+            with TelemetryDB(db_p, create=True) as db:
+                db.register_device(DeviceRecord("garmin_fenix9", "Fenix 9", "biometrics", "garmin"))
+                db.upsert_bio_steps([
+                    BioStepRow(
+                        start_ms=dt_to_utc_ms(t_start),
+                        end_ms=dt_to_utc_ms(t_run_end),
+                        source="garmin_fenix9",
+                        steps=3600,
+                    ),
+                    BioStepRow(
+                        start_ms=dt_to_utc_ms(t_run_end),
+                        end_ms=dt_to_utc_ms(t_end),
+                        source="garmin_fenix9",
+                        steps=3200,
+                    ),
+                ])
+                db.upsert_bio_activities(fit_parsed.activities)
+
+            try:
+                os.chdir(t)
+                cfg = load_config(t / "config.yml", trip=str(td))
+                rep = analyze_trip_energy(cfg)
+                self.assertIsNotNone(rep)
+
+                # 1. 25-hour DST fall-back day produces 25 hourly rows whose total_burn sums exactly to total_tdee_kcal
+                self.assertEqual(len(rep.hourly_rows), 25)
+                self.assertAlmostEqual(
+                    sum(r.total_burn_kcal for r in rep.hourly_rows),
+                    rep.total_tdee_kcal,
+                    delta=0.5,
+                )
+
+                # 2. Step-corroborated vehicle screening kept the 8.6 mph trail-run segment as foot movement (0 vehicle_min)
+                d0 = rep.days[0]
+                self.assertEqual(d0.vehicle_min, 0.0)
+
+                # 3. Partial trail hour (14:00-15:00: 50m trail, 10m camp) gets ~10m of camp rest (~11 kcal), NOT a full hour (~65 kcal)
+                hr_14 = next(r for r in rep.hourly_rows if r.hour_local.hour == 14)
+                self.assertLess(hr_14.camp_rest_kcal + hr_14.camp_active_kcal, 20.0)
+
+                # 4. Post-hike 18:30 dinner depleted food_end_lb to 0.00 lb and accumulated 22g (0.05 lb) trash by EOD
+                self.assertAlmostEqual(d0.food_end_lb, 0.0, places=2)
+                self.assertAlmostEqual(d0.trash_end_lb, 22.0 / 453.59237, places=2)
+
+                # 5. Garmin FIT net active_kcal (460) wired into report, Markdown, and Excel Energy_Summary
+                self.assertTrue(rep.has_garmin)
+                self.assertAlmostEqual(d0.garmin_active_kcal, 460.0, places=1)
+                md_log = format_energy_log_markdown(rep)
+                self.assertIn("Garmin FIT Burn", md_log)
+                self.assertIn("460 kcal", md_log)
+
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    self.assertEqual(cli_main(["excel", "--local-only"]), 0)
+                wb = load_workbook(td / "output" / "gpx_tracks.xlsx")
+                es_headers = [cell.value for cell in wb["Energy_Summary"][1]]
+                self.assertIn("Garmin_FIT_Active_kcal", es_headers)
+
+                # 6. Archive biometrics slice (including biometrics_activities.csv) & energy snapshot,
+                #    then DELETE shared/ completely to prove standalone NAS reproducibility!
+                bio_rep = analyze_trip_biometrics(cfg)
+                self.assertIsNotNone(bio_rep)
+                archive_biometrics_slice(cfg, bio_rep)
+                self.assertTrue((td / "biometrics" / "biometrics_activities.csv").is_file())
+                save_resolved_energy_snapshot(rep, td / "output" / RESOLVED_ENERGY_SNAPSHOT_FILENAME)
+
+                shutil.rmtree(t / "shared")
+                cfg_nas = load_config(t / "config.yml", trip=str(td))
+                rep_nas = analyze_trip_energy(cfg_nas)
+                self.assertIsNotNone(rep_nas)
+                self.assertAlmostEqual(rep_nas.total_tdee_kcal, rep.total_tdee_kcal, places=2)
+                self.assertAlmostEqual(rep_nas.days[0].garmin_active_kcal, 460.0, places=1)
             finally:
                 os.chdir(orig_cwd)
 

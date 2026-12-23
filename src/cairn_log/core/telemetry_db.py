@@ -582,6 +582,13 @@ class TelemetryDB:
         dup_rows = max(0, len(rows) - new_rows)
         return new_rows, dup_rows, after
 
+    def delete_weather_device_samples(self, device_id: str) -> int:
+        """Delete all ``weather_samples`` rows for ``device_id`` and return deleted count."""
+        conn = self._require_conn()
+        with conn:
+            cur = conn.execute("DELETE FROM weather_samples WHERE device_id = ?", (device_id,))
+        return int(cur.rowcount or 0)
+
     def query_weather_samples(
         self,
         start_ms: int | None = None,
@@ -865,6 +872,54 @@ class TelemetryDB:
             )
         return len(rows)
 
+    def query_bio_activities(
+        self,
+        start_ms: int | None = None,
+        end_ms: int | None = None,
+        sources: Sequence[str] | None = None,
+    ) -> list[BioActivityRow]:
+        """Query ``bio_activities`` session headers overlapping ``[start_ms, end_ms]``."""
+        if self._conn is None:
+            return []
+        clauses: list[str] = []
+        args: list[object] = []
+        if start_ms is not None:
+            clauses.append("end_ms >= ?")
+            args.append(int(start_ms))
+        if end_ms is not None:
+            clauses.append("start_ms <= ?")
+            args.append(int(end_ms))
+        if sources:
+            placeholders = ",".join("?" for _ in sources)
+            clauses.append(f"source IN ({placeholders})")
+            args.extend(sources)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = (
+            "SELECT activity_id, source, start_ms, end_ms, sport, sub_sport, "
+            "pack_weight_kg, active_kcal, avg_hr_bpm, max_hr_bpm, "
+            "avg_cadence_spm, ascent_m, descent_m, gpx_exported "
+            f"FROM bio_activities {where_sql} ORDER BY start_ms ASC, end_ms ASC, activity_id ASC"
+        )
+        return [
+            BioActivityRow(
+                activity_id=str(aid),
+                source=str(src),
+                start_ms=int(s_ms),
+                end_ms=int(e_ms),
+                sport=str(sp),
+                sub_sport=str(ssp) if ssp is not None else None,
+                pack_weight_kg=float(pw) if pw is not None else None,
+                active_kcal=int(ak) if ak is not None else None,
+                avg_hr_bpm=float(ahr) if ahr is not None else None,
+                max_hr_bpm=int(mhr) if mhr is not None else None,
+                avg_cadence_spm=float(acad) if acad is not None else None,
+                ascent_m=float(asc) if asc is not None else None,
+                descent_m=float(dsc) if dsc is not None else None,
+                gpx_exported=str(gpx) if gpx is not None else None,
+            )
+            for aid, src, s_ms, e_ms, sp, ssp, pw, ak, ahr, mhr, acad, asc, dsc, gpx in self._conn.execute(sql, args)
+        ]
+
     def upsert_bio_activity_records(self, rows: Sequence[BioActivityRecordRow]) -> int:
         """Batch-upsert 1 Hz physiological records into ``bio_activity_records``."""
         conn = self._require_conn()
@@ -884,6 +939,41 @@ class TelemetryDB:
                 params,
             )
         return len(rows)
+
+    def query_bio_activity_records(
+        self,
+        activity_id: str,
+        start_ms: int | None = None,
+        end_ms: int | None = None,
+    ) -> list[BioActivityRecordRow]:
+        """Query 1 Hz ``bio_activity_records`` for ``activity_id`` over an optional UTC ms window."""
+        if self._conn is None:
+            return []
+        clauses = ["activity_id = ?"]
+        args: list[object] = [activity_id]
+        if start_ms is not None:
+            clauses.append("ts_ms >= ?")
+            args.append(int(start_ms))
+        if end_ms is not None:
+            clauses.append("ts_ms <= ?")
+            args.append(int(end_ms))
+        sql = (
+            "SELECT activity_id, ts_ms, hr_bpm, cadence_spm, baro_ele_m, temp_c, stamina_pct, power_w "
+            f"FROM bio_activity_records WHERE {' AND '.join(clauses)} ORDER BY ts_ms ASC"
+        )
+        return [
+            BioActivityRecordRow(
+                activity_id=str(aid),
+                ts_ms=int(ts),
+                hr_bpm=int(hr) if hr is not None else None,
+                cadence_spm=float(cad) if cad is not None else None,
+                baro_ele_m=float(ele) if ele is not None else None,
+                temp_c=float(tc) if tc is not None else None,
+                stamina_pct=int(st) if st is not None else None,
+                power_w=int(pw) if pw is not None else None,
+            )
+            for aid, ts, hr, cad, ele, tc, st, pw in self._conn.execute(sql, args)
+        ]
 
     def upsert_bio_daily(self, rows: Sequence[BioDailyRow]) -> int:
         """Batch-upsert daily/nightly rollups into ``bio_daily``."""
@@ -936,6 +1026,14 @@ class TelemetryDB:
             "SELECT source, COUNT(*), MIN(start_ms), MAX(end_ms) FROM bio_sleep GROUP BY source"
         ):
             _upd(str(src), 2, int(cnt), mn, mx)
+        for src, _cnt, mn, mx in self._conn.execute(
+            "SELECT source, COUNT(*), MIN(start_ms), MAX(end_ms) FROM bio_activities GROUP BY source"
+        ):
+            rec = summary.setdefault(str(src), [0, 0, 0, None, None])
+            if mn is not None and (rec[3] is None or mn < rec[3]):
+                rec[3] = int(mn)
+            if mx is not None and (rec[4] is None or mx > rec[4]):
+                rec[4] = int(mx)
 
         return {
             src: (int(v[0] or 0), int(v[1] or 0), int(v[2] or 0), v[3], v[4])

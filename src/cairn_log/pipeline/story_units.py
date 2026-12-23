@@ -7,8 +7,8 @@ Non-destructively partitions each day's photos and videos into cohesive
 ``story_units.manual_splits`` overrides), copies kept media into
 ``output/<date>/DayXX_YY/``, renders optional numbered contact sheets, and
 writes a telemetry-rich ``output/<date>/_review/manifest.md`` incorporating
-GPX stats, nearest waypoints, optional ``field_notes.md``, weather, and
-biometrics/CGM blocks.
+GPX stats, nearest waypoints, optional ``field_notes.md``, weather,
+biometrics/CGM, and Looney LCDA energy/pack-weight blocks.
 
 Runnable via ``cairn units`` or ``python -m cairn_log.pipeline.story_units``.
 """
@@ -916,7 +916,6 @@ def build_trip_plan(cfg: CairnConfig | None = None) -> tuple[list[dict], list[di
             cfg,
             gpx_tracks=list(gpx_by_date.values()),
             bio_report=biometrics_report,
-            weather_report=weather_report,
         )
         if energy_report is not None:
             print(

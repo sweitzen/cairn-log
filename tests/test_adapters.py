@@ -67,19 +67,12 @@ class TestTelemetryAndAdapters(unittest.TestCase):
                     )
                 ])
 
-                conn = db._require_conn()
-                recs = conn.execute(
-                    "SELECT ts_ms, hr_bpm FROM bio_activity_records WHERE activity_id = ? ORDER BY ts_ms",
-                    ("act_001",),
-                ).fetchall()
-                acts = conn.execute(
-                    "SELECT active_kcal, gpx_exported FROM bio_activities WHERE activity_id = ?",
-                    ("act_001",),
-                ).fetchall()
+                recs = db.query_bio_activity_records("act_001")
+                acts = db.query_bio_activities()
                 self.assertEqual(len(recs), 2)
                 self.assertEqual(len(acts), 1)
-                self.assertEqual(acts[0][0], 455.0)
-                self.assertEqual(acts[0][1], "fenix-20261122-hike.gpx")
+                self.assertEqual(acts[0].active_kcal, 455)
+                self.assertEqual(acts[0].gpx_exported, "fenix-20261122-hike.gpx")
 
     def test_google_timeline_pure_adapter_load(self) -> None:
         """Verify ``adapters.google_timeline.load_google_timeline`` parses Android JSON without ``CairnConfig``."""

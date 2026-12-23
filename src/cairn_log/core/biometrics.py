@@ -48,6 +48,7 @@ from cairn_log.core.geo import FT_PER_M, FT_PER_MI, haversine_m, m_to_mi
 from cairn_log.core.gpx_io import load_gpx_dir_resolved
 from cairn_log.core.tz_history import extract_timeline_tz_windows, load_shared_timezone_windows
 from cairn_log.core.telemetry_db import (
+    BioActivityRow,
     BioSampleRow,
     BioSleepRow,
     BioStepRow,
@@ -61,10 +62,15 @@ from cairn_log.core.telemetry_db import (
 STEPS_SLICE_FILENAME = "biometrics_steps.csv"
 SAMPLES_SLICE_FILENAME = "biometrics_samples.csv"
 SLEEP_SLICE_FILENAME = "biometrics_sleep.csv"
+ACTIVITIES_SLICE_FILENAME = "biometrics_activities.csv"
 
 STEPS_SLICE_HEADER = "start_time_utc,end_time_utc,duration_s,steps,source"
 SAMPLES_SLICE_HEADER = "ts_utc,metric,value,quality,source"
 SLEEP_SLICE_HEADER = "start_time_utc,end_time_utc,duration_min,stage,source"
+ACTIVITIES_SLICE_HEADER = (
+    "activity_id,start_time_utc,end_time_utc,sport,sub_sport,pack_weight_kg,"
+    "active_kcal,avg_hr_bpm,max_hr_bpm,avg_cadence_spm,ascent_m,descent_m,gpx_exported,source"
+)
 
 WIDE_FENIX_COLUMNS = (
     "ts_utc",
@@ -130,6 +136,7 @@ class ResolvedBiometricsStore:
     step_count: int
     sample_count: int
     sleep_count: int
+    activity_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -220,6 +227,7 @@ class TripBiometricsReport:
     resolved_hr: tuple[BioSampleRow, ...] = field(default_factory=tuple)
     resolved_sleep: tuple[BioSleepRow, ...] = field(default_factory=tuple)
     resolved_glucose: tuple[BioSampleRow, ...] = field(default_factory=tuple)
+    resolved_activities: tuple[BioActivityRow, ...] = field(default_factory=tuple)
 
     def day_by_date(self, date_str: str) -> DayBiometrics | None:
         """Look up a ``DayBiometrics`` entry by ISO date string."""
@@ -338,6 +346,69 @@ def _read_sleep_slice_csv(
     return out
 
 
+def _read_activities_slice_csv(
+    csv_path: Path,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
+) -> list[BioActivityRow]:
+    """Read ``biometrics_activities.csv`` into ``BioActivityRow`` records."""
+    if not csv_path.is_file():
+        return []
+    out: list[BioActivityRow] = []
+    with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
+        reader = csv.DictReader(fh)
+        for row in reader:
+            s_ms = _parse_iso_utc_to_ms(row.get("start_time_utc") or "")
+            e_ms = _parse_iso_utc_to_ms(row.get("end_time_utc") or "")
+            aid = (row.get("activity_id") or "").strip()
+            if s_ms is None or e_ms is None or e_ms < s_ms or not aid:
+                continue
+            if start_ms is not None and e_ms < start_ms:
+                continue
+            if end_ms is not None and s_ms > end_ms:
+                continue
+            src = (row.get("source") or "unknown").strip() or "unknown"
+            sport = (row.get("sport") or "hiking").strip().lower() or "hiking"
+            sub_sp = (row.get("sub_sport") or "").strip().lower() or None
+            gpx_ex = (row.get("gpx_exported") or "").strip() or None
+
+            def _opt_float(col: str) -> float | None:
+                """Parse an optional float column from a CSV row."""
+                raw_v = (row.get(col) or "").strip()
+                if not raw_v:
+                    return None
+                try:
+                    return float(raw_v)
+                except ValueError:
+                    return None
+
+            def _opt_int(col: str) -> int | None:
+                """Parse an optional integer column from a CSV row."""
+                fv = _opt_float(col)
+                return int(round(fv)) if fv is not None else None
+
+            out.append(
+                BioActivityRow(
+                    activity_id=aid,
+                    source=src,
+                    start_ms=s_ms,
+                    end_ms=e_ms,
+                    sport=sport,
+                    sub_sport=sub_sp,
+                    pack_weight_kg=_opt_float("pack_weight_kg"),
+                    active_kcal=_opt_int("active_kcal"),
+                    avg_hr_bpm=_opt_float("avg_hr_bpm"),
+                    max_hr_bpm=_opt_int("max_hr_bpm"),
+                    avg_cadence_spm=_opt_float("avg_cadence_spm"),
+                    ascent_m=_opt_float("ascent_m"),
+                    descent_m=_opt_float("descent_m"),
+                    gpx_exported=gpx_ex,
+                )
+            )
+    out.sort(key=lambda r: (r.start_ms, r.end_ms, r.activity_id))
+    return out
+
+
 # =============================================================================
 # Two-Tier Store Resolution & Loading
 # =============================================================================
@@ -355,12 +426,19 @@ def resolve_biometrics_store(cfg: CairnConfig) -> ResolvedBiometricsStore | None
     steps_p = bio_dir / STEPS_SLICE_FILENAME
     samples_p = bio_dir / SAMPLES_SLICE_FILENAME
     sleep_p = bio_dir / SLEEP_SLICE_FILENAME
-    if steps_p.is_file() or samples_p.is_file() or sleep_p.is_file():
+    acts_p = bio_dir / ACTIVITIES_SLICE_FILENAME
+    if steps_p.is_file() or samples_p.is_file() or sleep_p.is_file() or acts_p.is_file():
         st_rows = _read_steps_slice_csv(steps_p)
         sa_rows = _read_samples_slice_csv(samples_p)
         sl_rows = _read_sleep_slice_csv(sleep_p)
-        srcs = sorted({r.source for r in st_rows} | {r.source for r in sa_rows} | {r.source for r in sl_rows})
-        if st_rows or sa_rows or sl_rows:
+        ac_rows = _read_activities_slice_csv(acts_p)
+        srcs = sorted(
+            {r.source for r in st_rows}
+            | {r.source for r in sa_rows}
+            | {r.source for r in sl_rows}
+            | {r.source for r in ac_rows}
+        )
+        if st_rows or sa_rows or sl_rows or ac_rows:
             return ResolvedBiometricsStore(
                 scope="trip",
                 path=bio_dir,
@@ -368,12 +446,14 @@ def resolve_biometrics_store(cfg: CairnConfig) -> ResolvedBiometricsStore | None
                 step_count=len(st_rows),
                 sample_count=len(sa_rows),
                 sleep_count=len(sl_rows),
+                activity_count=len(ac_rows),
             )
 
     db_p = cfg.paths.telemetry_db
     if db_p.is_file():
         with TelemetryDB(db_p, journal_mode=cfg.telemetry_db.journal_mode, create=False) as db:
             src_sum = db.get_bio_source_summary()
+            act_cnt = len(db.query_bio_activities())
             if src_sum:
                 tot_st = sum(v[0] for v in src_sum.values())
                 tot_sa = sum(v[1] for v in src_sum.values())
@@ -385,6 +465,7 @@ def resolve_biometrics_store(cfg: CairnConfig) -> ResolvedBiometricsStore | None
                     step_count=tot_st,
                     sample_count=tot_sa,
                     sleep_count=tot_sl,
+                    activity_count=act_cnt,
                 )
 
     return None
@@ -395,14 +476,15 @@ def _load_biometrics_window(
     store: ResolvedBiometricsStore,
     start_ms: int,
     end_ms: int,
-) -> tuple[list[BioStepRow], list[BioSampleRow], list[BioSleepRow]]:
-    """Load raw steps, samples, and sleep overlapping ``[start_ms, end_ms]`` from ``store``."""
+) -> tuple[list[BioStepRow], list[BioSampleRow], list[BioSleepRow], list[BioActivityRow]]:
+    """Load raw steps, samples, sleep, and activities overlapping ``[start_ms, end_ms]`` from ``store``."""
     if store.scope == "trip":
         bio_dir = store.path
         return (
             _read_steps_slice_csv(bio_dir / STEPS_SLICE_FILENAME, start_ms=start_ms, end_ms=end_ms),
             _read_samples_slice_csv(bio_dir / SAMPLES_SLICE_FILENAME, start_ms=start_ms, end_ms=end_ms),
             _read_sleep_slice_csv(bio_dir / SLEEP_SLICE_FILENAME, start_ms=start_ms, end_ms=end_ms),
+            _read_activities_slice_csv(bio_dir / ACTIVITIES_SLICE_FILENAME, start_ms=start_ms, end_ms=end_ms),
         )
 
     with TelemetryDB(store.path, journal_mode=cfg.telemetry_db.journal_mode, create=False) as db:
@@ -410,6 +492,7 @@ def _load_biometrics_window(
             db.query_bio_steps(start_ms=start_ms, end_ms=end_ms),
             db.query_bio_samples(start_ms=start_ms, end_ms=end_ms),
             db.query_bio_sleep(start_ms=start_ms, end_ms=end_ms),
+            db.query_bio_activities(start_ms=start_ms, end_ms=end_ms),
         )
 
 
@@ -585,6 +668,37 @@ def resolve_sleep_by_priority(
     accepted.sort(key=lambda r: (r.start_ms, r.end_ms, r.source))
     return accepted
 
+
+
+def resolve_activities_by_priority(
+    rows: Sequence[BioActivityRow],
+    priority: Sequence[str],
+) -> list[BioActivityRow]:
+    """Deduplicate overlapping recorded activity sessions across sources by ``priority``."""
+    if not rows:
+        return []
+    by_src: dict[str, list[BioActivityRow]] = {}
+    for r in rows:
+        by_src.setdefault(r.source, []).append(r)
+
+    ordered_sources = sorted(by_src.keys(), key=lambda s: _source_rank(s, priority))
+    covered: list[tuple[int, int]] = []
+    out: list[BioActivityRow] = []
+
+    for src in ordered_sources:
+        src_spans: list[tuple[int, int]] = []
+        for r in sorted(by_src[src], key=lambda x: (x.start_ms, x.end_ms)):
+            dur = max(1, r.end_ms - r.start_ms)
+            unclaimed = _subtract_covered(r.start_ms, r.end_ms, covered)
+            unclaimed_ms = sum(max(0, ue - us) for us, ue in unclaimed)
+            if unclaimed_ms >= 0.5 * dur:
+                out.append(r)
+                src_spans.append((r.start_ms, max(r.start_ms + 1, r.end_ms)))
+        if src_spans:
+            covered = _merge_covered_spans(covered + src_spans)
+
+    out.sort(key=lambda r: (r.start_ms, r.end_ms, r.activity_id))
+    return out
 
 def resample_steps_to_bins(
     steps_rows: Sequence[BioStepRow],
@@ -1077,7 +1191,7 @@ def analyze_trip_biometrics(
     first_day_start = datetime.combine(trip_start.date(), datetime.min.time(), tzinfo=trip_tz) - timedelta(hours=12)
     last_day_end = datetime.combine(trip_end.date() + timedelta(days=1), datetime.min.time(), tzinfo=trip_tz) + timedelta(hours=6)
 
-    raw_steps, raw_samples, raw_sleep = _load_biometrics_window(
+    raw_steps, raw_samples, raw_sleep, raw_activities = _load_biometrics_window(
         cfg,
         store,
         start_ms=dt_to_utc_ms(first_day_start),
@@ -1088,6 +1202,7 @@ def analyze_trip_biometrics(
     steps_res = resolve_steps_by_priority(raw_steps, prio)
     samples_res = resolve_samples_by_priority(raw_samples, prio)
     sleep_res = resolve_sleep_by_priority(raw_sleep, prio)
+    acts_res = resolve_activities_by_priority(raw_activities, prio)
 
     hr_res = [s for s in samples_res if s.metric == "hr_bpm"]
     glucose_res = [s for s in samples_res if s.metric == "glucose_mg_dl"]
@@ -1097,7 +1212,8 @@ def analyze_trip_biometrics(
     in_trip_steps = [r for r in steps_res if r.end_ms >= cal_start_ms and r.start_ms <= cal_end_ms]
     in_trip_hr = [r for r in hr_res if cal_start_ms <= r.ts_ms <= cal_end_ms]
     in_trip_glucose = [r for r in glucose_res if cal_start_ms <= r.ts_ms <= cal_end_ms]
-    if not in_trip_steps and not in_trip_hr and not in_trip_glucose:
+    in_trip_acts = [r for r in acts_res if r.end_ms >= cal_start_ms and r.start_ms <= cal_end_ms]
+    if not in_trip_steps and not in_trip_hr and not in_trip_glucose and not in_trip_acts:
         return None
 
     b_cfg = cfg.biometrics
@@ -1355,6 +1471,7 @@ def analyze_trip_biometrics(
         resolved_hr=tuple(in_trip_hr),
         resolved_sleep=tuple(sleep_res),
         resolved_glucose=tuple(in_trip_glucose),
+        resolved_activities=tuple(in_trip_acts),
     )
 
 
@@ -1372,7 +1489,7 @@ def archive_biometrics_slice(
     win_start_ms = dt_to_utc_ms(report.trip_start - buf)
     win_end_ms = dt_to_utc_ms(report.trip_end + buf)
 
-    raw_steps, raw_samples, raw_sleep = _load_biometrics_window(
+    raw_steps, raw_samples, raw_sleep, raw_activities = _load_biometrics_window(
         cfg,
         report.store,
         start_ms=win_start_ms,
@@ -1419,6 +1536,32 @@ def archive_biometrics_slice(
                     )
         written.append((p_sleep, len(raw_sleep)))
 
+    if raw_activities:
+        p_acts = dst_dir / ACTIVITIES_SLICE_FILENAME
+        if not dry_run:
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            with p_acts.open("w", encoding="utf-8", newline="\n") as fh:
+                w = csv.writer(fh, lineterminator="\n")
+                w.writerow(ACTIVITIES_SLICE_HEADER.split(","))
+                for r in raw_activities:
+                    w.writerow([
+                        r.activity_id,
+                        utc_ms_to_iso(r.start_ms),
+                        utc_ms_to_iso(r.end_ms),
+                        r.sport,
+                        r.sub_sport or "",
+                        f"{r.pack_weight_kg:.3f}" if r.pack_weight_kg is not None else "",
+                        str(r.active_kcal) if r.active_kcal is not None else "",
+                        f"{r.avg_hr_bpm:.1f}" if r.avg_hr_bpm is not None else "",
+                        str(r.max_hr_bpm) if r.max_hr_bpm is not None else "",
+                        f"{r.avg_cadence_spm:.1f}" if r.avg_cadence_spm is not None else "",
+                        f"{r.ascent_m:.1f}" if r.ascent_m is not None else "",
+                        f"{r.descent_m:.1f}" if r.descent_m is not None else "",
+                        r.gpx_exported or "",
+                        r.source,
+                    ])
+        written.append((p_acts, len(raw_activities)))
+
     return written
 
 
@@ -1461,7 +1604,7 @@ def export_wide_trip_csv(
     bin_steps = resample_steps_to_bins(report.resolved_steps, bins)
     step_min = step_ms / 60_000.0
 
-    _, raw_samples, _ = _load_biometrics_window(cfg, report.store, start_ms=start_ms, end_ms=end_ms)
+    _, raw_samples, _, _ = _load_biometrics_window(cfg, report.store, start_ms=start_ms, end_ms=end_ms)
     res_samples = resolve_samples_by_priority(raw_samples, cfg.biometrics.source_priority)
     sample_bins: dict[tuple[int, str], list[float]] = {}
     for s in res_samples:

@@ -27,19 +27,23 @@ from typing import Any
 
 from cairn_log.config import DEFAULT_CONFIG_PATH, load_config, save_resolved_config
 from cairn_log.core.energy import (
-    SWEEP_PARAM_SPECS,
-    ScenarioResult,
-    SweepResult,
+    RESOLVED_ENERGY_SNAPSHOT_FILENAME,
     TripEnergyReport,
     analyze_trip_energy,
     export_energy_wide_csv,
     format_energy_log_markdown,
+    load_fuel_log,
+    save_resolved_energy_snapshot,
+)
+from cairn_log.core.energy_scenarios import (
+    SWEEP_PARAM_SPECS,
+    ScenarioResult,
+    SweepResult,
+    format_param_with_unit,
     format_scenario_comparison_markdown,
     format_sweep_markdown,
-    load_fuel_log,
     run_energy_comparison,
     run_energy_sweep,
-    save_resolved_energy_snapshot,
 )
 from cairn_log.core.weather import analyze_trip_weather
 
@@ -313,13 +317,15 @@ def render_sweep_chart(sweep: SweepResult, out_path: Path) -> Path:
     ax_tr.set_ylabel("Trail LCDA Burn (kcal)", color="#F59E0B", fontsize=9.5, fontweight="bold")
     ax_tr.tick_params(colors="#F59E0B", labelsize=8.5)
 
+    unit_sp = f" {unit}" if unit else ""
+    slope_denom = unit if unit else ("η" if sweep.param_name == "terrain_factor" else "1.0")
     if sweep.baseline_value is not None and min(xs) <= sweep.baseline_value <= max(xs):
-        ax_burn.axvline(sweep.baseline_value, color="#94A3B8", linestyle=":", linewidth=1.3, label=f"Baseline ({sweep.baseline_value:g} {unit})")
+        ax_burn.axvline(sweep.baseline_value, color="#94A3B8", linestyle=":", linewidth=1.3, label=f"Baseline ({sweep.baseline_value:g}{unit_sp})")
 
     slope_bit = ""
     if len(xs) >= 2 and abs(xs[-1] - xs[0]) > 1e-9:
         slope = (tdees[-1] - tdees[0]) / (xs[-1] - xs[0])
-        slope_bit = f"  |  Slope: {slope:+,.1f} kcal / {unit}"
+        slope_bit = f"  |  Slope: {slope:+,.1f} kcal / {slope_denom}"
     ax_burn.set_title(
         f"Sensitivity Sweep: {pretty} ({sweep.scenario_label}){slope_bit}",
         color=fg,
@@ -338,7 +344,7 @@ def render_sweep_chart(sweep: SweepResult, out_path: Path) -> Path:
     ax_bal.plot(xs, nets, color="#A855F7", marker="o", linewidth=2.2, markersize=6, label="Trip Net Balance (kcal)")
     ax_bal.axhline(0.0, color=muted, linestyle="--", linewidth=0.9, alpha=0.8)
     ax_bal.set_ylabel("Trip Net Balance (kcal)", color="#C084FC", fontsize=10, fontweight="bold")
-    ax_bal.set_xlabel(f"{pretty} ({unit})", color=fg, fontsize=10, fontweight="bold")
+    ax_bal.set_xlabel(format_param_with_unit(pretty, unit), color=fg, fontsize=10, fontweight="bold")
     ax_bal.tick_params(colors=muted, labelsize=8.5)
     ax_bal.tick_params(axis="y", colors="#C084FC")
     ax_bal.grid(True, color=grid_c, alpha=0.45, linewidth=0.6)
@@ -615,7 +621,7 @@ def run(args: argparse.Namespace) -> int:
     chart_out = getattr(args, "chart_out", None) or (cfg.paths.output_dir / "energy_chart.png")
     wide_out = getattr(args, "export_wide", None)
     want_snap = bool(getattr(args, "archive_snapshot", False))
-    snap_out = cfg.paths.output_dir / "_resolved_energy.yml"
+    snap_out = cfg.paths.output_dir / RESOLVED_ENERGY_SNAPSHOT_FILENAME
 
     if args.dry_run:
         print(f"\n[DRY-RUN] Would write energy log -> {md_out} ({len(md_text):,} chars)")
@@ -644,7 +650,7 @@ def run(args: argparse.Namespace) -> int:
         save_resolved_energy_snapshot(report, snap_out)
         print(f"[OK] Saved resolved energy snapshot -> {snap_out}")
 
-    snap = save_resolved_config(cfg)
+    snap = save_resolved_config(cfg, command_name="energy")
     print(f"[OK] Config snap -> {snap}")
     return 0
 

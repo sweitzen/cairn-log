@@ -1,6 +1,6 @@
 # cairn-log
 
-A local Python pipeline that turns raw multi-day hiking and travel photos, videos, and GPX tracks into organized, social-ready **story units** (≤ 24 items per subfolder), complete with a telemetry-rich Markdown manifest, optional contact sheets, an AI-friendly Excel / Google Sheets GPX workbook, lossless EXIF/IPTC/XMP/QuickTime metadata tagging via ExifTool, and annotated 2D topographic/satellite-hybrid map cards plus onX Backcountry GPX exports.
+A local Python pipeline that turns raw multi-day hiking and travel photos, videos, GPX tracks, and optional field telemetry (thermo-hygrometer weather, steps/HR/CGM biometrics, and USARIEM Looney LCDA metabolic/pack-weight logs) into organized, social-ready **story units** (≤ 24 items per subfolder), complete with a telemetry-rich Markdown manifest, optional contact sheets, an AI-friendly Excel / Google Sheets workbook, lossless EXIF/IPTC/XMP/QuickTime metadata tagging via ExifTool, and annotated 2D topographic/satellite-hybrid map cards plus onX Backcountry GPX exports.
 
 `cairn-log` is **strictly non-destructive** and **self-contained per trip**: original master photos are never moved, renamed, or modified, and every trip lives in its own gitignored `trips/<slug>/` folder that you can move directly to a NAS drive for long-term archival—leaving zero trip artifacts behind in the repository.
 
@@ -17,9 +17,9 @@ A local Python pipeline that turns raw multi-day hiking and travel photos, video
   cairn init
     └─> cairn synth (optional)         Upload manifest.md + full-res            cairn unbundle --dry-run
     └─> cairn check                    photos (<= 10/msg) + trail notes           └─> cairn unbundle
-    └─> cairn excel             ───>     └─> Draft DayXX_YY_descriptions.md ───>  └─> cairn tag --all --verify
-    └─> cairn units --all                └─> Manual edits & culling               └─> cairn maps --all --gpx
-                                         └─> cairn bundle -> whole-trip           └─> Move trips/<slug>/ to NAS
+    └─> cairn weather/biometrics/energy  └─> Draft DayXX_YY_descriptions.md ───>  └─> cairn tag --all --verify
+    └─> cairn excel             ───>     └─> Manual edits & culling               └─> cairn maps --all --gpx
+    └─> cairn units --all                └─> cairn bundle -> whole-trip           └─> Move trips/<slug>/ to NAS
                                              editorial & de-AI audit pass(es)
 ```
 
@@ -76,7 +76,7 @@ cairn-log/
 ├── requirements.txt
 ├── src/cairn_log/                   # Clean layered package (adapters/, core/, terrain/, pipeline/, cli.py)
 ├── credentials/                     # Gitignored: Google OAuth JSON, token.json, ors_api_key.txt
-├── shared/                          # Gitignored: telemetry.sqlite, Timeline.json, timezone_windows.yml & raw exports (optional)
+├── shared/                          # Gitignored: telemetry.sqlite, Timeline.json, timezone_windows.yml, athlete_profile.yml & food_catalog.yml
 ├── .cache/                          # Gitignored: disposable map tiles, 3DEP DEMs & ORS route cache
 └── trips/                           # Gitignored: self-contained trip workspaces
     └── 2026-11-21-chiricahua-np/
@@ -85,13 +85,14 @@ cairn-log/
         ├── waypoints.csv            # Optional named route landmarks
         ├── field_notes.md           # Optional timestamped/GPS/frame-anchored trail notes log
         ├── weather/                 # Optional trip-local tall UTC CSV slice (`cairn weather --archive-slice`)
-        ├── biometrics/              # Optional trip-local biometrics/CGM CSV slices (`cairn biometrics --archive-slice`)
-        ├── fuel_log.yml             # Optional trip pack-weight, food & hydration log (`cairn energy`)
+        ├── biometrics/              # Optional trip-local steps/samples/sleep/activities CSV slices (`cairn biometrics --archive-slice`)
+        ├── fuel_log.yml             # Optional trip pack-weight, food, hydration & scenarios log (`cairn energy`)
         ├── gpx/                     # Recorded (.gpx) or synthesized (photo-*.gpx) tracks
         ├── descriptions/            # Master unit files + optional trip_summary.md & DayXX_summary.md
         └── output/                  # 100% disposable & regenerable outputs for this trip
             ├── _resolved_config.yml # Auto-saved exact effective config snapshot for future rebuilds
-            ├── gpx_tracks.xlsx      # GPX tabs + optional Weather_Summary/Hourly & Biometrics_Summary/Hourly (with CGM)
+            ├── _resolved_energy.yml # Optional self-contained energy/catalog snapshot (`cairn energy --archive-snapshot`)
+            ├── gpx_tracks.xlsx      # GPX tabs + optional Weather, Biometrics/CGM & Energy Summary/Hourly tabs
             ├── weather_log.md       # Optional standalone weather log (`cairn weather`)
             ├── weather_chart.png    # Optional Temp/RH microclimate chart (`cairn weather --chart`)
             ├── biometrics_log.md    # Optional movement, rest, stride & CGM log (`cairn biometrics`)
@@ -116,7 +117,7 @@ cairn-log/
   python cairn.py --trip "Z:\Archives\2026-11-21-chiricahua-np" maps --all --offline
   ```
 * **Auto-selection & single-trip fallback:** When `trips/` contains exactly one folder, `cairn` selects it automatically (no `--trip` needed). If `trips/` is empty or absent, `cairn` falls back seamlessly to the single-trip `data/` + `output/` paths in `config.yml`.
-* **Automatic `_resolved_config.yml` snapshot:** Every writing command (`synth`, `excel`, `weather`, `biometrics`, `units`, `tag`, `maps`) saves a secret-free snapshot of the exact effective configuration into `<trip>/output/_resolved_config.yml` so archived trips remain reproducible even if global styling or thresholds change later.
+* **Automatic `_resolved_config.yml` snapshot:** Every writing command (`synth`, `excel`, `weather`, `biometrics`, `energy`, `units`, `tag`, `maps`) saves a secret-free snapshot of the exact effective configuration into `<trip>/output/_resolved_config.yml` so archived trips remain reproducible even if global styling or thresholds change later.
 
 ---
 
@@ -126,20 +127,20 @@ cairn-log/
 
 | Command | Purpose | Common Examples |
 | :--- | :--- | :--- |
-| **`init`** | Scaffold a new trip workspace under `trips/<slug>/` (`--with-notes`, `--sheet-title`, `--force`) | `python cairn.py init 2026-11-21-chiricahua-np --tz America/Phoenix --tz-label MST` |
+| **`init`** | Scaffold a new trip workspace under `trips/<slug>/` (`--photos`, `--clip-to-photos`, `--with-notes`, `--with-fuel-log`, `--sheet-title`, `--force`) | `python cairn.py init 2026-11-21-chiricahua-np --tz America/Phoenix --tz-label MST` |
 | **`status`** | Show per-day pipeline progress, telemetry coverage & file inventory | `python cairn.py status` |
 | **`synth`** | Synthesize daily GPX 1.1 tracks from geotagged photos + optional Google Timeline (`--mode`, `--profile`, `--elevation`, `--clip-to-photos`, `--time-window`) | `python cairn.py synth --all --mode routed --clip-to-photos 15 --title "chiricahua"` |
 | **`check`** | Read-only EXIF vs. GPX timestamp, timezone & spatial alignment diagnostic | `python cairn.py check` |
-| **`excel`** | Build multi-tab `output/gpx_tracks.xlsx` (GPX + auto `Weather_Summary` & `Biometrics_Summary`, opt-in `--weather-hourly` / `--biometrics-hourly`, `--no-weather`, `--no-biometrics`) & optional Google Sheet (`--sheet-title`, `--drive-folder`, `--upload-only`) | `python cairn.py excel --local-only --weather-hourly --biometrics-hourly` |
+| **`excel`** | Build multi-tab `output/gpx_tracks.xlsx` (GPX + auto `Weather_Summary`, `Biometrics_Summary` & `Energy_Summary`, opt-in `--weather-hourly` / `--biometrics-hourly` / `--energy-hourly`, `--no-weather`, `--no-biometrics`, `--no-energy`) & optional Google Sheet (`--sheet-title`, `--drive-folder`, `--upload-only`) | `python cairn.py excel --local-only --weather-hourly --biometrics-hourly --energy-hourly` |
 | **`weather`** | Ingest Govee ZIP/CSV exports into `shared/telemetry.sqlite` (`--ingest`, `--source`, `--device`, `--force`) & analyze microclimate (`weather_log.md`, `--chart`, `--archive-slice`) | `python cairn.py weather --ingest` / `python cairn.py weather --chart --archive-slice` |
 | **`biometrics`** | Ingest Google Fit `.zip`, LibreView CGM `.csv`, and Garmin `.fit` into `shared/telemetry.sqlite` (`--ingest`, `--source`, `--tz-window`, `--no-timeline-tz`, `--force`) & analyze movement, stride, vehicle flags & CGM (`--chart`, `--archive-slice`, `--export-gpx`, `--export-wide`) | `python cairn.py biometrics --ingest` / `python cairn.py biometrics --chart --archive-slice` |
-| **`energy`** | Model Looney LCDA metabolic burn (+ 10% TEF), pack-weight decay, macros & CGM alignment from `fuel_log.yml` (`--chart`, `--export-wide`, `--archive-snapshot`, `--no-tef`), plus non-destructive counterfactuals (`--what-if`, `--compare`, `--sweep`) | `python cairn.py energy --chart` / `python cairn.py energy --compare --chart` / `python cairn.py energy --sweep base_weight_lb=10,12,14.4,18 --chart` |
-| **`units`** | Partition media into ≤ 24-item story units (`DayXX_YY/`), `manifest.md` & optional contact sheets (`--no-copy`, `--sheets`, `--no-weather`, `--no-biometrics`, `--include-private-notes`) | `python cairn.py units --all --no-copy` / `python cairn.py units --day 1 --sheets` |
+| **`energy`** | Model Looney LCDA metabolic burn (+ 10% TEF), pack-weight decay, macros & CGM/Garmin alignment from `fuel_log.yml` (`--chart`, `--export-wide`, `--with-weather`, `--archive-snapshot`, `--no-tef`), plus counterfactuals (`--what-if`, `--compare`, `--scenario`, `--sweep`, `--drop-items`, `--keep-items`, `--drop-pack-events`, `--base-weight-lb`, `--food-container-lb`, `--body-weight-lb`, `--terrain-factor`, `--initial-water-l`, `--scale-intake`) | `python cairn.py energy --chart` / `python cairn.py energy --compare --chart` / `python cairn.py energy --sweep base_weight_lb=10,12,14.4,18 --chart` |
+| **`units`** | Partition media into ≤ 24-item story units (`DayXX_YY/`), `manifest.md` & optional contact sheets (`--no-copy`, `--sheets`, `--no-sheets`, `--no-weather`, `--no-biometrics`, `--no-energy`, `--include-private-notes`) | `python cairn.py units --all --no-copy` / `python cairn.py units --day 1 --sheets` |
 | **`sync-splits`** | Capture manual `output/<date>/DayXX_YY/` splits (`story_units.manual_splits`) and/or culled photos (`media.exclude_files`) into `trip.yml` | `python cairn.py sync-splits --with-excludes` / `python cairn.py sync-splits --excludes-only --dry-run` |
 | **`bundle`** | Combine unit descriptions (`DayXX_all.md`), build compact summary input (`--for-summary`), or bundle summaries (`--summaries`) | `python cairn.py bundle` / `python cairn.py bundle --for-summary` |
 | **`unbundle`** | Split edited `DayXX_all.md` or `trip_summaries.md` (`--summaries`) back into `descriptions/` | `python cairn.py unbundle --dry-run` / `python cairn.py unbundle --summaries` |
-| **`tag`** | Validate descriptions & embed UTF-8 EXIF/IPTC/XMP/QuickTime tags (`--unit`, `--strict`, `--verify`, `--tag-overview-maps`, `--overview-maps-only`) | `python cairn.py tag --all --verify` / `python cairn.py tag --overview-maps-only --verify` |
-| **`maps`** | Render topo map cards (`--basemap`, `--contours`, `--unit`, `--maps-only`, `--gpx-only`, `--offline`) & export annotated onX GPX (`--gpx`, `--combine-gpx`) | `python cairn.py maps --all --gpx --combine-gpx` / `python cairn.py maps --day 1 --offline` |
+| **`tag`** | Validate descriptions & embed UTF-8 EXIF/IPTC/XMP/QuickTime tags (`--unit`, `--strict`, `--verify`, `--copy-review`, `--no-copy-review`, `--tag-overview-maps`, `--overview-maps-only`) | `python cairn.py tag --all --verify` / `python cairn.py tag --overview-maps-only --verify` |
+| **`maps`** | Render topo map cards (`--basemap`, `--contours`, `--unit`, `--maps-only`, `--gpx-only`, `--no-sync-output`, `--offline`) & export annotated onX GPX (`--gpx`, `--combine-gpx`, `--archive-gpx`) | `python cairn.py maps --all --gpx --combine-gpx` / `python cairn.py maps --day 1 --offline` |
 | **`clean-cache`** | Report or wipe disposable `.cache/` map tiles & OpenRouteService routes | `python cairn.py clean-cache` / `python cairn.py clean-cache --yes` |
 
 ---
@@ -170,7 +171,8 @@ src/cairn_log/
 │   ├── weather.py          # Multi-device weather engine (trip slice -> SQLite -> shared CSV), calibration & classifier
 │   ├── tz_history.py       # Travel timezone window resolver from shared/Timeline.json & shared/timezone_windows.yml
 │   ├── biometrics.py       # Biometrics & CGM engine: priority resolution, pro-rating, GPX stride/rest/vehicle/CGM
-│   ├── energy.py           # Looney LCDA metabolic model, pack-weight state machine, macros & CGM/HR cross-checks
+│   ├── energy.py           # Looney LCDA metabolic model, pack-weight state machine, macros & CGM/HR/Garmin cross-checks
+│   ├── energy_scenarios.py # Non-destructive `scenarios:` overlays (`extends:`), `--compare` & 1-D `--sweep` engine
 │   └── summaries.py        # DayXX_summary.md & trip_summary.md parser + compact --for-summary bundler
 ├── terrain/                # Shared geospatial web services & disk caches
 │   ├── tiles.py            # Basemap presets (Esri.TopoHybrid, USGS.Hybrid, USTopo, OpenTopoMap) & XYZ stitcher
@@ -180,10 +182,10 @@ src/cairn_log/
     ├── workspace.py        # init, status, sync-splits, clean-cache subcommands
     ├── synthesize_gpx.py   # Photo + Timeline fusion -> GPX synthesizer (breadcrumb & api.heigit.org ORS v2)
     ├── alignment.py        # Multi-day EXIF vs. GPX alignment diagnostic
-    ├── gpx_excel.py        # Flat Row-1-header Excel workbook (GPX + Weather + Biometrics/CGM tabs) & Google Sheets sync
+    ├── gpx_excel.py        # Flat Row-1-header Excel workbook (GPX + Weather + Biometrics/CGM + Energy tabs) & Sheets sync
     ├── weather_log.py      # `cairn weather` CLI, SQLite ingestion, two-panel Matplotlib chart & NAS slice archiver
     ├── biometrics_log.py   # `cairn biometrics` CLI, SQLite ingestion, hourly steps/HR/CGM chart, NAS slice & wide CSV
-    ├── energy_log.py       # `cairn energy` CLI, 3-panel pack/balance/CGM Matplotlib chart & wide CSV export
+    ├── energy_log.py       # `cairn energy` CLI, 3-panel pack/balance/CGM chart, `--compare`/`--sweep` charts & wide CSV
     ├── story_units.py      # DP & manual story-unit partitioning, contact sheets & manifest.md
     ├── tagger.py           # Pre-flight filename validation & batched ExifTool metadata writer
     ├── annotated_gpx.py    # onX Backcountry annotated GPX & source GPX exporter (used by `cairn maps`)
@@ -225,7 +227,13 @@ Drop a Google Takeout Fit `.zip`, an Abbott LibreView glucose `.csv`, or Garmin 
 * **Multi-Source GPX Priority & Gap Splicing:** When multiple `.gpx` tracks exist for the same day (e.g., `fenix-*.gpx` alongside `onx-*.gpx` or `gpslogger-*.gpx`), `core/gpx_io.py` automatically resolves them using `gpx.source_priority` (`garmin_fenix` → `onx` → `gps_logger` → `timeline` → `routed`) and splices in fallback segments across primary dropouts > `gpx.gap_splice_min` minutes—surfacing provenance in `cairn check`, `cairn status`, `manifest.md`, and `gpx_tracks.xlsx`.
 * `cairn units`, `cairn excel`, `cairn bundle --for-summary`, and `cairn status` automatically include biometrics when present and skip silently when absent (or with `--no-biometrics`).
 
-### 6. Google Cloud OAuth (Optional — Only for `cairn excel` Google Sheets Upload)
+### 6. Looney LCDA Energy, Pack-Weight & Scenario Modeling (Optional — `cairn energy`, `units`, `excel`, `bundle`)
+Keep personal physiology and staple trail food macros in gitignored `shared/athlete_profile.yml` (`body_weight_lb`, `height_in`, `age`, `sex`, optional `rmr_kcal_day`) and `shared/food_catalog.yml` (`gross_g`, `net_g`, `kcal`, macros, `sodium_mg`, `caffeine_mg`, `water_mix_ml`), then log trip-specific carries, intake, and water refills in `trips/<slug>/fuel_log.yml` (scaffold a starter template with `python cairn.py init <slug> --with-fuel-log`).
+* **Coupled Looney LCDA + Pack State Machine:** Integrates USARIEM Looney LCDA graded load carriage (capturing J-shaped eccentric downhill costs and rolling-window grade on dense tracks), 10% Thermic Effect of Food (TEF), step-corroborated vehicle screening, packaging-to-trash conversion (`gross_g - net_g`), and observed `remaining_l` water-level anchors. Cross-checks daily trail burn against Keytel HR and Garmin `.FIT` `bio_activities` calories when present, and pairs trail carb rates with LibreView CGM curves.
+* **Counterfactual Scenarios & Sensitivity Sweeps:** Define reusable `scenarios:` (with `extends:` inheritance, `intake_rules`, and `drop_pack_events`) inside `fuel_log.yml` or pass ad-hoc CLI overrides (`--what-if --drop-items ... --base-weight-lb ...`), compare multiple loadouts side-by-side (`cairn energy --compare --chart`), or run 1-D sensitivity curves (`cairn energy --sweep base_weight_lb=10,12,14.4,18 --chart` or `terrain_factor=1.0:1.5:0.1`). All counterfactual outputs isolate cleanly under `output/_scenarios/`.
+* **Self-Contained NAS Archival:** Pass `--archive-snapshot` to inline resolved athlete stats and referenced catalog items into `output/_resolved_energy.yml` so archived NAS trips re-run standalone even without `shared/`. When `fuel_log.yml` is absent, all downstream stages skip energy silently.
+
+### 7. Google Cloud OAuth (Optional — Only for `cairn excel` Google Sheets Upload)
 `cairn excel --local-only` requires zero credentials. To upload and convert `output/gpx_tracks.xlsx` into a live Google Sheet updated in place:
 1. Enable the **Google Drive API** in [Google Cloud Console](https://console.cloud.google.com/).
 2. Configure an External OAuth consent screen, create a **Desktop app** OAuth client ID, and save the JSON as `credentials/client_secret.json`.
@@ -235,12 +243,12 @@ Drop a Google Takeout Fit `.zip`, an Abbott LibreView glucose `.csv`, or Garmin 
 
 ## Key Configuration Highlights (`config.yml` & `trip.yml`)
 
-`config.yml` (tracked in Git) organizes global defaults into 16 typed sections, any of which can be overridden per trip in `trips/<slug>/trip.yml` (gitignored):
+`config.yml` (tracked in Git) organizes global defaults into 17 typed sections, any of which can be overridden per trip in `trips/<slug>/trip.yml` (gitignored):
 
 | Section | Purpose |
 | :--- | :--- |
 | **`trip`** | Default local display timezone, fallback offset, explicit `timezone_label`, and `default_days` |
-| **`paths`** | `trips_dir`, `shared/` assets (`Timeline.json`, `timezone_windows.yml`, `telemetry.sqlite`), single-trip fallbacks, credentials, and ExifTool path |
+| **`paths`** | `trips_dir`, `shared/` assets (`Timeline.json`, `timezone_windows.yml`, `athlete_profile.yml`, `food_catalog.yml`, `telemetry.sqlite`), `fuel_log.yml`, single-trip fallbacks, credentials, and ExifTool path |
 | **`media`** | Supported image/video extensions and global/per-trip `exclude_files` patterns |
 | **`gpx`** | Multi-source GPX `source_priority` (`garmin_fenix` → `onx` → `gps_logger` → `timeline` → `routed` → `breadcrumb`) and gap-splicing threshold |
 | **`telemetry`** | Centered elevation smoothing window, hysteresis deadband, moving-speed threshold, and grade clamps |
@@ -256,6 +264,7 @@ Drop a Google Takeout Fit `.zip`, an Abbott LibreView glucose `.csv`, or Garmin 
 | **`weather`** | Govee `export_timezone`, sensor labels, indoor auto-calibration, psychrometric tent classifier, and pipeline toggles |
 | **`biometrics`** | Per-metric `source_priority`, Google Fit filters, LibreView CGM timezone precedence, trail/vehicle/stride analysis, and pipeline toggles |
 | **`energy`** | Looney LCDA coefficients, TEF (10% default), sleep/camp/vehicle BMR multipliers, hydration drain rates, and pipeline toggles |
+
 * **`trips/<slug>/trip.yml` (gitignored):** Put only per-trip overrides here—`trip.timezone`, `trip.timezone_label`, `media.exclude_files`, `story_units.manual_splits`, `photo_gpx.timeline_clip_to_photos_min`, or `google_drive.default_sheet_title`.
 * **Excluding culled, burst, or private photos (`media.exclude_files`):** List exact filenames or glob patterns (flat list or grouped by date) in `trip.yml` to skip them across `check`, `synth`, `units`, `maps`, and `status` as though they were not in your raw folders (your original files are never touched). You can also auto-capture files you already deleted from `output/<date>/DayXX_YY/` via `python cairn.py sync-splits --excludes-only`:
   ```yaml
@@ -666,10 +675,10 @@ python -m unittest discover -s tests -v
 
 | Test Module | Coverage |
 | :--- | :--- |
-| **`tests/test_architecture.py`** | AST enforcement of module/class/function docstrings, zero production `assert`s, zero unused imports, strict package layer isolation, and helper invariants |
-| **`tests/test_adapters.py`** | `TelemetryDB` schema/CRUD & cascade safety, multi-source GPX priority & gap splicing, `adapters/google_timeline.py`, `adapters/garmin_fit.py`, `adapters/libreview.py`, and `core/tz_history.py` boundary snapping |
+| **`tests/test_architecture.py`** | AST enforcement of module/class/function docstrings, zero production `assert`s, zero unused imports/parameters, zero cross-module private attribute accesses, strict package layer isolation, and `config.yml` / `DEFAULT_CONFIG` / `README.md` drift guards |
+| **`tests/test_adapters.py`** | `TelemetryDB` schema/CRUD & cascade safety, multi-source GPX priority & gap splicing, `adapters/google_timeline.py`, `adapters/garmin_fit.py` (including net active kcal), `adapters/libreview.py`, and `core/tz_history.py` boundary snapping |
 | **`tests/test_pipeline.py`** | End-to-end CLI runs across multi-trip workspaces, NAS archival, `media.exclude_files`, `field_notes.md`, day/trip summaries, weather microclimate, and biometrics/CGM workflows |
-| **`tests/test_energy.py`** | Looney LCDA physics (J-shaped downhill curve, load scaling, TEF), shared `athlete_profile.yml` / `food_catalog.yml` layering, pack/water/trash state machine, and full `cairn energy` + Excel + manifest + status pipeline |
+| **`tests/test_energy.py`** | Looney LCDA physics, `remaining_l` water anchors, rolling GPX grade, proportional partial-hour & 25h DST day budgets, `_resolved_energy.yml` NAS fallback, Garmin `.FIT` activity cross-checks, `core/energy_scenarios.py` (`--what-if`, `--compare`, `--sweep`), and full CLI/Excel/manifest/status integration |
 
 ---
 

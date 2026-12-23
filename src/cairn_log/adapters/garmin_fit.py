@@ -271,7 +271,21 @@ def parse_garmin_fit_messages(
             primary_sport = sport
 
         pack_kg = _sanitize_range(sess.get("pack_weight") or sess.get("pack_weight_kg"), 0.1, 100.0)
-        cal_v = _sanitize_range(sess.get("total_calories"), 0.0, 30_000.0)
+        act_cal_v = _sanitize_range(sess.get("active_calories"), 0.0, 30_000.0)
+        tot_cal_v = _sanitize_range(sess.get("total_calories"), 0.0, 30_000.0)
+        rest_cal_v = _sanitize_range(
+            sess.get("total_resting_calories")
+            if sess.get("total_resting_calories") is not None
+            else sess.get("resting_calories"),
+            0.0,
+            10_000.0,
+        )
+        if act_cal_v is not None:
+            cal_v: float | None = act_cal_v
+        elif tot_cal_v is not None and rest_cal_v is not None:
+            cal_v = max(0.0, tot_cal_v - rest_cal_v)
+        else:
+            cal_v = tot_cal_v
         avg_hr = _sanitize_range(sess.get("avg_heart_rate"), 25.0, 240.0, invalid_sentinels=(0.0, 255.0))
         max_hr = sanitize_hr_bpm(sess.get("max_heart_rate"))
         avg_cad = sanitize_cadence_spm(sess.get("avg_cadence"), sess.get("avg_fractional_cadence"), is_foot_sport=is_foot)

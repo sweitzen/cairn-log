@@ -4,15 +4,17 @@ cairn-log :: Core Metabolic Energy, Pack-Weight & Fueling Engine
 
 Pure standard-library implementation of the USARIEM Looney Load Carriage
 Decision Aid (LCDA) metabolic model coupled with an instantaneous pack-weight
-state machine (base gear, food/packaging burndown, water refills, and pack
-events) and optional biometrics/CGM/weather enrichment:
+state machine (base gear, food/packaging burndown, anchored/rate-based water
+carries, and pack events) and optional biometrics/CGM/Garmin enrichment:
   - Loads reusable defaults from ``shared/athlete_profile.yml`` and
-    ``shared/food_catalog.yml`` layered with per-trip ``trips/<slug>/fuel_log.yml``.
-  - Computes mutually exclusive 24-hour TDEE across On-Trail Moving (Looney
-    LCDA), On-Trail Rest, Vehicle Transit, Camp Active, Camp Rest, Sleep, and
-    Thermic Effect of Food (TEF).
-  - Cross-checks LCDA burn against optional heart-rate (Keytel) / Garmin
-    ``.FIT`` calories and pairs fueling rates with LibreView CGM curves.
+    ``shared/food_catalog.yml`` (with automatic ``output/_resolved_energy.yml``
+    NAS archival fallback) layered under ``trips/<slug>/fuel_log.yml``.
+  - Computes mutually exclusive 24-hour (and 23h/25h DST-aware) TDEE across
+    On-Trail Moving (Looney LCDA), On-Trail Rest, Step-Corroborated Vehicle
+    Transit, Camp Active, Camp Rest, Sleep, and Thermic Effect of Food (TEF).
+  - Cross-checks LCDA burn against optional heart-rate (Keytel) and Garmin
+    ``.FIT`` ``bio_activities`` calories, and pairs fueling rates with
+    LibreView CGM curves.
   - Formats ``energy_log.md``, ``manifest.md``, ``trip_summary_input.md``,
     and aligned hourly wide CSV exports. Strictly decoupled from ``pipeline/``,
     ``terrain/``, ``sqlite3``, and ``matplotlib``.
@@ -23,15 +25,20 @@ from __future__ import annotations
 import csv
 import statistics
 from collections.abc import Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
 
 from cairn_log.config import CairnConfig
-from cairn_log.core.biometrics import TripBiometricsReport, analyze_trip_biometrics
+from cairn_log.core.biometrics import (
+    TripBiometricsReport,
+    analyze_trip_biometrics,
+    sum_steps_in_window,
+)
 from cairn_log.core.geo import FT_PER_M, M_PER_MI, haversine_m, m_to_ft, m_to_mi
 from cairn_log.core.gpx_io import load_gpx_dir_resolved
+from cairn_log.core.telemetry_db import BioActivityRow, BioStepRow
 from cairn_log.core.weather import TripWeatherReport
 from cairn_log.core.yaml_io import dump_yaml_text, load_yaml_file
 
@@ -42,6 +49,18 @@ IN_TO_CM = 2.54
 J_PER_KCAL = 4184.0
 G_PER_LB = 453.59237
 WATER_KG_PER_L = 1.0
+
+FOOT_ACTIVITY_SPORTS: frozenset[str] = frozenset({
+    "hiking",
+    "rucking",
+    "walking",
+    "trail_running",
+    "running",
+    "mountaineering",
+    "generic",
+})
+
+RESOLVED_ENERGY_SNAPSHOT_FILENAME = "_resolved_energy.yml"
 
 # Starter YAML templates for `cairn init --with-fuel-log`
 ATHLETE_PROFILE_TEMPLATE = """# =============================================================================
@@ -122,6 +141,7 @@ days:
     water:
       - time: "12:00"
         location: "Camp Spring"
+        remaining_l: 1.5
         refill_to_l: 3.0
 """
 
@@ -288,37 +308,6 @@ class FuelLogSpec:
 
 
 @dataclass(frozen=True)
-class ScenarioResult:
-    """Evaluated baseline or counterfactual scenario report for comparison."""
-
-    key: str
-    label: str
-    is_baseline: bool
-    report: "TripEnergyReport"
-    summary_note: str = ""
-
-
-@dataclass(frozen=True)
-class SweepPoint:
-    """Single parameter value and resulting energy report inside a numeric sweep."""
-
-    param_name: str
-    param_value: float
-    report: "TripEnergyReport"
-
-
-@dataclass(frozen=True)
-class SweepResult:
-    """Complete one-dimensional parameter sensitivity sweep result."""
-
-    param_name: str
-    param_unit: str
-    baseline_value: float | None
-    points: tuple[SweepPoint, ...]
-    scenario_label: str = "Baseline"
-
-
-@dataclass(frozen=True)
 class PackMassBreakdown:
     """Instantaneous pack mass breakdown in pounds at a specific timestamp."""
 
@@ -375,7 +364,7 @@ class UnitEnergySlice:
 
 @dataclass(frozen=True)
 class DayEnergySummary:
-    """Complete 24-hour metabolic, pack-weight, nutrition, and CGM summary for one trip day."""
+    """Complete 24-hour metabolic, pack-weight, nutrition, and CGM/Garmin summary for one trip day."""
 
     day_num: int
     date_str: str
@@ -450,10 +439,27 @@ class TripEnergyReport:
     has_biometrics: bool
     has_cgm: bool
     has_hr: bool
+    has_garmin: bool = False
     _state_timeline: "_PackStateTimeline | None" = field(default=None, repr=False, compare=False)
     _segment_burns: dict[str, tuple[tuple[float, float, float, float, float], ...]] = field(
         default_factory=dict, repr=False, compare=False
     )
+
+    def evaluate_pack_at(self, t_utc: float) -> PackMassBreakdown | None:
+        """Evaluate the instantaneous ``PackMassBreakdown`` at UTC epoch seconds ``t_utc``."""
+        if self._state_timeline is None:
+            return None
+        return self._state_timeline.evaluate(t_utc)
+
+    def intake_in_window(self, t0_utc: float, t1_utc: float) -> tuple[float, float]:
+        """Return pro-rated ``(kcal, carbs_g)`` consumed during ``[t0_utc, t1_utc]``."""
+        if self._state_timeline is None:
+            return 0.0, 0.0
+        return self._state_timeline.intake_in_window(t0_utc, t1_utc)
+
+    def segment_burns_for_date(self, date_str: str) -> tuple[tuple[float, float, float, float, float], ...]:
+        """Return recorded GPX segment burn tuples ``(t0, t1, gross_kcal, active_kcal, pack_lb)`` for ``date_str``."""
+        return self._segment_burns.get(date_str, ())
 
 
 # =============================================================================
@@ -508,8 +514,17 @@ def keytel_hr_kcal_per_min(
 
 
 # =============================================================================
-# YAML Parsing: Athlete Profile, Food Catalog & Trip Fuel Log
+# YAML Parsing: Athlete Profile, Food Catalog, NAS Snapshot & Trip Fuel Log
 # =============================================================================
+
+
+def _local_day_bounds_utc(date_str: str, local_tz: tzinfo) -> tuple[datetime, datetime, float, float]:
+    """Return ``(d0_local, d1_local, d0_utc_sec, d1_utc_sec)`` handling 23h/25h DST transitions."""
+    d_obj = datetime.strptime(date_str, "%Y-%m-%d").date()
+    nxt = d_obj + timedelta(days=1)
+    d0_loc = datetime(d_obj.year, d_obj.month, d_obj.day, 0, 0, tzinfo=local_tz)
+    d1_loc = datetime(nxt.year, nxt.month, nxt.day, 0, 0, tzinfo=local_tz)
+    return d0_loc, d1_loc, d0_loc.timestamp(), d1_loc.timestamp()
 
 
 def _parse_local_hhmm(date_str: str, time_val: Any, local_tz: tzinfo) -> datetime | None:
@@ -575,7 +590,7 @@ def _load_optional_mapping(path: Path | None) -> tuple[dict[str, Any], Path | No
     return raw, path
 
 
-def _parse_intake_entries(
+def parse_intake_entries(
     raw_entries: Sequence[Any],
     date_str: str,
     catalog: dict[str, FoodCatalogItem],
@@ -662,7 +677,7 @@ def _parse_intake_entries(
     return intake_list
 
 
-def _parse_water_entries(
+def parse_water_entries(
     raw_entries: Sequence[Any],
     date_str: str,
     local_tz: tzinfo,
@@ -693,7 +708,7 @@ def _parse_water_entries(
     return water_list
 
 
-def _parse_pack_event_entries(
+def parse_pack_event_entries(
     raw_entries: Sequence[Any],
     date_str: str,
     local_tz: tzinfo,
@@ -717,7 +732,12 @@ def _parse_pack_event_entries(
 
 
 def load_fuel_log(cfg: CairnConfig, fuel_log_path: Path | None = None) -> FuelLogSpec | None:
-    """Load and resolve ``fuel_log.yml`` merged with optional shared athlete & food files.
+    """Load and resolve ``fuel_log.yml`` merged with shared defaults & NAS snapshot fallbacks.
+
+    Precedence (highest to lowest):
+      1. Inline ``athlete:`` and ``catalog:`` inside ``trips/<slug>/fuel_log.yml``
+      2. Reusable ``shared/athlete_profile.yml`` and ``shared/food_catalog.yml``
+      3. Archival ``output/_resolved_energy.yml`` snapshot (for standalone NAS re-runs)
 
     Returns ``None`` silently when no ``fuel_log.yml`` exists.
     """
@@ -729,12 +749,17 @@ def load_fuel_log(cfg: CairnConfig, fuel_log_path: Path | None = None) -> FuelLo
     if not isinstance(raw_fuel, dict):
         raise ValueError(f"{target_path}: root YAML structure must be a mapping.")
 
-    # 1. Athlete profile: shared/athlete_profile.yml -> inline fuel_log.yml athlete:
+    snap_raw, snap_path = _load_optional_mapping(cfg.paths.output_dir / RESOLVED_ENERGY_SNAPSHOT_FILENAME)
+    snap_ath = dict(snap_raw.get("athlete") or {}) if isinstance(snap_raw.get("athlete"), dict) else {}
+    snap_ath.pop("effective_bmr_kcal_day", None)
+    snap_cat_raw = snap_raw.get("catalog_used") if isinstance(snap_raw.get("catalog_used"), dict) else {}
+
+    # 1. Athlete profile: _resolved_energy.yml -> shared/athlete_profile.yml -> inline fuel_log.yml
     shared_ath_raw, ath_path = _load_optional_mapping(cfg.paths.shared_athlete_profile)
     if isinstance(shared_ath_raw.get("athlete"), dict):
         shared_ath_raw = shared_ath_raw["athlete"]
     inline_ath = raw_fuel.get("athlete") if isinstance(raw_fuel.get("athlete"), dict) else {}
-    ath_merged = {**shared_ath_raw, **inline_ath}
+    ath_merged = {**snap_ath, **shared_ath_raw, **inline_ath}
     if not ath_merged:
         raise ValueError(
             f"{target_path}: missing athlete physiology. Define `athlete:` in fuel_log.yml "
@@ -750,10 +775,12 @@ def load_fuel_log(cfg: CairnConfig, fuel_log_path: Path | None = None) -> FuelLo
         rmr_kcal_day=float(rmr_raw) if rmr_raw is not None else None,
     )
 
-    # 2. Food catalog: shared/food_catalog.yml -> inline fuel_log.yml catalog:
+    # 2. Food catalog: _resolved_energy.yml -> shared/food_catalog.yml -> inline fuel_log.yml
+    catalog = _parse_catalog_dict(snap_cat_raw)
     shared_cat_raw, cat_path = _load_optional_mapping(cfg.paths.shared_food_catalog)
     shared_items = shared_cat_raw.get("items") if isinstance(shared_cat_raw.get("items"), dict) else shared_cat_raw
-    catalog = _parse_catalog_dict(shared_items if isinstance(shared_items, dict) else {})
+    if isinstance(shared_items, dict):
+        catalog.update(_parse_catalog_dict(shared_items))
 
     inline_cat = raw_fuel.get("catalog")
     if isinstance(inline_cat, dict):
@@ -798,12 +825,12 @@ def load_fuel_log(cfg: CairnConfig, fuel_log_path: Path | None = None) -> FuelLo
         tf_raw = d_spec.get("terrain_factor")
         day_tf = float(tf_raw) if tf_raw is not None else None
 
-        intake_list = _parse_intake_entries(
+        intake_list = parse_intake_entries(
             d_spec.get("intake") or [], date_str, catalog, local_tz, str(target_path)
         )
         auto_food_gross_g += sum(ev.gross_g for ev in intake_list if ev.carried)
-        water_list = _parse_water_entries(d_spec.get("water") or [], date_str, local_tz)
-        pack_ev_list = _parse_pack_event_entries(d_spec.get("pack_events") or [], date_str, local_tz)
+        water_list = parse_water_entries(d_spec.get("water") or [], date_str, local_tz)
+        pack_ev_list = parse_pack_event_entries(d_spec.get("pack_events") or [], date_str, local_tz)
 
         days[date_str] = DayFuelPlan(
             date_str=date_str,
@@ -829,8 +856,8 @@ def load_fuel_log(cfg: CairnConfig, fuel_log_path: Path | None = None) -> FuelLo
 
     return FuelLogSpec(
         fuel_log_path=target_path,
-        athlete_profile_path=ath_path,
-        food_catalog_path=cat_path,
+        athlete_profile_path=ath_path or snap_path,
+        food_catalog_path=cat_path or snap_path,
         athlete=athlete,
         pack=pack,
         catalog=catalog,
@@ -879,18 +906,24 @@ class _PackStateTimeline:
         self._water_segments: list[tuple[float, float, float | None, float | None]] = []
         self._eat_water_draws: list[tuple[float, float]] = []
         self._intake_spans: list[tuple[float, float, float, float]] = []
+        self._t_passive_drain_end: float | None = None
 
         self._build_schedule()
         self._steps.sort(key=lambda x: x[0])
         self._water_events.sort(key=lambda x: x[0])
         self._eat_water_draws.sort(key=lambda x: x[0])
+
+        end_anchors = [w1 for _, w1 in self._trail_windows.values()]
+        end_anchors.extend(ts for ts, _, _, _ in self._water_events)
+        if end_anchors:
+            self._t_passive_drain_end = max(end_anchors)
+
         self._build_water_segments()
 
     def _day_bounds_utc(self, date_str: str) -> tuple[float, float]:
         """Return ``(day_start_ts, day_end_ts)`` in UTC seconds for ``date_str``."""
-        d0 = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=self._local_tz)
-        d1 = d0 + timedelta(days=1)
-        return d0.timestamp(), d1.timestamp()
+        _d0_loc, _d1_loc, d0_utc, d1_utc = _local_day_bounds_utc(date_str, self._local_tz)
+        return d0_utc, d1_utc
 
     def _default_window_for_phase(self, date_str: str, phase: str) -> tuple[float, float]:
         """Map an undated intake phase to a UTC ``(t0, t1)`` interval."""
@@ -967,16 +1000,19 @@ class _PackStateTimeline:
         if t_b <= t_a:
             return 0.0
 
-        trail_sec = 0.0
-        for w0, w1 in self._trail_windows.values():
-            ov = min(t_b, w1) - max(t_a, w0)
-            if ov > 0.0:
-                trail_sec += ov
+        t_b_passive = min(t_b, self._t_passive_drain_end) if self._t_passive_drain_end is not None else t_b
+        drink_l = 0.0
+        if t_b_passive > t_a:
+            trail_sec = 0.0
+            for w0, w1 in self._trail_windows.values():
+                ov = min(t_b_passive, w1) - max(t_a, w0)
+                if ov > 0.0:
+                    trail_sec += ov
 
-        total_sec = t_b - t_a
-        non_trail_sec = max(0.0, total_sec - trail_sec)
-        awake_camp_sec = non_trail_sec * (15.5 / 24.0)
-        drink_l = (trail_sec / 3600.0) * self._drink_trail + (awake_camp_sec / 3600.0) * self._drink_camp
+            total_sec = t_b_passive - t_a
+            non_trail_sec = max(0.0, total_sec - trail_sec)
+            awake_camp_sec = non_trail_sec * (15.5 / 24.0)
+            drink_l = (trail_sec / 3600.0) * self._drink_trail + (awake_camp_sec / 3600.0) * self._drink_camp
 
         mix_l = 0.0
         for r0, r1, _ng, _pg, _fg, w_mix_l, _kc, _cg in self._ramps:
@@ -1009,7 +1045,6 @@ class _PackStateTimeline:
 
         for ts, rem_l, refill_l, add_l in self._water_events:
             if ts < cur_t:
-                # Pre-trailhead update before origin
                 if refill_l is not None:
                     cur_w = max(0.0, min(self._max_water_l, refill_l))
                 elif rem_l is not None:
@@ -1154,35 +1189,39 @@ def _smooth_elevations_m(eles_m: list[float | None], window: int) -> list[float 
     return out
 
 
-def _parse_hhmm_hours(spec: str) -> float:
-    """Convert ``'HH:MM'`` into fractional hours since midnight."""
+def _parse_hhmm_parts(spec: str) -> tuple[int, int]:
+    """Parse ``'HH:MM'`` into ``(hour, minute)`` integers."""
     parts = str(spec).strip().split(":")
     h = int(parts[0])
     m = int(parts[1]) if len(parts) > 1 else 0
-    return h + m / 60.0
+    return h, m
 
 
 def _sleep_overlap_seconds(
-    day_start: datetime,
-    day_end: datetime,
+    date_str: str,
+    local_tz: tzinfo,
+    d0_utc: float,
+    d1_utc: float,
     default_sleep_window: tuple[str, str],
     trail_windows_utc: list[tuple[float, float]],
     bio_sleep_sec: float | None,
 ) -> float:
-    """Estimate sleep seconds for ``[day_start, day_end]`` excluding any GPX hiking overlap."""
+    """Estimate sleep seconds for ``date_str`` excluding any GPX hiking overlap (DST-aware)."""
     if bio_sleep_sec is not None and bio_sleep_sec > 0.0:
         return min(14.0 * 3600.0, bio_sleep_sec)
 
-    h_start = _parse_hhmm_hours(default_sleep_window[0])
-    h_end = _parse_hhmm_hours(default_sleep_window[1])
+    sh, sm = _parse_hhmm_parts(default_sleep_window[0])
+    eh, em = _parse_hhmm_parts(default_sleep_window[1])
+    d_obj = datetime.strptime(date_str, "%Y-%m-%d").date()
+    start_ts = datetime(d_obj.year, d_obj.month, d_obj.day, sh, sm, tzinfo=local_tz).timestamp()
+    end_ts = datetime(d_obj.year, d_obj.month, d_obj.day, eh, em, tzinfo=local_tz).timestamp()
+
     spans: list[tuple[float, float]] = []
-    d0 = day_start.timestamp()
-    d1 = day_end.timestamp()
-    if h_start > h_end:
-        spans.append((d0, d0 + h_end * 3600.0))
-        spans.append((d0 + h_start * 3600.0, d1))
+    if (sh, sm) > (eh, em):
+        spans.append((d0_utc, min(d1_utc, end_ts)))
+        spans.append((max(d0_utc, start_ts), d1_utc))
     else:
-        spans.append((d0 + h_start * 3600.0, d0 + h_end * 3600.0))
+        spans.append((max(d0_utc, start_ts), min(d1_utc, end_ts)))
 
     total = 0.0
     for s0, s1 in spans:
@@ -1195,11 +1234,512 @@ def _sleep_overlap_seconds(
     return total
 
 
+def _pro_rate_garmin_activities_for_day(
+    activities: Sequence[BioActivityRow],
+    d0_utc_ms: int,
+    d1_utc_ms: int,
+) -> float | None:
+    """Sum pro-rated ``active_kcal`` from foot-borne ``BioActivityRow`` sessions overlapping a local day."""
+    total_kcal = 0.0
+    matched = False
+    for act in activities:
+        if act.active_kcal is None or act.active_kcal < 0:
+            continue
+        if act.sport.strip().lower() not in FOOT_ACTIVITY_SPORTS:
+            continue
+        ov_ms = min(d1_utc_ms, act.end_ms) - max(d0_utc_ms, act.start_ms)
+        if ov_ms <= 0:
+            continue
+        dur_ms = max(1, act.end_ms - act.start_ms)
+        frac = 1.0 if act.end_ms == act.start_ms else min(1.0, ov_ms / dur_ms)
+        total_kcal += float(act.active_kcal) * frac
+        matched = True
+    return total_kcal if matched else None
+
+
+def _rolling_grade_pct(
+    pts: Sequence[dict[str, Any]],
+    sm_eles_m: Sequence[float | None],
+    cum_d_m: Sequence[float],
+    idx: int,
+    d_m: float,
+    min_grade_ft: float,
+    min_grade_m: float,
+    max_gap_sec: float,
+) -> float:
+    """Compute step percent grade, expanding across neighbors when ``d_m`` is shorter than ``min_grade_ft``."""
+    e0_m, e1_m = sm_eles_m[idx], sm_eles_m[idx + 1]
+    if e0_m is not None and e1_m is not None and m_to_ft(d_m) >= min_grade_ft:
+        return 100.0 * (e1_m - e0_m) / max(0.1, d_m)
+
+    lo_i, hi_i = idx, idx + 1
+    n_pts = len(pts)
+    while (cum_d_m[hi_i] - cum_d_m[lo_i]) < min_grade_m and (hi_i - lo_i) < 16:
+        moved = False
+        if lo_i > 0 and (float(pts[lo_i]["ts"]) - float(pts[lo_i - 1]["ts"])) <= max_gap_sec:
+            lo_i -= 1
+            moved = True
+        if (
+            (cum_d_m[hi_i] - cum_d_m[lo_i]) < min_grade_m
+            and hi_i + 1 < n_pts
+            and (float(pts[hi_i + 1]["ts"]) - float(pts[hi_i]["ts"])) <= max_gap_sec
+        ):
+            hi_i += 1
+            moved = True
+        if not moved:
+            break
+
+    span_m = cum_d_m[hi_i] - cum_d_m[lo_i]
+    elo, ehi = sm_eles_m[lo_i], sm_eles_m[hi_i]
+    if elo is not None and ehi is not None and span_m >= (min_grade_ft / FT_PER_M):
+        return 100.0 * (ehi - elo) / span_m
+    return 0.0
+
+
+def _analyze_single_day_energy(
+    day_idx: int,
+    date_str: str,
+    trk: dict[str, Any],
+    spec: FuelLogSpec,
+    cfg: CairnConfig,
+    state_tl: _PackStateTimeline,
+    tef_frac: float,
+    prior_cum_net_kcal: float,
+    bio_day: Any,
+    bio_hourly_by_ts: dict[int, Any],
+    bio_steps: Sequence[BioStepRow],
+    bio_activities: Sequence[BioActivityRow],
+) -> tuple[
+    DayEnergySummary,
+    list[HourlyEnergyRow],
+    tuple[tuple[float, float, float, float, float], ...],
+    bool,
+    bool,
+]:
+    """Integrate GPX Looney LCDA burn, off-GPX camp/sleep TDEE, and hourly rows for one trip day."""
+    local_tz = cfg.trip.tz
+    athlete = spec.athlete
+    body_kg = athlete.body_weight_kg
+    bmr_per_sec = athlete.bmr_kcal_per_sec
+    m_rest = athlete.m_rest_w_per_kg
+    stand_w = cfg.energy.standing_cost_w_per_kg
+    grade_clamp = cfg.energy.grade_clamp_pct
+    max_speed = cfg.energy.max_walk_speed_mps
+    min_speed_mph = cfg.telemetry.moving_min_speed_mph
+    max_gap_sec = cfg.telemetry.max_moving_gap_sec
+    min_grade_ft = cfg.telemetry.min_grade_step_ft
+    veh_speed_mph = cfg.biometrics.vehicle_min_speed_mph
+    veh_max_spm = cfg.biometrics.vehicle_max_steps_per_mile
+
+    pts = trk["points"]
+    route_title = str(trk.get("route_title") or trk.get("name") or f"Day {day_idx}")
+    dplan = spec.days.get(date_str)
+    terrain_factor = (
+        dplan.terrain_factor
+        if (dplan is not None and dplan.terrain_factor is not None)
+        else spec.pack.default_terrain_factor
+    )
+
+    step_dts = [float(pts[k + 1]["ts"]) - float(pts[k]["ts"]) for k in range(len(pts) - 1) if pts[k + 1]["ts"] > pts[k]["ts"]]
+    is_dense_track = (statistics.median(step_dts) <= 120.0) if step_dts else True
+
+    raw_eles_m = [(float(p["ele_ft"]) / FT_PER_M) if p.get("ele_ft") is not None else None for p in pts]
+    sm_eles_m = _smooth_elevations_m(raw_eles_m, cfg.telemetry.ele_smooth_window)
+
+    cum_d_m = [0.0]
+    for k in range(len(pts) - 1):
+        cum_d_m.append(cum_d_m[-1] + haversine_m(pts[k]["lat"], pts[k]["lon"], pts[k + 1]["lat"], pts[k + 1]["lon"]))
+    min_grade_m = max(12.0, min_grade_ft / FT_PER_M)
+
+    _d0_loc, _d1_loc, d0_utc, d1_utc = _local_day_bounds_utc(date_str, local_tz)
+    day_span_sec = max(3600.0, d1_utc - d0_utc)
+    d0_ms, d1_ms = int(round(d0_utc * 1000.0)), int(round(d1_utc * 1000.0))
+    day_steps_rows = [r for r in bio_steps if r.end_ms >= d0_ms and r.start_ms <= d1_ms] if bio_steps else []
+
+    hour_spans: list[tuple[int, float]] = []
+    cur_h = int(round(d0_utc))
+    end_h_int = int(round(d1_utc))
+    while cur_h < end_h_int:
+        nxt_h = min(end_h_int, cur_h + 3600)
+        hour_spans.append((cur_h, float(nxt_h - cur_h)))
+        cur_h = nxt_h
+
+    hour_buckets: dict[int, dict[str, float]] = {
+        h_ts: {
+            "len_sec": h_len,
+            "trail_lcda": 0.0,
+            "trail_rest": 0.0,
+            "camp_active": 0.0,
+            "camp_rest": 0.0,
+            "sleep": 0.0,
+            "vehicle": 0.0,
+            "trail_sec": 0.0,
+            "veh_sec": 0.0,
+        }
+        for h_ts, h_len in hour_spans
+    }
+
+    def _add_to_hours(t0: float, t1: float, bucket_key: str, kcal_val: float, track_key: str | None = None) -> None:
+        """Pro-rate ``kcal_val`` across overlapping UTC hour buckets."""
+        span = t1 - t0
+        if span <= 0.0:
+            return
+        for h_ts, hb in hour_buckets.items():
+            ov = min(t1, float(h_ts) + hb["len_sec"]) - max(t0, float(h_ts))
+            if ov > 0.0:
+                hb[bucket_key] += kcal_val * (ov / span)
+                if track_key is not None:
+                    hb[track_key] += ov
+
+    moving_sec = 0.0
+    trail_rest_sec = 0.0
+    vehicle_sec = 0.0
+    trail_moving_kcal = 0.0
+    trail_active_kcal = 0.0
+    trail_rest_kcal = 0.0
+    vehicle_kcal = 0.0
+    dist_m_tot = 0.0
+    ascent_ft = 0.0
+    descent_ft = 0.0
+    last_ele_ft: float | None = None
+    deadband_ft = cfg.telemetry.ele_deadband_ft
+    seg_records: list[tuple[float, float, float, float, float]] = []
+
+    t_gpx0, t_gpx1 = float(pts[0]["ts"]), float(pts[-1]["ts"])
+    st_start = state_tl.evaluate(t_gpx0)
+    st_end = state_tl.evaluate(t_gpx1)
+    st_day_end = state_tl.evaluate(max(t_gpx1, d1_utc - 0.001))
+    pack_samples: list[float] = [st_start.total_lb, st_end.total_lb]
+    water_samples: list[float] = [st_start.water_lb * LB_TO_KG, st_end.water_lb * LB_TO_KG]
+
+    for i in range(len(pts) - 1):
+        p0, p1 = pts[i], pts[i + 1]
+        t0, t1 = float(p0["ts"]), float(p1["ts"])
+        dt = t1 - t0
+        if dt <= 0.0:
+            continue
+
+        d_m = haversine_m(p0["lat"], p0["lon"], p1["lat"], p1["lon"])
+        dist_m_tot += d_m
+        e0_m, e1_m = sm_eles_m[i], sm_eles_m[i + 1]
+        if e0_m is not None:
+            e0_ft = e0_m * FT_PER_M
+            if last_ele_ft is None:
+                last_ele_ft = e0_ft
+            elif e1_m is not None:
+                e1_ft = e1_m * FT_PER_M
+                diff_ft = e1_ft - last_ele_ft
+                if diff_ft >= deadband_ft:
+                    ascent_ft += diff_ft
+                    last_ele_ft = e1_ft
+                elif diff_ft <= -deadband_ft:
+                    descent_ft += -diff_ft
+                    last_ele_ft = e1_ft
+
+        t_mid = 0.5 * (t0 + t1)
+        st_mid = state_tl.evaluate(t_mid)
+        pack_samples.append(st_mid.total_lb)
+        water_samples.append(st_mid.water_lb * LB_TO_KG)
+        load_ratio = (st_mid.total_lb * LB_TO_KG) / max(1.0, body_kg)
+
+        speed_mps = d_m / dt
+        speed_mph = (d_m / M_PER_MI) / (dt / 3600.0)
+        if speed_mph >= veh_speed_mph:
+            if day_steps_rows and d_m > 1.0:
+                seg_steps = sum_steps_in_window(day_steps_rows, int(round(t0 * 1000.0)), int(round(t1 * 1000.0)))
+                is_vehicle = (seg_steps / max(1e-6, d_m / M_PER_MI)) <= veh_max_spm
+            else:
+                is_vehicle = True
+        else:
+            is_vehicle = False
+        is_rest = (speed_mph < min_speed_mph) or (is_dense_track and dt > max_gap_sec)
+
+        if is_vehicle:
+            vehicle_sec += dt
+            vk = dt * bmr_per_sec * cfg.energy.vehicle_bmr_multiplier
+            vehicle_kcal += vk
+            _add_to_hours(t0, t1, "vehicle", vk, "veh_sec")
+            seg_records.append((t0, t1, vk, max(0.0, vk - dt * bmr_per_sec), st_mid.total_lb))
+        elif is_rest:
+            trail_rest_sec += dt
+            if spec.pack.rest_pack_off:
+                rk = dt * bmr_per_sec * cfg.energy.camp_rest_bmr_multiplier
+            else:
+                w_kg = looney_lcda_w_per_kg(0.0, 0.0, load_ratio, terrain_factor, m_rest, stand_w, grade_clamp, max_speed)
+                rk = (body_kg * w_kg * dt) / J_PER_KCAL
+            trail_rest_kcal += rk
+            _add_to_hours(t0, t1, "trail_rest", rk, "trail_sec")
+            seg_records.append((t0, t1, rk, max(0.0, rk - dt * bmr_per_sec), st_mid.total_lb))
+        else:
+            moving_sec += dt
+            grade_pct = _rolling_grade_pct(pts, sm_eles_m, cum_d_m, i, d_m, min_grade_ft, min_grade_m, max_gap_sec)
+            w_kg = looney_lcda_w_per_kg(
+                speed_mps, grade_pct, load_ratio, terrain_factor, m_rest, stand_w, grade_clamp, max_speed
+            )
+            gk = (body_kg * w_kg * dt) / J_PER_KCAL
+            ak = max(0.0, gk - dt * bmr_per_sec)
+            trail_moving_kcal += gk
+            trail_active_kcal += ak
+            _add_to_hours(t0, t1, "trail_lcda", gk, "trail_sec")
+            seg_records.append((t0, t1, gk, ak, st_mid.total_lb))
+
+    gpx_covered_sec = moving_sec + trail_rest_sec + vehicle_sec
+    off_gpx_sec = max(0.0, day_span_sec - gpx_covered_sec)
+
+    bio_sleep_sec = (
+        bio_day.sleep_total_min * 60.0
+        if (bio_day is not None and bio_day.sleep_total_min is not None and bio_day.sleep_total_min > 0)
+        else None
+    )
+    sleep_sec = min(
+        off_gpx_sec,
+        _sleep_overlap_seconds(
+            date_str,
+            local_tz,
+            d0_utc,
+            d1_utc,
+            cfg.energy.default_sleep_window,
+            [(t_gpx0, t_gpx1)],
+            bio_sleep_sec,
+        ),
+    )
+    awake_camp_sec = max(0.0, off_gpx_sec - sleep_sec)
+
+    camp_steps = bio_day.off_trail_steps if bio_day is not None else 0
+    camp_active_sec = min(awake_camp_sec, (camp_steps / 90.0) * 60.0) if camp_steps > 0 else 0.0
+    camp_rest_sec = max(0.0, awake_camp_sec - camp_active_sec)
+
+    sleep_kcal = sleep_sec * bmr_per_sec * cfg.energy.sleep_bmr_multiplier
+    camp_rest_kcal = camp_rest_sec * bmr_per_sec * cfg.energy.camp_rest_bmr_multiplier
+    if camp_active_sec > 0.0:
+        w_camp = looney_lcda_w_per_kg(1.1, 0.0, 0.0, 1.1, m_rest, stand_w, grade_clamp, max_speed)
+        camp_active_kcal = (body_kg * w_camp * camp_active_sec) / J_PER_KCAL
+    else:
+        camp_active_kcal = 0.0
+
+    sh_i, sm_i = _parse_hhmm_parts(cfg.energy.default_sleep_window[0])
+    eh_i, em_i = _parse_hhmm_parts(cfg.energy.default_sleep_window[1])
+    h_sleep_s = sh_i + sm_i / 60.0
+    h_sleep_e = eh_i + em_i / 60.0
+
+    sleep_rem: dict[int, float] = {}
+    camp_rem: dict[int, float] = {}
+    for h_ts, hb in hour_buckets.items():
+        rem_h = max(0.0, hb["len_sec"] - hb["trail_sec"] - hb["veh_sec"])
+        if rem_h <= 1.0:
+            continue
+        h_loc = datetime.fromtimestamp(h_ts, tz=timezone.utc).astimezone(local_tz)
+        h_wall = h_loc.hour + h_loc.minute / 60.0
+        in_sleep = (h_wall >= h_sleep_s or h_wall < h_sleep_e) if h_sleep_s > h_sleep_e else (h_sleep_s <= h_wall < h_sleep_e)
+        if in_sleep:
+            sleep_rem[h_ts] = rem_h
+        else:
+            camp_rem[h_ts] = rem_h
+
+    tot_sleep_rem = sum(sleep_rem.values())
+    tot_camp_rem = sum(camp_rem.values())
+    if tot_sleep_rem > 0.0:
+        for h_ts, r_sec in sleep_rem.items():
+            hour_buckets[h_ts]["sleep"] += sleep_kcal * (r_sec / tot_sleep_rem)
+    elif tot_camp_rem > 0.0:
+        for h_ts, r_sec in camp_rem.items():
+            hour_buckets[h_ts]["sleep"] += sleep_kcal * (r_sec / tot_camp_rem)
+
+    if tot_camp_rem > 0.0:
+        for h_ts, r_sec in camp_rem.items():
+            w_frac = r_sec / tot_camp_rem
+            hour_buckets[h_ts]["camp_active"] += camp_active_kcal * w_frac
+            hour_buckets[h_ts]["camp_rest"] += camp_rest_kcal * w_frac
+    elif tot_sleep_rem > 0.0:
+        for h_ts, r_sec in sleep_rem.items():
+            w_frac = r_sec / tot_sleep_rem
+            hour_buckets[h_ts]["camp_active"] += camp_active_kcal * w_frac
+            hour_buckets[h_ts]["camp_rest"] += camp_rest_kcal * w_frac
+
+    intake_events = dplan.intake if dplan is not None else ()
+    intake_kcal = sum(e.kcal for e in intake_events)
+    carried_kcal = sum(e.kcal for e in intake_events if e.carried)
+    off_pack_kcal = sum(e.kcal for e in intake_events if not e.carried)
+    carbs_g = sum(e.carbs_g for e in intake_events)
+    fat_g = sum(e.fat_g for e in intake_events)
+    protein_g = sum(e.protein_g for e in intake_events)
+    sodium_mg = sum(e.sodium_mg for e in intake_events)
+    caffeine_mg = sum(e.caffeine_mg for e in intake_events)
+
+    tef_kcal = intake_kcal * tef_frac
+    total_tdee = (
+        trail_moving_kcal
+        + trail_rest_kcal
+        + vehicle_kcal
+        + camp_active_kcal
+        + camp_rest_kcal
+        + sleep_kcal
+        + tef_kcal
+    )
+    net_bal = intake_kcal - total_tdee
+    cum_net_kcal = prior_cum_net_kcal + net_bal
+
+    trail_hr = (moving_sec + trail_rest_sec) / 3600.0
+    _trail_in_kcal, trail_carbs = state_tl.intake_in_window(t_gpx0, t_gpx1)
+    trail_carbs_hr = (trail_carbs / trail_hr) if (trail_hr > 0.1 and trail_carbs > 0.0) else None
+    trail_burn_hr = ((trail_moving_kcal + trail_rest_kcal) / trail_hr) if trail_hr > 0.1 else None
+
+    has_cgm_day = False
+    has_hr_day = False
+    hr_est_kcal: float | None = None
+    cgm_trail_vals: list[float] = []
+    cgm_day_vals: list[float] = []
+    hr_trail_vals: list[tuple[float, float]] = []
+
+    for h_ts, hb in hour_buckets.items():
+        bh = bio_hourly_by_ts.get(h_ts)
+        if bh is not None:
+            if bh.glucose_avg_mg_dl is not None:
+                has_cgm_day = True
+                cgm_day_vals.append(bh.glucose_avg_mg_dl)
+                if hb["trail_sec"] >= 600.0:
+                    cgm_trail_vals.append(bh.glucose_avg_mg_dl)
+            if bh.hr_avg_bpm is not None:
+                has_hr_day = True
+                if hb["trail_sec"] >= 300.0:
+                    hr_trail_vals.append((bh.hr_avg_bpm, hb["trail_sec"] / 60.0))
+
+    if hr_trail_vals:
+        hr_est_kcal = sum(keytel_hr_kcal_per_min(bpm, athlete) * mins for bpm, mins in hr_trail_vals)
+
+    garmin_active = _pro_rate_garmin_activities_for_day(bio_activities, d0_ms, d1_ms)
+
+    cgm_trail_mean = (
+        bio_day.glucose_trail_avg_mg_dl
+        if (bio_day is not None and bio_day.glucose_trail_avg_mg_dl is not None)
+        else (statistics.mean(cgm_trail_vals) if cgm_trail_vals else None)
+    )
+    cgm_trail_min = min(cgm_trail_vals) if cgm_trail_vals else None
+    cgm_day_mean = (
+        bio_day.glucose_avg_mg_dl
+        if (bio_day is not None and bio_day.glucose_avg_mg_dl is not None)
+        else (statistics.mean(cgm_day_vals) if cgm_day_vals else None)
+    )
+    if bio_day is not None and bio_day.glucose_min_mg_dl is not None and cgm_trail_min is None:
+        cgm_trail_min = bio_day.glucose_min_mg_dl
+    if cgm_day_mean is not None:
+        has_cgm_day = True
+
+    day_hourly_rows: list[HourlyEnergyRow] = []
+    running_hr_cum = prior_cum_net_kcal
+    for h_ts, h_len in hour_spans:
+        h_dt = datetime.fromtimestamp(h_ts, tz=timezone.utc).astimezone(local_tz)
+        hb = hour_buckets[h_ts]
+        st_h = state_tl.evaluate(float(h_ts) + 0.5 * h_len)
+        h_intake, h_carbs = state_tl.intake_in_window(float(h_ts), float(h_ts) + h_len)
+        h_tef = h_intake * tef_frac
+        h_burn = (
+            hb["trail_lcda"]
+            + hb["trail_rest"]
+            + hb["camp_active"]
+            + hb["camp_rest"]
+            + hb["sleep"]
+            + hb["vehicle"]
+            + h_tef
+        )
+        h_net = h_intake - h_burn
+        running_hr_cum += h_net
+
+        if hb["veh_sec"] >= 1800.0:
+            h_phase = "vehicle"
+        elif hb["trail_sec"] >= 600.0:
+            h_phase = "trail"
+        elif hb["sleep"] > hb["camp_rest"] + hb["camp_active"]:
+            h_phase = "sleep"
+        else:
+            h_phase = "camp"
+
+        bh = bio_hourly_by_ts.get(h_ts)
+        day_hourly_rows.append(
+            HourlyEnergyRow(
+                hour_local=h_dt,
+                date_str=date_str,
+                phase=h_phase,
+                pack_weight_lb=st_h.total_lb,
+                water_l=st_h.water_lb * LB_TO_KG,
+                food_rem_lb=st_h.food_rem_lb,
+                trash_lb=st_h.trash_lb,
+                trail_lcda_kcal=hb["trail_lcda"],
+                trail_rest_kcal=hb["trail_rest"],
+                camp_active_kcal=hb["camp_active"],
+                camp_rest_kcal=hb["camp_rest"],
+                sleep_kcal=hb["sleep"],
+                vehicle_kcal=hb["vehicle"],
+                tef_kcal=h_tef,
+                total_burn_kcal=h_burn,
+                intake_kcal=h_intake,
+                carbs_g=h_carbs,
+                net_kcal=h_net,
+                cumulative_net_kcal=running_hr_cum,
+                hr_avg_bpm=bh.hr_avg_bpm if bh is not None else None,
+                cgm_avg_mg_dl=bh.glucose_avg_mg_dl if bh is not None else None,
+                base_weight_lb=max(0.0, st_h.base_and_container_lb + st_h.pack_delta_lb),
+            )
+        )
+
+    day_summary = DayEnergySummary(
+        day_num=day_idx,
+        date_str=date_str,
+        route_title=route_title,
+        terrain_factor=terrain_factor,
+        distance_mi=m_to_mi(dist_m_tot),
+        ascent_ft=ascent_ft,
+        descent_ft=descent_ft,
+        moving_min=moving_sec / 60.0,
+        trail_rest_min=trail_rest_sec / 60.0,
+        vehicle_min=vehicle_sec / 60.0,
+        camp_active_min=camp_active_sec / 60.0,
+        camp_rest_min=camp_rest_sec / 60.0,
+        sleep_min=sleep_sec / 60.0,
+        pack_start_lb=st_start.total_lb,
+        pack_end_lb=st_end.total_lb,
+        pack_min_lb=min(pack_samples),
+        pack_max_lb=max(pack_samples),
+        water_start_l=st_start.water_lb * LB_TO_KG,
+        water_max_l=max(water_samples),
+        food_start_lb=st_start.food_rem_lb,
+        food_end_lb=st_day_end.food_rem_lb,
+        trash_end_lb=st_day_end.trash_lb,
+        trail_moving_kcal=trail_moving_kcal,
+        trail_active_kcal=trail_active_kcal,
+        trail_rest_kcal=trail_rest_kcal,
+        vehicle_kcal=vehicle_kcal,
+        camp_active_kcal=camp_active_kcal,
+        camp_rest_kcal=camp_rest_kcal,
+        sleep_kcal=sleep_kcal,
+        tef_kcal=tef_kcal,
+        total_tdee_kcal=total_tdee,
+        intake_kcal=intake_kcal,
+        carried_intake_kcal=carried_kcal,
+        off_pack_intake_kcal=off_pack_kcal,
+        net_balance_kcal=net_bal,
+        cumulative_balance_kcal=cum_net_kcal,
+        carbs_g=carbs_g,
+        fat_g=fat_g,
+        protein_g=protein_g,
+        sodium_mg=sodium_mg,
+        caffeine_mg=caffeine_mg,
+        trail_carbs_g_per_hr=trail_carbs_hr,
+        trail_burn_kcal_per_hr=trail_burn_hr,
+        hr_est_trail_kcal=hr_est_kcal,
+        garmin_active_kcal=garmin_active,
+        cgm_trail_mean_mg_dl=cgm_trail_mean,
+        cgm_trail_min_mg_dl=cgm_trail_min,
+        cgm_day_mean_mg_dl=cgm_day_mean,
+        notes=dplan.notes if dplan is not None else "",
+    )
+    return day_summary, day_hourly_rows, tuple(seg_records), has_cgm_day, has_hr_day
+
+
 def analyze_trip_energy(
     cfg: CairnConfig,
     gpx_tracks: list[dict[str, Any]] | None = None,
     bio_report: TripBiometricsReport | None = None,
-    weather_report: TripWeatherReport | None = None,
     fuel_log_path: Path | None = None,
     include_tef: bool | None = None,
     spec_override: FuelLogSpec | None = None,
@@ -1233,10 +1773,13 @@ def analyze_trip_energy(
         bio_report = analyze_trip_biometrics(cfg, gpx_tracks=gpx_tracks)
 
     bio_days_by_date = {d.date_str: d for d in bio_report.days} if bio_report is not None else {}
-    bio_hourly_by_ts: dict[int, Any] = {}
-    if bio_report is not None:
-        for hr in bio_report.hourly_rows:
-            bio_hourly_by_ts[int(hr.hour_local.timestamp())] = hr
+    bio_hourly_by_ts: dict[int, Any] = (
+        {int(hr.hour_local.timestamp()): hr for hr in bio_report.hourly_rows}
+        if bio_report is not None
+        else {}
+    )
+    bio_steps = bio_report.resolved_steps if bio_report is not None else ()
+    bio_activities = bio_report.resolved_activities if bio_report is not None else ()
 
     local_tz = cfg.trip.tz
     trail_windows_utc: dict[str, tuple[float, float]] = {}
@@ -1260,444 +1803,39 @@ def analyze_trip_energy(
         return None
 
     state_tl = _PackStateTimeline(spec, cfg, trail_windows_utc)
-    athlete = spec.athlete
-    body_kg = athlete.body_weight_kg
-    bmr_per_sec = athlete.bmr_kcal_per_sec
-    m_rest = athlete.m_rest_w_per_kg
-    stand_w = cfg.energy.standing_cost_w_per_kg
-    grade_clamp = cfg.energy.grade_clamp_pct
-    max_speed = cfg.energy.max_walk_speed_mps
-    min_speed_mph = cfg.telemetry.moving_min_speed_mph
-    max_gap_sec = cfg.telemetry.max_moving_gap_sec
-    min_grade_ft = cfg.telemetry.min_grade_step_ft
-
     day_summaries: list[DayEnergySummary] = []
     hourly_rows: list[HourlyEnergyRow] = []
     segment_burns: dict[str, tuple[tuple[float, float, float, float, float], ...]] = {}
 
     cum_net_kcal = 0.0
-    trip_peak_pack_lb = 0.0
     has_cgm_any = False
     has_hr_any = False
 
     for day_idx, date_str in enumerate(sorted(tracks_by_date.keys()), start=1):
-        trk = tracks_by_date[date_str]
-        pts = trk["points"]
-        route_title = str(trk.get("route_title") or trk.get("name") or f"Day {day_idx}")
-        dplan = spec.days.get(date_str)
-        terrain_factor = (
-            dplan.terrain_factor
-            if (dplan is not None and dplan.terrain_factor is not None)
-            else spec.pack.default_terrain_factor
+        d_sum, d_hrs, d_segs, d_cgm, d_hr = _analyze_single_day_energy(
+            day_idx=day_idx,
+            date_str=date_str,
+            trk=tracks_by_date[date_str],
+            spec=spec,
+            cfg=cfg,
+            state_tl=state_tl,
+            tef_frac=tef_frac,
+            prior_cum_net_kcal=cum_net_kcal,
+            bio_day=bio_days_by_date.get(date_str),
+            bio_hourly_by_ts=bio_hourly_by_ts,
+            bio_steps=bio_steps,
+            bio_activities=bio_activities,
         )
-        bio_day = bio_days_by_date.get(date_str)
-        veh_speed_mph = cfg.biometrics.vehicle_min_speed_mph
-
-        # Detect dense recorded tracks vs sparse photo-synthesized tracks so long
-        # inter-photo breadcrumb chords are not misclassified as stationary rest.
-        step_dts = [float(pts[k + 1]["ts"]) - float(pts[k]["ts"]) for k in range(len(pts) - 1) if pts[k + 1]["ts"] > pts[k]["ts"]]
-        is_dense_track = (statistics.median(step_dts) <= 120.0) if step_dts else True
-
-        raw_eles_m = [
-            (float(p["ele_ft"]) / FT_PER_M) if p.get("ele_ft") is not None else None
-            for p in pts
-        ]
-        sm_eles_m = _smooth_elevations_m(raw_eles_m, cfg.telemetry.ele_smooth_window)
-
-        # Precompute cumulative 2D distance (m) for rolling-window grade on short dense steps
-        cum_d_m = [0.0]
-        for k in range(len(pts) - 1):
-            cum_d_m.append(cum_d_m[-1] + haversine_m(pts[k]["lat"], pts[k]["lon"], pts[k + 1]["lat"], pts[k + 1]["lon"]))
-        min_grade_m = max(12.0, min_grade_ft / FT_PER_M)
-
-        day_start_loc = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=local_tz)
-        day_end_loc = day_start_loc + timedelta(days=1)
-        hour_buckets: dict[int, dict[str, float]] = {}
-        for h in range(24):
-            h_dt = day_start_loc + timedelta(hours=h)
-            hour_buckets[int(h_dt.timestamp())] = {
-                "trail_lcda": 0.0,
-                "trail_rest": 0.0,
-                "camp_active": 0.0,
-                "camp_rest": 0.0,
-                "sleep": 0.0,
-                "vehicle": 0.0,
-                "trail_sec": 0.0,
-                "veh_sec": 0.0,
-            }
-
-        def _add_to_hours(t0: float, t1: float, bucket_key: str, kcal_val: float, track_key: str | None = None) -> None:
-            """Pro-rate ``kcal_val`` across overlapping local hour buckets."""
-            span = t1 - t0
-            if span <= 0.0:
-                return
-            for h_ts, hb in hour_buckets.items():
-                ov = min(t1, h_ts + 3600.0) - max(t0, float(h_ts))
-                if ov > 0.0:
-                    hb[bucket_key] += kcal_val * (ov / span)
-                    if track_key is not None:
-                        hb[track_key] += ov
-
-        moving_sec = 0.0
-        trail_rest_sec = 0.0
-        vehicle_sec = 0.0
-        trail_moving_kcal = 0.0
-        trail_active_kcal = 0.0
-        trail_rest_kcal = 0.0
-        vehicle_kcal = 0.0
-        dist_m_tot = 0.0
-        ascent_ft = 0.0
-        descent_ft = 0.0
-        last_ele_ft: float | None = None
-        deadband_ft = cfg.telemetry.ele_deadband_ft
-        seg_records: list[tuple[float, float, float, float, float]] = []
-
-        pack_samples: list[float] = []
-        water_samples: list[float] = []
-
-        t_gpx0, t_gpx1 = float(pts[0]["ts"]), float(pts[-1]["ts"])
-        st_start = state_tl.evaluate(t_gpx0)
-        st_end = state_tl.evaluate(t_gpx1)
-        pack_samples.extend([st_start.total_lb, st_end.total_lb])
-        water_samples.extend([st_start.water_lb * LB_TO_KG, st_end.water_lb * LB_TO_KG])
-
-        for i in range(len(pts) - 1):
-            p0, p1 = pts[i], pts[i + 1]
-            t0, t1 = float(p0["ts"]), float(p1["ts"])
-            dt = t1 - t0
-            if dt <= 0.0:
-                continue
-
-            d_m = haversine_m(p0["lat"], p0["lon"], p1["lat"], p1["lon"])
-            dist_m_tot += d_m
-            e0_m, e1_m = sm_eles_m[i], sm_eles_m[i + 1]
-            if e0_m is not None:
-                e0_ft = e0_m * FT_PER_M
-                if last_ele_ft is None:
-                    last_ele_ft = e0_ft
-                elif e1_m is not None:
-                    e1_ft = e1_m * FT_PER_M
-                    diff_ft = e1_ft - last_ele_ft
-                    if diff_ft >= deadband_ft:
-                        ascent_ft += diff_ft
-                        last_ele_ft = e1_ft
-                    elif diff_ft <= -deadband_ft:
-                        descent_ft += -diff_ft
-                        last_ele_ft = e1_ft
-
-            t_mid = 0.5 * (t0 + t1)
-            st_mid = state_tl.evaluate(t_mid)
-            pack_samples.append(st_mid.total_lb)
-            water_samples.append(st_mid.water_lb * LB_TO_KG)
-            load_ratio = (st_mid.total_lb * LB_TO_KG) / max(1.0, body_kg)
-
-            speed_mps = d_m / dt
-            speed_mph = (d_m / M_PER_MI) / (dt / 3600.0)
-            is_vehicle = speed_mph >= veh_speed_mph
-            is_rest = (speed_mph < min_speed_mph) or (is_dense_track and dt > max_gap_sec)
-
-            if is_vehicle:
-                vehicle_sec += dt
-                vk = dt * bmr_per_sec * cfg.energy.vehicle_bmr_multiplier
-                vehicle_kcal += vk
-                _add_to_hours(t0, t1, "vehicle", vk, "veh_sec")
-                seg_records.append((t0, t1, vk, max(0.0, vk - dt * bmr_per_sec), st_mid.total_lb))
-            elif is_rest:
-                trail_rest_sec += dt
-                if spec.pack.rest_pack_off:
-                    rk = dt * bmr_per_sec * cfg.energy.camp_rest_bmr_multiplier
-                else:
-                    w_kg = looney_lcda_w_per_kg(
-                        0.0, 0.0, load_ratio, terrain_factor, m_rest, stand_w, grade_clamp, max_speed
-                    )
-                    rk = (body_kg * w_kg * dt) / J_PER_KCAL
-                trail_rest_kcal += rk
-                _add_to_hours(t0, t1, "trail_rest", rk, "trail_sec")
-                seg_records.append((t0, t1, rk, max(0.0, rk - dt * bmr_per_sec), st_mid.total_lb))
-            else:
-                moving_sec += dt
-                if e0_m is not None and e1_m is not None and m_to_ft(d_m) >= min_grade_ft:
-                    grade_pct = 100.0 * (e1_m - e0_m) / max(0.1, d_m)
-                else:
-                    # Expand symmetrically across neighboring points until spanning >= min_grade_m
-                    lo_i, hi_i = i, i + 1
-                    n_pts = len(pts)
-                    while (cum_d_m[hi_i] - cum_d_m[lo_i]) < min_grade_m and (hi_i - lo_i) < 16:
-                        moved = False
-                        if lo_i > 0 and (float(pts[lo_i]["ts"]) - float(pts[lo_i - 1]["ts"])) <= max_gap_sec:
-                            lo_i -= 1
-                            moved = True
-                        if (
-                            (cum_d_m[hi_i] - cum_d_m[lo_i]) < min_grade_m
-                            and hi_i + 1 < n_pts
-                            and (float(pts[hi_i + 1]["ts"]) - float(pts[hi_i]["ts"])) <= max_gap_sec
-                        ):
-                            hi_i += 1
-                            moved = True
-                        if not moved:
-                            break
-                    span_m = cum_d_m[hi_i] - cum_d_m[lo_i]
-                    elo, ehi = sm_eles_m[lo_i], sm_eles_m[hi_i]
-                    if elo is not None and ehi is not None and span_m >= (min_grade_ft / FT_PER_M):
-                        grade_pct = 100.0 * (ehi - elo) / span_m
-                    else:
-                        grade_pct = 0.0
-                w_kg = looney_lcda_w_per_kg(
-                    speed_mps, grade_pct, load_ratio, terrain_factor, m_rest, stand_w, grade_clamp, max_speed
-                )
-                gk = (body_kg * w_kg * dt) / J_PER_KCAL
-                ak = max(0.0, gk - dt * bmr_per_sec)
-                trail_moving_kcal += gk
-                trail_active_kcal += ak
-                _add_to_hours(t0, t1, "trail_lcda", gk, "trail_sec")
-                seg_records.append((t0, t1, gk, ak, st_mid.total_lb))
-
-        segment_burns[date_str] = tuple(seg_records)
-
-        gpx_covered_sec = moving_sec + trail_rest_sec + vehicle_sec
-        off_gpx_sec = max(0.0, 86400.0 - gpx_covered_sec)
-
-        bio_sleep_sec = (
-            bio_day.sleep_total_min * 60.0
-            if (bio_day is not None and bio_day.sleep_total_min is not None and bio_day.sleep_total_min > 0)
-            else None
-        )
-        sleep_sec = min(
-            off_gpx_sec,
-            _sleep_overlap_seconds(
-                day_start_loc,
-                day_end_loc,
-                cfg.energy.default_sleep_window,
-                [(t_gpx0, t_gpx1)],
-                bio_sleep_sec,
-            ),
-        )
-        awake_camp_sec = max(0.0, off_gpx_sec - sleep_sec)
-
-        camp_steps = bio_day.off_trail_steps if bio_day is not None else 0
-        camp_active_sec = min(awake_camp_sec, (camp_steps / 90.0) * 60.0) if camp_steps > 0 else 0.0
-        camp_rest_sec = max(0.0, awake_camp_sec - camp_active_sec)
-
-        sleep_kcal = sleep_sec * bmr_per_sec * cfg.energy.sleep_bmr_multiplier
-        camp_rest_kcal = camp_rest_sec * bmr_per_sec * cfg.energy.camp_rest_bmr_multiplier
-        if camp_active_sec > 0.0:
-            w_camp = looney_lcda_w_per_kg(1.1, 0.0, 0.0, 1.1, m_rest, stand_w, grade_clamp, max_speed)
-            camp_active_kcal = (body_kg * w_camp * camp_active_sec) / J_PER_KCAL
-        else:
-            camp_active_kcal = 0.0
-
-        h_sleep_s = _parse_hhmm_hours(cfg.energy.default_sleep_window[0])
-        h_sleep_e = _parse_hhmm_hours(cfg.energy.default_sleep_window[1])
-        sleep_hour_keys: list[int] = []
-        camp_hour_keys: list[int] = []
-        for h in range(24):
-            h_ts = int((day_start_loc + timedelta(hours=h)).timestamp())
-            rem_h = max(0.0, 3600.0 - hour_buckets[h_ts]["trail_sec"] - hour_buckets[h_ts]["veh_sec"])
-            if rem_h <= 1.0:
-                continue
-            in_sleep = (h >= h_sleep_s or h < h_sleep_e) if h_sleep_s > h_sleep_e else (h_sleep_s <= h < h_sleep_e)
-            if in_sleep:
-                sleep_hour_keys.append(h_ts)
-            else:
-                camp_hour_keys.append(h_ts)
-
-        if sleep_hour_keys:
-            for h_ts in sleep_hour_keys:
-                hour_buckets[h_ts]["sleep"] += sleep_kcal / len(sleep_hour_keys)
-        elif camp_hour_keys:
-            for h_ts in camp_hour_keys:
-                hour_buckets[h_ts]["sleep"] += sleep_kcal / len(camp_hour_keys)
-
-        if camp_hour_keys:
-            for h_ts in camp_hour_keys:
-                hour_buckets[h_ts]["camp_active"] += camp_active_kcal / len(camp_hour_keys)
-                hour_buckets[h_ts]["camp_rest"] += camp_rest_kcal / len(camp_hour_keys)
-
-        intake_events = dplan.intake if dplan is not None else ()
-        intake_kcal = sum(e.kcal for e in intake_events)
-        carried_kcal = sum(e.kcal for e in intake_events if e.carried)
-        off_pack_kcal = sum(e.kcal for e in intake_events if not e.carried)
-        carbs_g = sum(e.carbs_g for e in intake_events)
-        fat_g = sum(e.fat_g for e in intake_events)
-        protein_g = sum(e.protein_g for e in intake_events)
-        sodium_mg = sum(e.sodium_mg for e in intake_events)
-        caffeine_mg = sum(e.caffeine_mg for e in intake_events)
-
-        tef_kcal = intake_kcal * tef_frac
-        total_tdee = (
-            trail_moving_kcal
-            + trail_rest_kcal
-            + vehicle_kcal
-            + camp_active_kcal
-            + camp_rest_kcal
-            + sleep_kcal
-            + tef_kcal
-        )
-        net_bal = intake_kcal - total_tdee
-        cum_net_kcal += net_bal
-
-        trail_hr = (moving_sec + trail_rest_sec) / 3600.0
-        _trail_in_kcal, trail_carbs = state_tl.intake_in_window(t_gpx0, t_gpx1)
-        trail_carbs_hr = (trail_carbs / trail_hr) if (trail_hr > 0.1 and trail_carbs > 0.0) else None
-        trail_burn_hr = ((trail_moving_kcal + trail_rest_kcal) / trail_hr) if trail_hr > 0.1 else None
-
-        hr_est_kcal: float | None = None
-        cgm_trail_vals: list[float] = []
-        cgm_day_vals: list[float] = []
-        hr_trail_vals: list[tuple[float, float]] = []
-
-        for h in range(24):
-            h_dt = day_start_loc + timedelta(hours=h)
-            h_ts = int(h_dt.timestamp())
-            bh = bio_hourly_by_ts.get(h_ts)
-            hb = hour_buckets[h_ts]
-            if bh is not None:
-                if bh.glucose_avg_mg_dl is not None:
-                    has_cgm_any = True
-                    cgm_day_vals.append(bh.glucose_avg_mg_dl)
-                    if hb["trail_sec"] >= 600.0:
-                        cgm_trail_vals.append(bh.glucose_avg_mg_dl)
-                if bh.hr_avg_bpm is not None:
-                    has_hr_any = True
-                    if hb["trail_sec"] >= 300.0:
-                        hr_trail_vals.append((bh.hr_avg_bpm, hb["trail_sec"] / 60.0))
-
-        if hr_trail_vals:
-            hr_est_kcal = sum(keytel_hr_kcal_per_min(bpm, athlete) * mins for bpm, mins in hr_trail_vals)
-
-        cgm_trail_mean = (
-            bio_day.glucose_trail_avg_mg_dl
-            if (bio_day is not None and bio_day.glucose_trail_avg_mg_dl is not None)
-            else (statistics.mean(cgm_trail_vals) if cgm_trail_vals else None)
-        )
-        cgm_trail_min = min(cgm_trail_vals) if cgm_trail_vals else None
-        cgm_day_mean = (
-            bio_day.glucose_avg_mg_dl
-            if (bio_day is not None and bio_day.glucose_avg_mg_dl is not None)
-            else (statistics.mean(cgm_day_vals) if cgm_day_vals else None)
-        )
-        if bio_day is not None and bio_day.glucose_min_mg_dl is not None and cgm_trail_min is None:
-            cgm_trail_min = bio_day.glucose_min_mg_dl
-        if cgm_day_mean is not None:
-            has_cgm_any = True
-
-        running_hr_cum = cum_net_kcal - net_bal
-        for h in range(24):
-            h_dt = day_start_loc + timedelta(hours=h)
-            h_ts = int(h_dt.timestamp())
-            hb = hour_buckets[h_ts]
-            st_h = state_tl.evaluate(h_ts + 1800.0)
-            h_intake, h_carbs = state_tl.intake_in_window(float(h_ts), float(h_ts + 3600))
-            h_tef = h_intake * tef_frac
-            h_burn = (
-                hb["trail_lcda"]
-                + hb["trail_rest"]
-                + hb["camp_active"]
-                + hb["camp_rest"]
-                + hb["sleep"]
-                + hb["vehicle"]
-                + h_tef
-            )
-            h_net = h_intake - h_burn
-            running_hr_cum += h_net
-
-            if hb["veh_sec"] >= 1800.0:
-                h_phase = "vehicle"
-            elif hb["trail_sec"] >= 600.0:
-                h_phase = "trail"
-            elif hb["sleep"] > hb["camp_rest"] + hb["camp_active"]:
-                h_phase = "sleep"
-            else:
-                h_phase = "camp"
-
-            bh = bio_hourly_by_ts.get(h_ts)
-            hourly_rows.append(
-                HourlyEnergyRow(
-                    hour_local=h_dt,
-                    date_str=date_str,
-                    phase=h_phase,
-                    pack_weight_lb=st_h.total_lb,
-                    water_l=st_h.water_lb * LB_TO_KG,
-                    food_rem_lb=st_h.food_rem_lb,
-                    trash_lb=st_h.trash_lb,
-                    trail_lcda_kcal=hb["trail_lcda"],
-                    trail_rest_kcal=hb["trail_rest"],
-                    camp_active_kcal=hb["camp_active"],
-                    camp_rest_kcal=hb["camp_rest"],
-                    sleep_kcal=hb["sleep"],
-                    vehicle_kcal=hb["vehicle"],
-                    tef_kcal=h_tef,
-                    total_burn_kcal=h_burn,
-                    intake_kcal=h_intake,
-                    carbs_g=h_carbs,
-                    net_kcal=h_net,
-                    cumulative_net_kcal=running_hr_cum,
-                    hr_avg_bpm=bh.hr_avg_bpm if bh is not None else None,
-                    cgm_avg_mg_dl=bh.glucose_avg_mg_dl if bh is not None else None,
-                    base_weight_lb=max(0.0, st_h.base_and_container_lb + st_h.pack_delta_lb),
-                )
-            )
-
-        day_peak_pack = max(pack_samples)
-        trip_peak_pack_lb = max(trip_peak_pack_lb, day_peak_pack)
-
-        day_summaries.append(
-            DayEnergySummary(
-                day_num=day_idx,
-                date_str=date_str,
-                route_title=route_title,
-                terrain_factor=terrain_factor,
-                distance_mi=m_to_mi(dist_m_tot),
-                ascent_ft=ascent_ft,
-                descent_ft=descent_ft,
-                moving_min=moving_sec / 60.0,
-                trail_rest_min=trail_rest_sec / 60.0,
-                vehicle_min=vehicle_sec / 60.0,
-                camp_active_min=camp_active_sec / 60.0,
-                camp_rest_min=camp_rest_sec / 60.0,
-                sleep_min=sleep_sec / 60.0,
-                pack_start_lb=st_start.total_lb,
-                pack_end_lb=st_end.total_lb,
-                pack_min_lb=min(pack_samples),
-                pack_max_lb=day_peak_pack,
-                water_start_l=st_start.water_lb * LB_TO_KG,
-                water_max_l=max(water_samples),
-                food_start_lb=st_start.food_rem_lb,
-                food_end_lb=st_end.food_rem_lb,
-                trash_end_lb=st_end.trash_lb,
-                trail_moving_kcal=trail_moving_kcal,
-                trail_active_kcal=trail_active_kcal,
-                trail_rest_kcal=trail_rest_kcal,
-                vehicle_kcal=vehicle_kcal,
-                camp_active_kcal=camp_active_kcal,
-                camp_rest_kcal=camp_rest_kcal,
-                sleep_kcal=sleep_kcal,
-                tef_kcal=tef_kcal,
-                total_tdee_kcal=total_tdee,
-                intake_kcal=intake_kcal,
-                carried_intake_kcal=carried_kcal,
-                off_pack_intake_kcal=off_pack_kcal,
-                net_balance_kcal=net_bal,
-                cumulative_balance_kcal=cum_net_kcal,
-                carbs_g=carbs_g,
-                fat_g=fat_g,
-                protein_g=protein_g,
-                sodium_mg=sodium_mg,
-                caffeine_mg=caffeine_mg,
-                trail_carbs_g_per_hr=trail_carbs_hr,
-                trail_burn_kcal_per_hr=trail_burn_hr,
-                hr_est_trail_kcal=hr_est_kcal,
-                garmin_active_kcal=None,
-                cgm_trail_mean_mg_dl=cgm_trail_mean,
-                cgm_trail_min_mg_dl=cgm_trail_min,
-                cgm_day_mean_mg_dl=cgm_day_mean,
-                notes=dplan.notes if dplan is not None else "",
-            )
-        )
+        day_summaries.append(d_sum)
+        hourly_rows.extend(d_hrs)
+        segment_burns[date_str] = d_segs
+        cum_net_kcal = d_sum.cumulative_balance_kcal
+        has_cgm_any = has_cgm_any or d_cgm
+        has_hr_any = has_hr_any or d_hr
 
     tot_tdee = sum(d.total_tdee_kcal for d in day_summaries)
     tot_intake = sum(d.intake_kcal for d in day_summaries)
-    tot_net = tot_intake - tot_tdee
+    has_garmin_any = any(d.garmin_active_kcal is not None for d in day_summaries)
 
     return TripEnergyReport(
         spec=spec,
@@ -1708,16 +1846,17 @@ def analyze_trip_energy(
         hourly_rows=tuple(hourly_rows),
         total_tdee_kcal=tot_tdee,
         total_intake_kcal=tot_intake,
-        total_net_balance_kcal=tot_net,
+        total_net_balance_kcal=tot_intake - tot_tdee,
         total_trail_moving_kcal=sum(d.trail_moving_kcal for d in day_summaries),
         total_trail_active_kcal=sum(d.trail_active_kcal for d in day_summaries),
         total_tef_kcal=sum(d.tef_kcal for d in day_summaries),
         pack_start_lb=day_summaries[0].pack_start_lb,
         pack_end_lb=day_summaries[-1].pack_end_lb,
-        pack_peak_lb=trip_peak_pack_lb,
+        pack_peak_lb=max(d.pack_max_lb for d in day_summaries),
         has_biometrics=bio_report is not None,
         has_cgm=has_cgm_any,
         has_hr=has_hr_any,
+        has_garmin=has_garmin_any,
         _state_timeline=state_tl,
         _segment_burns=segment_burns,
     )
@@ -1731,10 +1870,12 @@ def compute_unit_energy_slice(
     t_end_utc: float,
 ) -> UnitEnergySlice | None:
     """Compute pack weight, LCDA burn, and intake for a single story unit time window."""
-    if report._state_timeline is None or t_end_utc <= t_start_utc:
+    if t_end_utc <= t_start_utc:
         return None
-    segs = report._segment_burns.get(date_str)
-    if not segs:
+    segs = report.segment_burns_for_date(date_str)
+    st0 = report.evaluate_pack_at(t_start_utc)
+    st1 = report.evaluate_pack_at(t_end_utc)
+    if not segs or st0 is None or st1 is None:
         return None
 
     gross = 0.0
@@ -1746,9 +1887,7 @@ def compute_unit_energy_slice(
             gross += gk * frac
             active += ak * frac
 
-    st0 = report._state_timeline.evaluate(t_start_utc)
-    st1 = report._state_timeline.evaluate(t_end_utc)
-    u_kcal, u_carbs = report._state_timeline.intake_in_window(t_start_utc, t_end_utc)
+    u_kcal, u_carbs = report.intake_in_window(t_start_utc, t_end_utc)
     dur_hr = max(1.0 / 60.0, (t_end_utc - t_start_utc) / 3600.0)
 
     return UnitEnergySlice(
@@ -1814,6 +1953,9 @@ def format_energy_log_markdown(report: TripEnergyReport) -> str:
     if report.has_hr:
         hdr += " Keytel HR Burn |"
         sep += " ---: |"
+    if report.has_garmin:
+        hdr += " Garmin FIT Burn |"
+        sep += " ---: |"
     lines.extend([hdr, sep])
 
     for d in report.days:
@@ -1832,6 +1974,9 @@ def format_energy_log_markdown(report: TripEnergyReport) -> str:
         if report.has_hr:
             hr_s = f"{d.hr_est_trail_kcal:,.0f} kcal" if d.hr_est_trail_kcal is not None else "—"
             row += f" {hr_s} |"
+        if report.has_garmin:
+            gm_s = f"{d.garmin_active_kcal:,.0f} kcal" if d.garmin_active_kcal is not None else "—"
+            row += f" {gm_s} |"
         lines.append(row)
 
     return "\n".join(lines) + "\n"
@@ -1848,15 +1993,20 @@ def format_manifest_energy_section(
     if day_row is None:
         return [], {}
 
+    garmin_bit = (
+        f" | Garmin FIT {day_row.garmin_active_kcal:,.0f} kcal"
+        if day_row.garmin_active_kcal is not None
+        else ""
+    )
     lines = [
         "## Energy & Pack Weight",
         "",
         f"- **Pack Weight (Day {day_num:02d}):** {day_row.pack_start_lb:.1f} → {day_row.pack_end_lb:.1f} lb "
         f"(peak {day_row.pack_max_lb:.1f} lb; water max {day_row.water_max_l:.1f} L; "
-        f"remaining food {day_row.food_end_lb:.2f} lb, trash {day_row.trash_end_lb:.2f} lb)",
+        f"end-of-day food {day_row.food_end_lb:.2f} lb, trash {day_row.trash_end_lb:.2f} lb)",
         f"- **Metabolic Burn (Looney LCDA, η={day_row.terrain_factor:.2f}):** "
         f"Trail {day_row.trail_moving_kcal + day_row.trail_rest_kcal:,.0f} kcal "
-        f"({day_row.trail_active_kcal:,.0f} active) | Total 24h TDEE **{day_row.total_tdee_kcal:,.0f} kcal** "
+        f"({day_row.trail_active_kcal:,.0f} active){garmin_bit} | Total 24h TDEE **{day_row.total_tdee_kcal:,.0f} kcal** "
         f"(TEF {day_row.tef_kcal:,.0f} kcal)",
         f"- **Fueling & Balance:** Intake **{day_row.intake_kcal:,.0f} kcal** "
         f"({day_row.carbs_g:.0f}g C / {day_row.fat_g:.0f}g F / {day_row.protein_g:.0f}g P; "
@@ -2051,572 +2201,3 @@ def save_resolved_energy_snapshot(report: TripEnergyReport, out_path: Path) -> P
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(dump_yaml_text(payload), encoding="utf-8")
     return out_path
-
-
-# =============================================================================
-# Scenario Overlays, Counterfactuals & Numeric Sensitivity Sweeps
-# =============================================================================
-
-SWEEP_PARAM_SPECS: dict[str, tuple[str, str]] = {
-    "base_weight_lb": ("Base Pack Weight", "lb"),
-    "food_container_lb": ("Food Container Weight", "lb"),
-    "body_weight_lb": ("Body Weight", "lb"),
-    "terrain_factor": ("Terrain Factor (eta)", "eta"),
-    "initial_water_l": ("Initial Water Carry", "L"),
-    "intake_scale": ("Carried Intake Scale", "x"),
-    "tef_fraction": ("TEF Fraction", "frac"),
-}
-
-_SWEEP_PARAM_ALIASES: dict[str, str] = {
-    "base_weight": "base_weight_lb",
-    "base_lb": "base_weight_lb",
-    "body_weight": "body_weight_lb",
-    "body_lb": "body_weight_lb",
-    "eta": "terrain_factor",
-    "terrain": "terrain_factor",
-    "water": "initial_water_l",
-    "initial_water": "initial_water_l",
-    "intake": "intake_scale",
-    "scale_intake": "intake_scale",
-    "tef": "tef_fraction",
-}
-
-
-def _merge_scenario_dicts(parent: dict[str, Any], child: dict[str, Any]) -> dict[str, Any]:
-    """Deep-merge a child scenario patch onto a resolved parent scenario mapping."""
-    out = dict(parent)
-    for k, v in child.items():
-        if k == "extends":
-            continue
-        if k in ("athlete", "pack", "intake_rules") and isinstance(v, dict) and isinstance(out.get(k), dict):
-            out[k] = {**out[k], **v}
-        elif k == "drop_pack_events" and isinstance(v, list) and isinstance(out.get(k), list):
-            out[k] = list(dict.fromkeys([*out[k], *v]))
-        elif k == "days" and isinstance(v, dict) and isinstance(out.get(k), dict):
-            merged_days = {dk: dict(dv) for dk, dv in out[k].items() if isinstance(dv, dict)}
-            for dk, dv in v.items():
-                if not isinstance(dv, dict):
-                    continue
-                if dk in merged_days:
-                    prev = dict(merged_days[dk])
-                    for sub_k, sub_v in dv.items():
-                        if sub_k in ("add_intake", "add_water", "add_pack_events") and isinstance(sub_v, list):
-                            prev[sub_k] = [*(prev.get(sub_k) or []), *sub_v]
-                        else:
-                            prev[sub_k] = sub_v
-                    merged_days[dk] = prev
-                else:
-                    merged_days[dk] = dict(dv)
-            out[k] = merged_days
-        else:
-            out[k] = v
-    return out
-
-
-def resolve_named_scenario_dict(
-    spec: FuelLogSpec,
-    scenario_name: str,
-    _seen: tuple[str, ...] = (),
-) -> dict[str, Any]:
-    """Resolve a named scenario in ``spec.scenarios``, expanding any ``extends:`` chain."""
-    key = scenario_name.strip()
-    if key not in spec.scenarios:
-        avail = ", ".join(sorted(spec.scenarios.keys())) or "<none>"
-        raise ValueError(f"Unknown scenario {key!r} in {spec.fuel_log_path}. Available scenarios: {avail}")
-    if key in _seen:
-        cycle = " -> ".join([*_seen, key])
-        raise ValueError(f"Circular scenario `extends:` chain detected: {cycle}")
-
-    raw = spec.scenarios[key]
-    parent_name = raw.get("extends")
-    if parent_name:
-        parent_resolved = resolve_named_scenario_dict(spec, str(parent_name), _seen=(*_seen, key))
-        return _merge_scenario_dicts(parent_resolved, raw)
-    return dict(raw)
-
-
-def _scale_intake_event(ev: IntakeEvent, factor: float) -> IntakeEvent:
-    """Return a copy of ``ev`` with quantity, mass, calories, and macros scaled by ``factor``."""
-    return replace(
-        ev,
-        qty=ev.qty * factor,
-        gross_g=ev.gross_g * factor,
-        net_g=ev.net_g * factor,
-        packaging_g=ev.packaging_g * factor,
-        kcal=ev.kcal * factor,
-        carbs_g=ev.carbs_g * factor,
-        fat_g=ev.fat_g * factor,
-        protein_g=ev.protein_g * factor,
-        sodium_mg=ev.sodium_mg * factor,
-        caffeine_mg=ev.caffeine_mg * factor,
-        water_mix_ml=ev.water_mix_ml * factor,
-        boils=ev.boils * factor,
-    )
-
-
-def apply_scenario_to_spec(
-    spec: FuelLogSpec,
-    cfg: CairnConfig,
-    scenario_dict: dict[str, Any] | None = None,
-    cli_overrides: dict[str, Any] | None = None,
-) -> tuple[FuelLogSpec, float | None]:
-    """Apply a named scenario dict and/or CLI overrides to ``spec`` non-destructively.
-
-    Returns ``(modified_spec, tef_fraction_override)``. Automatically recalculates
-    ``computed_initial_food_gross_lb`` whenever carried food inventory changes
-    unless an explicit numeric ``pack.initial_food_gross_lb`` is set.
-    """
-    sc = dict(scenario_dict or {})
-    cli = dict(cli_overrides or {})
-    local_tz = cfg.trip.tz
-    src_lbl = f"{spec.fuel_log_path} [scenario]"
-
-    # 1. Athlete overrides
-    ath = spec.athlete
-    ath_patch = dict(sc.get("athlete") or {}) if isinstance(sc.get("athlete"), dict) else {}
-    if cli.get("body_weight_lb") is not None:
-        ath_patch["body_weight_lb"] = float(cli["body_weight_lb"])
-    if ath_patch:
-        rmr_val = ath_patch["rmr_kcal_day"] if "rmr_kcal_day" in ath_patch else ath.rmr_kcal_day
-        ath = AthleteProfile(
-            body_weight_lb=float(ath_patch.get("body_weight_lb", ath.body_weight_lb)),
-            height_in=float(ath_patch.get("height_in", ath.height_in)),
-            age=int(ath_patch.get("age", ath.age)),
-            sex=str(ath_patch.get("sex", ath.sex)).strip().lower(),
-            rmr_kcal_day=float(rmr_val) if rmr_val is not None else None,
-        )
-
-    # 2. Pack overrides
-    pk = spec.pack
-    pk_patch = dict(sc.get("pack") or {}) if isinstance(sc.get("pack"), dict) else {}
-    if cli.get("base_weight_lb") is not None:
-        pk_patch["base_weight_lb"] = float(cli["base_weight_lb"])
-    if cli.get("food_container_lb") is not None:
-        pk_patch["food_container_lb"] = float(cli["food_container_lb"])
-    if cli.get("initial_water_l") is not None:
-        pk_patch["initial_water_l"] = float(cli["initial_water_l"])
-    uniform_terrain_factor: float | None = None
-    if cli.get("terrain_factor") is not None:
-        uniform_terrain_factor = max(0.5, float(cli["terrain_factor"]))
-        pk_patch["default_terrain_factor"] = uniform_terrain_factor
-    if "terrain_factor" in sc and sc["terrain_factor"] is not None:
-        uniform_terrain_factor = max(0.5, float(sc["terrain_factor"]))
-        pk_patch["default_terrain_factor"] = uniform_terrain_factor
-
-    explicit_init_food_set = "initial_food_gross_lb" in pk_patch
-    explicit_init_food_val = (
-        float(pk_patch["initial_food_gross_lb"])
-        if (explicit_init_food_set and pk_patch["initial_food_gross_lb"] is not None)
-        else None
-    )
-
-    if pk_patch:
-        pk = replace(
-            pk,
-            base_weight_lb=max(0.0, float(pk_patch.get("base_weight_lb", pk.base_weight_lb))),
-            food_container_lb=max(0.0, float(pk_patch.get("food_container_lb", pk.food_container_lb))),
-            stove_fuel_start_g=max(0.0, float(pk_patch.get("stove_fuel_start_g", pk.stove_fuel_start_g))),
-            stove_fuel_g_per_boil=max(0.0, float(pk_patch.get("stove_fuel_g_per_boil", pk.stove_fuel_g_per_boil))),
-            initial_water_l=max(0.0, float(pk_patch.get("initial_water_l", pk.initial_water_l))),
-            max_water_capacity_l=max(0.5, float(pk_patch.get("max_water_capacity_l", pk.max_water_capacity_l))),
-            default_terrain_factor=max(0.5, float(pk_patch.get("default_terrain_factor", pk.default_terrain_factor))),
-            rest_pack_off=bool(pk_patch.get("rest_pack_off", pk.rest_pack_off)),
-            initial_food_gross_lb=explicit_init_food_val if explicit_init_food_set else pk.initial_food_gross_lb,
-            leftover_food_gross_lb=max(0.0, float(pk_patch.get("leftover_food_gross_lb", pk.leftover_food_gross_lb))),
-            drink_l_per_hr_trail=(
-                float(pk_patch["drink_l_per_hr_trail"])
-                if "drink_l_per_hr_trail" in pk_patch and pk_patch["drink_l_per_hr_trail"] is not None
-                else pk.drink_l_per_hr_trail
-            ),
-            drink_l_per_hr_camp=(
-                float(pk_patch["drink_l_per_hr_camp"])
-                if "drink_l_per_hr_camp" in pk_patch and pk_patch["drink_l_per_hr_camp"] is not None
-                else pk.drink_l_per_hr_camp
-            ),
-        )
-
-    # 3. Intake rules & pack-event drops
-    rules = dict(sc.get("intake_rules") or {}) if isinstance(sc.get("intake_rules"), dict) else {}
-    keep_items_raw = cli.get("keep_items") if cli.get("keep_items") else rules.get("keep_items")
-    drop_items_raw = list(rules.get("drop_items") or []) + list(cli.get("drop_items") or [])
-    keep_items = {str(x).strip() for x in (keep_items_raw or []) if str(x).strip()}
-    drop_items = {str(x).strip() for x in drop_items_raw if str(x).strip()}
-    keep_off_pack = bool(rules.get("keep_off_pack", True))
-    scale_qty = float(rules.get("scale_qty", 1.0) or 1.0)
-    if cli.get("intake_scale") is not None:
-        scale_qty *= float(cli["intake_scale"])
-
-    drop_pe_kinds = {
-        str(x).strip().lower()
-        for x in ([*(sc.get("drop_pack_events") or []), *(cli.get("drop_pack_events") or [])])
-        if str(x).strip()
-    }
-
-    # 4. Per-day overlays
-    days_patch = sc.get("days") if isinstance(sc.get("days"), dict) else {}
-    all_dates = sorted(set(spec.days.keys()) | {str(k).strip() for k in days_patch.keys()})
-    new_days: dict[str, DayFuelPlan] = {}
-    food_inventory_modified = bool(keep_items or drop_items or abs(scale_qty - 1.0) > 1e-9)
-
-    for date_str in all_dates:
-        base_day = spec.days.get(date_str)
-        dp = days_patch.get(date_str) if isinstance(days_patch.get(date_str), dict) else {}
-
-        day_tf = base_day.terrain_factor if base_day is not None else None
-        if uniform_terrain_factor is not None:
-            day_tf = uniform_terrain_factor
-        if "terrain_factor" in dp and dp["terrain_factor"] is not None:
-            day_tf = float(dp["terrain_factor"])
-
-        # Intake filtering & day-level replacement/addition
-        if "intake" in dp and isinstance(dp["intake"], list):
-            food_inventory_modified = True
-            intake_list = _parse_intake_entries(dp["intake"], date_str, spec.catalog, local_tz, src_lbl)
-        else:
-            intake_list = []
-            for ev in (base_day.intake if base_day is not None else ()):
-                if not ev.carried:
-                    if keep_off_pack:
-                        intake_list.append(ev)
-                    continue
-                if keep_items and (ev.item_key not in keep_items):
-                    continue
-                if drop_items and (ev.item_key in drop_items):
-                    continue
-                if abs(scale_qty - 1.0) > 1e-9:
-                    intake_list.append(_scale_intake_event(ev, scale_qty))
-                else:
-                    intake_list.append(ev)
-
-        if isinstance(dp.get("add_intake"), list) and dp["add_intake"]:
-            food_inventory_modified = True
-            intake_list.extend(_parse_intake_entries(dp["add_intake"], date_str, spec.catalog, local_tz, src_lbl))
-
-        # Water replacement / addition
-        if "water" in dp and isinstance(dp["water"], list):
-            water_list = _parse_water_entries(dp["water"], date_str, local_tz)
-        else:
-            water_list = list(base_day.water if base_day is not None else ())
-        if isinstance(dp.get("add_water"), list) and dp["add_water"]:
-            water_list.extend(_parse_water_entries(dp["add_water"], date_str, local_tz))
-
-        # Pack events filtering / replacement / addition
-        if "pack_events" in dp and isinstance(dp["pack_events"], list):
-            pe_list = _parse_pack_event_entries(dp["pack_events"], date_str, local_tz)
-        else:
-            pe_list = [
-                pe
-                for pe in (base_day.pack_events if base_day is not None else ())
-                if ("all" not in drop_pe_kinds and pe.kind.lower() not in drop_pe_kinds)
-            ]
-        if isinstance(dp.get("add_pack_events"), list) and dp["add_pack_events"]:
-            pe_list.extend(_parse_pack_event_entries(dp["add_pack_events"], date_str, local_tz))
-
-        new_days[date_str] = DayFuelPlan(
-            date_str=date_str,
-            terrain_factor=day_tf,
-            intake=tuple(intake_list),
-            water=tuple(water_list),
-            pack_events=tuple(pe_list),
-            notes=str(dp.get("notes") or (base_day.notes if base_day is not None else "")).strip(),
-        )
-
-    # 5. Recompute initial carried food mass cleanly
-    if explicit_init_food_val is not None:
-        computed_food_lb = max(0.0, explicit_init_food_val)
-    elif explicit_init_food_set or food_inventory_modified:
-        carried_g = sum(ev.gross_g for d in new_days.values() for ev in d.intake if ev.carried)
-        computed_food_lb = (carried_g / G_PER_LB) + pk.leftover_food_gross_lb
-    else:
-        computed_food_lb = spec.computed_initial_food_gross_lb
-
-    tef_override: float | None = None
-    if cli.get("tef_fraction") is not None:
-        tef_override = max(0.0, min(0.30, float(cli["tef_fraction"])))
-    elif "tef_fraction" in sc and sc["tef_fraction"] is not None:
-        tef_override = max(0.0, min(0.30, float(sc["tef_fraction"])))
-
-    new_spec = FuelLogSpec(
-        fuel_log_path=spec.fuel_log_path,
-        athlete_profile_path=spec.athlete_profile_path,
-        food_catalog_path=spec.food_catalog_path,
-        athlete=ath,
-        pack=pk,
-        catalog=spec.catalog,
-        days=new_days,
-        computed_initial_food_gross_lb=computed_food_lb,
-        scenarios=spec.scenarios,
-    )
-    return new_spec, tef_override
-
-
-def parse_sweep_spec(raw: str) -> tuple[str, list[float]]:
-    """Parse ``PARAM=v1,v2,v3`` or ``PARAM=start:stop:step`` into ``(canonical_param, values)``."""
-    s = (raw or "").strip()
-    if "=" not in s:
-        raise ValueError(
-            f"Invalid --sweep specification {raw!r}. Expected 'PARAM=v1,v2,v3' or 'PARAM=start:stop:step'."
-        )
-    raw_param, raw_vals = s.split("=", 1)
-    p_key = raw_param.strip().lower()
-    p_key = _SWEEP_PARAM_ALIASES.get(p_key, p_key)
-    if p_key not in SWEEP_PARAM_SPECS:
-        valid = ", ".join(sorted(SWEEP_PARAM_SPECS.keys()))
-        raise ValueError(f"Unsupported --sweep parameter {raw_param!r}. Valid parameters: {valid}")
-
-    val_str = raw_vals.strip()
-    values: list[float] = []
-    if ":" in val_str and "," not in val_str:
-        parts = [x.strip() for x in val_str.split(":")]
-        if len(parts) != 3:
-            raise ValueError(f"Invalid range {val_str!r} in --sweep; expected 'start:stop:step'.")
-        start, stop, step = float(parts[0]), float(parts[1]), float(parts[2])
-        if step <= 0.0:
-            raise ValueError(f"Range step must be positive in --sweep {raw!r}.")
-        cur = start
-        guard = 0
-        while cur <= stop + 1e-9 and guard < 100:
-            values.append(round(cur, 6))
-            cur += step
-            guard += 1
-    else:
-        for tok in val_str.split(","):
-            tok_c = tok.strip()
-            if tok_c:
-                values.append(float(tok_c))
-
-    if len(values) < 2:
-        raise ValueError(f"--sweep requires at least 2 numeric values; got {values!r}.")
-    return p_key, values
-
-
-def run_energy_comparison(
-    cfg: CairnConfig,
-    scenario_names: Sequence[str] | None = None,
-    cli_overrides: dict[str, Any] | None = None,
-    gpx_tracks: list[dict[str, Any]] | None = None,
-    bio_report: TripBiometricsReport | None = None,
-    fuel_log_path: Path | None = None,
-    include_tef: bool | None = None,
-) -> tuple[ScenarioResult, ...]:
-    """Evaluate baseline plus one or more named scenarios and/or an ad-hoc ``--what-if`` overlay."""
-    spec = load_fuel_log(cfg, fuel_log_path=fuel_log_path)
-    if spec is None:
-        raise FileNotFoundError(f"No fuel_log.yml found (checked {fuel_log_path or cfg.paths.fuel_log}).")
-
-    if gpx_tracks is None:
-        gpx_tracks = load_gpx_dir_resolved(cfg.paths.gpx_dir, cfg)
-    if not gpx_tracks:
-        raise FileNotFoundError(f"No GPX tracks found in {cfg.paths.gpx_dir}.")
-
-    if bio_report is None and cfg.biometrics.enabled:
-        bio_report = analyze_trip_biometrics(cfg, gpx_tracks=gpx_tracks)
-
-    base_rep = analyze_trip_energy(
-        cfg,
-        gpx_tracks=gpx_tracks,
-        bio_report=bio_report,
-        include_tef=include_tef,
-        spec_override=spec,
-    )
-    if base_rep is None:
-        raise RuntimeError("Baseline energy analysis returned no data.")
-
-    results: list[ScenarioResult] = [
-        ScenarioResult(key="baseline", label="Baseline (Actual)", is_baseline=True, report=base_rep)
-    ]
-
-    if scenario_names:
-        for name in scenario_names:
-            sc_dict = resolve_named_scenario_dict(spec, name)
-            mod_spec, tef_ov = apply_scenario_to_spec(spec, cfg, scenario_dict=sc_dict, cli_overrides=cli_overrides)
-            rep = analyze_trip_energy(
-                cfg,
-                gpx_tracks=gpx_tracks,
-                bio_report=bio_report,
-                include_tef=include_tef,
-                spec_override=mod_spec,
-                tef_fraction_override=tef_ov,
-            )
-            if rep is not None:
-                lbl = str(sc_dict.get("label") or name).strip()
-                results.append(ScenarioResult(key=name, label=lbl, is_baseline=False, report=rep))
-    elif cli_overrides:
-        mod_spec, tef_ov = apply_scenario_to_spec(spec, cfg, scenario_dict=None, cli_overrides=cli_overrides)
-        rep = analyze_trip_energy(
-            cfg,
-            gpx_tracks=gpx_tracks,
-            bio_report=bio_report,
-            include_tef=include_tef,
-            spec_override=mod_spec,
-            tef_fraction_override=tef_ov,
-        )
-        if rep is not None:
-            desc_bits = [f"{k}={v}" for k, v in cli_overrides.items() if v is not None]
-            lbl = "What-If (" + ", ".join(desc_bits[:3]) + (")" if len(desc_bits) <= 3 else ", ...)")
-            results.append(ScenarioResult(key="what_if", label=lbl, is_baseline=False, report=rep))
-
-    return tuple(results)
-
-
-def run_energy_sweep(
-    cfg: CairnConfig,
-    sweep_spec: str,
-    base_scenario_name: str | None = None,
-    cli_overrides: dict[str, Any] | None = None,
-    gpx_tracks: list[dict[str, Any]] | None = None,
-    bio_report: TripBiometricsReport | None = None,
-    fuel_log_path: Path | None = None,
-    include_tef: bool | None = None,
-) -> SweepResult:
-    """Evaluate a 1-D numeric parameter sensitivity sweep across the trip's GPX tracks."""
-    param_name, values = parse_sweep_spec(sweep_spec)
-    _pretty, unit = SWEEP_PARAM_SPECS[param_name]
-
-    spec = load_fuel_log(cfg, fuel_log_path=fuel_log_path)
-    if spec is None:
-        raise FileNotFoundError(f"No fuel_log.yml found (checked {fuel_log_path or cfg.paths.fuel_log}).")
-
-    if gpx_tracks is None:
-        gpx_tracks = load_gpx_dir_resolved(cfg.paths.gpx_dir, cfg)
-    if not gpx_tracks:
-        raise FileNotFoundError(f"No GPX tracks found in {cfg.paths.gpx_dir}.")
-
-    if bio_report is None and cfg.biometrics.enabled:
-        bio_report = analyze_trip_biometrics(cfg, gpx_tracks=gpx_tracks)
-
-    sc_dict: dict[str, Any] | None = None
-    sc_label = "Baseline"
-    if base_scenario_name:
-        sc_dict = resolve_named_scenario_dict(spec, base_scenario_name)
-        sc_label = str(sc_dict.get("label") or base_scenario_name).strip()
-
-    anchor_spec, anchor_tef = apply_scenario_to_spec(spec, cfg, scenario_dict=sc_dict, cli_overrides=cli_overrides)
-    baseline_val_map: dict[str, float | None] = {
-        "base_weight_lb": anchor_spec.pack.base_weight_lb,
-        "food_container_lb": anchor_spec.pack.food_container_lb,
-        "body_weight_lb": anchor_spec.athlete.body_weight_lb,
-        "terrain_factor": anchor_spec.pack.default_terrain_factor,
-        "initial_water_l": anchor_spec.pack.initial_water_l,
-        "intake_scale": 1.0,
-        "tef_fraction": anchor_tef if anchor_tef is not None else (cfg.energy.tef_fraction if cfg.energy.include_tef else 0.0),
-    }
-
-    points: list[SweepPoint] = []
-    for val in values:
-        ov = dict(cli_overrides or {})
-        ov[param_name] = val
-        mod_spec, tef_ov = apply_scenario_to_spec(spec, cfg, scenario_dict=sc_dict, cli_overrides=ov)
-        rep = analyze_trip_energy(
-            cfg,
-            gpx_tracks=gpx_tracks,
-            bio_report=bio_report,
-            include_tef=include_tef,
-            spec_override=mod_spec,
-            tef_fraction_override=tef_ov,
-        )
-        if rep is not None:
-            points.append(SweepPoint(param_name=param_name, param_value=val, report=rep))
-
-    return SweepResult(
-        param_name=param_name,
-        param_unit=unit,
-        baseline_value=baseline_val_map.get(param_name),
-        points=tuple(points),
-        scenario_label=sc_label,
-    )
-
-
-def _worst_day_label(report: TripEnergyReport) -> str:
-    """Return a compact label identifying the lowest single-day caloric balance."""
-    if not report.days:
-        return "—"
-    worst = min(report.days, key=lambda d: d.net_balance_kcal)
-    return f"D{worst.day_num:02d} ({worst.net_balance_kcal:+,.0f})"
-
-
-def format_scenario_comparison_markdown(results: Sequence[ScenarioResult]) -> str:
-    """Render a side-by-side multi-scenario comparison Markdown report."""
-    if not results:
-        return "# Energy Scenario Comparison\n\nNo scenarios evaluated.\n"
-
-    base = results[0].report
-    lines = [
-        "# Trip Energy Scenario Comparison",
-        "",
-        f"- **Fuel Log:** `{base.spec.fuel_log_path}` | **Days:** {len(base.days)} | **Timezone:** {base.tz_label}",
-        "",
-        "## Trip-Wide Summary",
-        "",
-        "| Scenario | Start Pack | Peak Pack | Exit Pack | Trail LCDA | TEF | Total TDEE | Δ TDEE | Intake | Trip Net | Δ Net | Worst Day |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
-    ]
-    for sr in results:
-        r = sr.report
-        dtdee = r.total_tdee_kcal - base.total_tdee_kcal
-        dnet = r.total_net_balance_kcal - base.total_net_balance_kcal
-        dtdee_s = "—" if sr.is_baseline else f"{dtdee:+,.0f}"
-        dnet_s = "—" if sr.is_baseline else f"{dnet:+,.0f}"
-        trail_tot = sum(d.trail_moving_kcal + d.trail_rest_kcal for d in r.days)
-        lines.append(
-            f"| **{sr.label}** | {r.pack_start_lb:.1f} lb | {r.pack_peak_lb:.1f} lb | {r.pack_end_lb:.1f} lb | "
-            f"{trail_tot:,.0f} | {r.total_tef_kcal:,.0f} | {r.total_tdee_kcal:,.0f} | {dtdee_s} | "
-            f"{r.total_intake_kcal:,.0f} | {r.total_net_balance_kcal:+,.0f} | {dnet_s} | {_worst_day_label(r)} |"
-        )
-
-    # Per-day Net Balance comparison
-    lines.extend(["", "## Per-Day Net Caloric Balance (kcal)", ""])
-    hdr = "| Day | Date | " + " | ".join(sr.label for sr in results) + " |"
-    sep = "| ---: | :--- | " + " | ".join("---:" for _ in results) + " |"
-    lines.extend([hdr, sep])
-    for idx, bd in enumerate(base.days):
-        vals = [f"{sr.report.days[idx].net_balance_kcal:+,.0f}" for sr in results]
-        lines.append(f"| {bd.day_num:02d} | {bd.date_str} | " + " | ".join(vals) + " |")
-
-    # Per-day Starting Pack Weight comparison
-    lines.extend(["", "## Per-Day Starting Pack Weight (lb)", ""])
-    lines.extend([hdr, sep])
-    for idx, bd in enumerate(base.days):
-        vals = [f"{sr.report.days[idx].pack_start_lb:.1f} lb" for sr in results]
-        lines.append(f"| {bd.day_num:02d} | {bd.date_str} | " + " | ".join(vals) + " |")
-
-    return "\n".join(lines) + "\n"
-
-
-def format_sweep_markdown(sweep: SweepResult) -> str:
-    """Render a 1-D numeric sensitivity sweep Markdown table with linear slope diagnostics."""
-    pretty, unit = SWEEP_PARAM_SPECS.get(sweep.param_name, (sweep.param_name, sweep.param_unit))
-    lines = [
-        f"# Trip Energy Sensitivity Sweep: {pretty}",
-        "",
-        f"- **Parameter:** `{sweep.param_name}` ({unit}) | **Anchor Scenario:** {sweep.scenario_label}",
-    ]
-    if sweep.baseline_value is not None:
-        lines.append(f"- **Baseline Value:** {sweep.baseline_value:g} {unit}")
-
-    if len(sweep.points) >= 2:
-        p0, p1 = sweep.points[0], sweep.points[-1]
-        dx = p1.param_value - p0.param_value
-        if abs(dx) > 1e-9:
-            slope_tdee = (p1.report.total_tdee_kcal - p0.report.total_tdee_kcal) / dx
-            slope_trail = (p1.report.total_trail_active_kcal - p0.report.total_trail_active_kcal) / dx
-            lines.append(
-                f"- **Average Sensitivity:** **{slope_tdee:+,.1f} kcal TDEE** "
-                f"(**{slope_trail:+,.1f} kcal trail active**) per +1 {unit} of `{sweep.param_name}`"
-            )
-
-    lines.extend([
-        "",
-        f"| `{sweep.param_name}` ({unit}) | Start Pack | Exit Pack | Trail Active | Trail LCDA | TEF | Total TDEE | Intake | Trip Net | Worst Day |",
-        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
-    ])
-    for pt in sweep.points:
-        r = pt.report
-        trail_tot = sum(d.trail_moving_kcal + d.trail_rest_kcal for d in r.days)
-        lines.append(
-            f"| {pt.param_value:g} | {r.pack_start_lb:.1f} lb | {r.pack_end_lb:.1f} lb | "
-            f"{r.total_trail_active_kcal:,.0f} | {trail_tot:,.0f} | {r.total_tef_kcal:,.0f} | "
-            f"{r.total_tdee_kcal:,.0f} | {r.total_intake_kcal:,.0f} | {r.total_net_balance_kcal:+,.0f} | "
-            f"{_worst_day_label(r)} |"
-        )
-    return "\n".join(lines) + "\n"

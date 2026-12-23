@@ -8,8 +8,9 @@ as a native Google Sheet via Google Drive API v3 (OAuth 2.0 ``drive.file``):
   - ``Summary`` tab with trip-wide distance, elevation, pace, and provenance rows.
   - Per-day ``DXX_<date>_<route>`` tabs with smoothed elevation, 2D/3D mileage,
     grade %, moving vs. stopped classification, and cumulative climb/descent.
-  - Optional ``Waypoints``, ``Weather_Summary`` / ``Weather_Hourly``, and
-    ``Biometrics_Summary`` / ``Biometrics_Hourly`` (including CGM metrics) tabs.
+  - Optional ``Waypoints``, ``Weather_Summary`` / ``Weather_Hourly``,
+    ``Biometrics_Summary`` / ``Biometrics_Hourly`` (including CGM metrics), and
+    ``Energy_Summary`` / ``Energy_Hourly`` (Looney LCDA + pack weight) tabs.
 
 Runnable via ``cairn excel`` or ``python -m cairn_log.pipeline.gpx_excel``.
 """
@@ -901,7 +902,6 @@ def populate_biometrics_hourly_sheet(
 def populate_energy_summary_sheet(
     ws: Worksheet,
     report: TripEnergyReport,
-    tz_label: str = "MST",
 ) -> None:
     """Write a flat Row-1-header ``Energy_Summary`` tab (one row per trip day)."""
     headers = [
@@ -928,6 +928,9 @@ def populate_energy_summary_sheet(
     if report.has_hr:
         headers.append("HR_Keytel_Trail_kcal")
         col_formats.append("#,##0")
+    if report.has_garmin:
+        headers.append("Garmin_FIT_Active_kcal")
+        col_formats.append("#,##0")
     ws.append(headers)
 
     for d in report.days:
@@ -953,6 +956,8 @@ def populate_energy_summary_sheet(
             ])
         if report.has_hr:
             row.append(round(d.hr_est_trail_kcal, 0) if d.hr_est_trail_kcal is not None else None)
+        if report.has_garmin:
+            row.append(round(d.garmin_active_kcal, 0) if d.garmin_active_kcal is not None else None)
         ws.append(row)
 
     style_and_finalize_sheet(ws, col_formats, max_width=28)
@@ -1169,6 +1174,12 @@ def convert_gpx_dir_to_excel(
         gpx_dir: Directory containing ``.gpx`` track files.
         output_xlsx: Destination ``.xlsx`` workbook path.
         include_summary: If ``True``, places a ``Summary`` worksheet first.
+        include_weather: If ``True``, adds ``Weather_Summary`` when weather telemetry exists.
+        include_weather_hourly: Explicit override for adding ``Weather_Hourly``.
+        include_biometrics: If ``True``, adds ``Biometrics_Summary`` when biometrics exist.
+        include_biometrics_hourly: Explicit override for adding ``Biometrics_Hourly``.
+        include_energy: If ``True``, adds ``Energy_Summary`` when ``fuel_log.yml`` exists.
+        include_energy_hourly: Explicit override for adding ``Energy_Hourly``.
         cfg: Optional ``CairnConfig`` (defaults to ``load_config()``).
 
     Returns:
@@ -1240,7 +1251,7 @@ def convert_gpx_dir_to_excel(
     )
     if do_e_summary or do_e_hourly:
         energy_report = analyze_trip_energy(
-            cfg, gpx_tracks=tracks, bio_report=bio_report, weather_report=weather_report
+            cfg, gpx_tracks=tracks, bio_report=bio_report
         )
         if energy_report is not None:
             if do_e_summary:
@@ -1290,7 +1301,7 @@ def convert_gpx_dir_to_excel(
     # 6. Optional Energy_Summary & Energy_Hourly tabs
     if energy_report is not None and do_e_summary:
         ws_es = wb.create_sheet(title="Energy_Summary")
-        populate_energy_summary_sheet(ws_es, energy_report, tz_label=tz_lbl)
+        populate_energy_summary_sheet(ws_es, energy_report)
     if energy_report is not None and do_e_hourly:
         ws_eh = wb.create_sheet(title="Energy_Hourly")
         populate_energy_hourly_sheet(ws_eh, energy_report, tz_label=tz_lbl)

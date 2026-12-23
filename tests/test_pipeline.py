@@ -850,8 +850,7 @@ class TestPipelineEndToEnd(unittest.TestCase):
                 # 10. Single-sensor graceful degradation (both SQLite & trip-local)
                 (trip_dir / "weather/thermo_hygro_b.csv").unlink()
                 with TelemetryDB(db_path, create=False) as db_edit:
-                    with db_edit._require_conn():
-                        db_edit._require_conn().execute("DELETE FROM weather_samples WHERE device_id = 'b'")
+                    db_edit.delete_weather_device_samples("b")
                 cfg_single = load_config()
                 rep_single = analyze_trip_weather(cfg_single)
                 self.assertIsNotNone(rep_single)

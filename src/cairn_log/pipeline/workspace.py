@@ -24,7 +24,7 @@ from cairn_log.core.field_notes import FIELD_NOTES_TEMPLATE, load_field_notes
 from cairn_log.core.gpx_io import format_gpx_provenance, load_gpx_dir_resolved
 from cairn_log.core.telemetry_db import read_telemetry_db_stats
 from cairn_log.core.biometrics import analyze_trip_biometrics, resolve_biometrics_store
-from cairn_log.core.energy import FUEL_LOG_TEMPLATE, analyze_trip_energy
+from cairn_log.core.energy import FUEL_LOG_TEMPLATE, RESOLVED_ENERGY_SNAPSHOT_FILENAME, analyze_trip_energy
 from cairn_log.core.weather import analyze_trip_weather, resolve_sensor_files
 from cairn_log.core.summaries import (
     discover_day_summary_files,
@@ -276,7 +276,7 @@ def run_status(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
             ts = parse_trip_summary_file(trip_sum_path)
             sec_bits = [lbl for lbl, val in (("Intro", ts.intro), ("Outro", ts.outro)) if val]
             sec_s = f" ({' + '.join(sec_bits)})" if sec_bits else " (empty)"
-        except Exception:
+        except (OSError, ValueError):
             sec_s = " (parse error)"
         sum_parts.append(f"{trip_sum_path.name}{sec_s}")
     if day_summary_count:
@@ -335,7 +335,7 @@ def run_status(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
             art_bits.append("weather_log.md")
         if w_chart_p.is_file():
             art_bits.append("weather_chart.png")
-        w_rep = analyze_trip_weather(cfg)
+        w_rep = analyze_trip_weather(cfg, gpx_tracks=resolved_gpx_days) if resolved_gpx_days else None
         cov_s = ""
         if w_rep is not None:
             mins = min(st.sample_count for st in w_rep.trip_extremes.values())
@@ -351,8 +351,9 @@ def run_status(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
         print("  Weather      : <none> (optional)")
 
     b_store = resolve_biometrics_store(cfg)
+    b_rep = None
     if b_store is not None:
-        b_rep = analyze_trip_biometrics(cfg)
+        b_rep = analyze_trip_biometrics(cfg, gpx_tracks=resolved_gpx_days) if resolved_gpx_days else None
         b_log_p = cfg.paths.output_dir / "biometrics_log.md"
         b_chart_p = cfg.paths.output_dir / "biometrics_chart.png"
         b_arts = [n for n, p in (("biometrics_log.md", b_log_p), ("biometrics_chart.png", b_chart_p)) if p.is_file()]
@@ -375,10 +376,23 @@ def run_status(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
         print("  Biometrics   : <none> (optional)")
 
     if cfg.paths.fuel_log.is_file():
-        e_rep = analyze_trip_energy(cfg)
+        e_rep = (
+            analyze_trip_energy(cfg, gpx_tracks=resolved_gpx_days, bio_report=b_rep)
+            if resolved_gpx_days
+            else None
+        )
         e_log_p = cfg.paths.output_dir / "energy_log.md"
         e_chart_p = cfg.paths.output_dir / "energy_chart.png"
-        e_arts = [n for n, p in (("energy_log.md", e_log_p), ("energy_chart.png", e_chart_p)) if p.is_file()]
+        e_snap_p = cfg.paths.output_dir / RESOLVED_ENERGY_SNAPSHOT_FILENAME
+        e_arts = [
+            n
+            for n, p in (
+                ("energy_log.md", e_log_p),
+                ("energy_chart.png", e_chart_p),
+                (RESOLVED_ENERGY_SNAPSHOT_FILENAME, e_snap_p),
+            )
+            if p.is_file()
+        ]
         e_art_s = f" | outputs: {', '.join(e_arts)}" if e_arts else ""
         if e_rep is not None:
             print(
