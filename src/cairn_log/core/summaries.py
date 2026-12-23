@@ -32,6 +32,7 @@ from cairn_log.core.field_notes import load_field_notes
 from cairn_log.core.geo import format_duration
 from cairn_log.core.gpx_io import load_gpx_dir_resolved
 from cairn_log.core.biometrics import analyze_trip_biometrics, format_summary_input_biometrics_section
+from cairn_log.core.energy import analyze_trip_energy, format_summary_input_energy_section
 from cairn_log.core.weather import analyze_trip_weather, format_summary_input_weather_section
 from cairn_log.core.yaml_io import load_yaml_text
 
@@ -461,10 +462,16 @@ def build_summary_input_bundle(
         if weather_report is not None:
             lines.extend(["", *format_summary_input_weather_section(weather_report)])
 
+    bio_report = None
     if cfg.biometrics.enabled and cfg.biometrics.summary_injection and gpx_by_date:
         bio_report = analyze_trip_biometrics(cfg, gpx_tracks=list(gpx_by_date.values()))
         if bio_report is not None:
             lines.extend(["", *format_summary_input_biometrics_section(bio_report)])
+
+    if cfg.energy.enabled and cfg.energy.summary_injection and gpx_by_date:
+        energy_report = analyze_trip_energy(cfg, gpx_tracks=list(gpx_by_date.values()), bio_report=bio_report)
+        if energy_report is not None:
+            lines.extend(["", *format_summary_input_energy_section(energy_report)])
 
     if trip_notes_visible:
         lines.extend(["", "## Trip-Wide Field Notes", *trip_notes_visible])

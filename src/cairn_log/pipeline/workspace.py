@@ -24,6 +24,7 @@ from cairn_log.core.field_notes import FIELD_NOTES_TEMPLATE, load_field_notes
 from cairn_log.core.gpx_io import format_gpx_provenance, load_gpx_dir_resolved
 from cairn_log.core.telemetry_db import read_telemetry_db_stats
 from cairn_log.core.biometrics import analyze_trip_biometrics, resolve_biometrics_store
+from cairn_log.core.energy import FUEL_LOG_TEMPLATE, analyze_trip_energy
 from cairn_log.core.weather import analyze_trip_weather, resolve_sensor_files
 from cairn_log.core.summaries import (
     discover_day_summary_files,
@@ -74,6 +75,7 @@ def init_trip_workspace(
     sheet_title: str | None = None,
     clip_min: float | None = None,
     with_notes: bool = False,
+    with_fuel_log: bool = False,
     force: bool = False,
 ) -> Path:
     """Create a new self-contained trip directory under ``trips/<slug>/`` (or an explicit path)."""
@@ -152,6 +154,10 @@ def init_trip_workspace(
     if with_notes and (not field_notes_path.exists() or force):
         field_notes_path.write_text(FIELD_NOTES_TEMPLATE, encoding="utf-8")
 
+    fuel_log_path = trip_root / "fuel_log.yml"
+    if with_fuel_log and (not fuel_log_path.exists() or force):
+        fuel_log_path.write_text(FUEL_LOG_TEMPLATE, encoding="utf-8")
+
     print("=" * 92)
     print(f"CAIRN-LOG :: INITIALIZED TRIP WORKSPACE -> {trip_root}")
     print("=" * 92)
@@ -159,6 +165,8 @@ def init_trip_workspace(
     print(f"  sources.yml   : {sources_yml}")
     if with_notes:
         print(f"  field_notes   : {field_notes_path}")
+    if with_fuel_log:
+        print(f"  fuel_log      : {fuel_log_path}")
     print(f"  gpx/          : {trip_root / 'gpx'}")
     print(f"  descriptions/ : {trip_root / 'descriptions'}")
     print(f"  output/       : {trip_root / 'output'}")
@@ -182,6 +190,7 @@ def run_init(args: argparse.Namespace) -> int:
         sheet_title=args.sheet_title,
         clip_min=args.clip_to_photos,
         with_notes=bool(getattr(args, "with_notes", False)),
+        with_fuel_log=bool(getattr(args, "with_fuel_log", False)),
         force=args.force,
     )
     return 0
@@ -364,6 +373,23 @@ def run_status(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
             print(f"  Biometrics   : store ready ({b_store.scope}, 0 trip-window rows){b_art_s}")
     else:
         print("  Biometrics   : <none> (optional)")
+
+    if cfg.paths.fuel_log.is_file():
+        e_rep = analyze_trip_energy(cfg)
+        e_log_p = cfg.paths.output_dir / "energy_log.md"
+        e_chart_p = cfg.paths.output_dir / "energy_chart.png"
+        e_arts = [n for n, p in (("energy_log.md", e_log_p), ("energy_chart.png", e_chart_p)) if p.is_file()]
+        e_art_s = f" | outputs: {', '.join(e_arts)}" if e_arts else ""
+        if e_rep is not None:
+            print(
+                f"  Energy       : {cfg.paths.fuel_log.name} ({len(e_rep.days)} day(s) | "
+                f"pack {e_rep.pack_start_lb:.1f}->{e_rep.pack_end_lb:.1f} lb | "
+                f"TDEE {e_rep.total_tdee_kcal:,.0f} vs intake {e_rep.total_intake_kcal:,.0f} kcal){e_art_s}"
+            )
+        else:
+            print(f"  Energy       : {cfg.paths.fuel_log} (waiting for GPX tracks){e_art_s}")
+    else:
+        print("  Energy       : <none> (optional)")
 
     xlsx_p = cfg.paths.output_xlsx
     xlsx_s = f"{xlsx_p} ({_format_bytes(xlsx_p.stat().st_size)})" if xlsx_p.is_file() else "<not generated>"

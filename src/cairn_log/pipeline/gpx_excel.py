@@ -35,6 +35,7 @@ from cairn_log.config import CairnConfig, DEFAULT_CONFIG_PATH, load_config, save
 from cairn_log.core.geo import FT_PER_M, extract_date_str, format_hhmmss, haversine_m, m_to_ft, m_to_mi
 from cairn_log.core.gpx_io import format_gpx_provenance, load_gpx_dir_resolved, pretty_route_title
 from cairn_log.core.biometrics import TripBiometricsReport, analyze_trip_biometrics
+from cairn_log.core.energy import TripEnergyReport, analyze_trip_energy
 from cairn_log.core.weather import TripWeatherReport, analyze_trip_weather
 
 
@@ -897,6 +898,113 @@ def populate_biometrics_hourly_sheet(
     style_and_finalize_sheet(ws, col_formats, max_width=28)
 
 
+def populate_energy_summary_sheet(
+    ws: Worksheet,
+    report: TripEnergyReport,
+    tz_label: str = "MST",
+) -> None:
+    """Write a flat Row-1-header ``Energy_Summary`` tab (one row per trip day)."""
+    headers = [
+        "Day", "Date", "Route", "Terrain_Eta", "Distance_mi", "Gain_ft", "Loss_ft",
+        "Pack_Start_lb", "Pack_End_lb", "Pack_Max_lb", "Water_Max_L", "Food_End_lb", "Trash_End_lb",
+        "Trail_Moving_kcal", "Trail_Active_kcal", "Trail_Rest_kcal", "Camp_Active_kcal",
+        "Camp_Rest_kcal", "Sleep_kcal", "TEF_kcal", "Total_TDEE_kcal",
+        "Intake_kcal", "Carried_Intake_kcal", "Off_Pack_Intake_kcal",
+        "Net_Balance_kcal", "Cumulative_Balance_kcal",
+        "Carbs_g", "Fat_g", "Protein_g", "Sodium_mg", "Caffeine_mg", "Trail_Carbs_g_hr",
+    ]
+    col_formats: list[str | None] = [
+        "0", None, None, "0.00", "0.00", "#,##0", "#,##0",
+        "0.0", "0.0", "0.0", "0.0", "0.00", "0.00",
+        "#,##0", "#,##0", "#,##0", "#,##0",
+        "#,##0", "#,##0", "#,##0", "#,##0",
+        "#,##0", "#,##0", "#,##0",
+        "+#,##0;-#,##0;0", "+#,##0;-#,##0;0",
+        "#,##0", "#,##0", "#,##0", "#,##0", "#,##0", "0.0",
+    ]
+    if report.has_cgm:
+        headers.extend(["CGM_Trail_Avg_mg_dL", "CGM_Trail_Min_mg_dL", "CGM_Day_Avg_mg_dL"])
+        col_formats.extend(["0.0", "0", "0.0"])
+    if report.has_hr:
+        headers.append("HR_Keytel_Trail_kcal")
+        col_formats.append("#,##0")
+    ws.append(headers)
+
+    for d in report.days:
+        row: list[Any] = [
+            d.day_num, d.date_str, d.route_title, round(d.terrain_factor, 2),
+            round(d.distance_mi, 2), round(d.ascent_ft, 0), round(d.descent_ft, 0),
+            round(d.pack_start_lb, 1), round(d.pack_end_lb, 1), round(d.pack_max_lb, 1),
+            round(d.water_max_l, 2), round(d.food_end_lb, 2), round(d.trash_end_lb, 2),
+            round(d.trail_moving_kcal, 0), round(d.trail_active_kcal, 0), round(d.trail_rest_kcal, 0),
+            round(d.camp_active_kcal, 0), round(d.camp_rest_kcal, 0), round(d.sleep_kcal, 0),
+            round(d.tef_kcal, 0), round(d.total_tdee_kcal, 0),
+            round(d.intake_kcal, 0), round(d.carried_intake_kcal, 0), round(d.off_pack_intake_kcal, 0),
+            round(d.net_balance_kcal, 0), round(d.cumulative_balance_kcal, 0),
+            round(d.carbs_g, 1), round(d.fat_g, 1), round(d.protein_g, 1),
+            round(d.sodium_mg, 0), round(d.caffeine_mg, 0),
+            round(d.trail_carbs_g_per_hr, 1) if d.trail_carbs_g_per_hr is not None else None,
+        ]
+        if report.has_cgm:
+            row.extend([
+                round(d.cgm_trail_mean_mg_dl, 1) if d.cgm_trail_mean_mg_dl is not None else None,
+                round(d.cgm_trail_min_mg_dl, 0) if d.cgm_trail_min_mg_dl is not None else None,
+                round(d.cgm_day_mean_mg_dl, 1) if d.cgm_day_mean_mg_dl is not None else None,
+            ])
+        if report.has_hr:
+            row.append(round(d.hr_est_trail_kcal, 0) if d.hr_est_trail_kcal is not None else None)
+        ws.append(row)
+
+    style_and_finalize_sheet(ws, col_formats, max_width=28)
+
+
+def populate_energy_hourly_sheet(
+    ws: Worksheet,
+    report: TripEnergyReport,
+    tz_label: str = "MST",
+) -> None:
+    """Write an optional flat ``Energy_Hourly`` tab covering all trail, camp, and sleep hours."""
+    tz_suf = _header_tz_suffix(tz_label)
+    headers = [
+        f"Hour_{tz_suf}", "Phase", "Pack_Weight_lb", "Water_L", "Food_Rem_lb", "Trash_lb",
+        "Trail_LCDA_kcal", "Trail_Rest_kcal", "Camp_Active_kcal", "Camp_Rest_kcal",
+        "Sleep_kcal", "TEF_kcal", "Total_Burn_kcal", "Intake_kcal", "Carbs_g",
+        "Net_kcal", "Cumulative_Net_kcal",
+    ]
+    col_formats: list[str | None] = [
+        None, None, "0.0", "0.00", "0.00", "0.00",
+        "0.0", "0.0", "0.0", "0.0",
+        "0.0", "0.0", "0.0", "0.0", "0.0",
+        "+0.0;-0.0;0.0", "+#,##0;-#,##0;0",
+    ]
+    if report.has_cgm:
+        headers.append("CGM_Avg_mg_dL")
+        col_formats.append("0.0")
+    if report.has_hr:
+        headers.append("HR_Avg_bpm")
+        col_formats.append("0.0")
+    ws.append(headers)
+
+    for hr in report.hourly_rows:
+        vals: list[Any] = [
+            hr.hour_local.strftime("%Y-%m-%d %H:%M"), hr.phase,
+            round(hr.pack_weight_lb, 2), round(hr.water_l, 2),
+            round(hr.food_rem_lb, 2), round(hr.trash_lb, 2),
+            round(hr.trail_lcda_kcal, 1), round(hr.trail_rest_kcal, 1),
+            round(hr.camp_active_kcal, 1), round(hr.camp_rest_kcal, 1),
+            round(hr.sleep_kcal, 1), round(hr.tef_kcal, 1),
+            round(hr.total_burn_kcal, 1), round(hr.intake_kcal, 1), round(hr.carbs_g, 1),
+            round(hr.net_kcal, 1), round(hr.cumulative_net_kcal, 0),
+        ]
+        if report.has_cgm:
+            vals.append(round(hr.cgm_avg_mg_dl, 1) if hr.cgm_avg_mg_dl is not None else None)
+        if report.has_hr:
+            vals.append(round(hr.hr_avg_bpm, 1) if hr.hr_avg_bpm is not None else None)
+        ws.append(vals)
+
+    style_and_finalize_sheet(ws, col_formats, max_width=26)
+
+
 def _enrich_resolved_gpx_for_excel(resolved: dict, cfg: CairnConfig) -> dict:
     """Enrich a multi-source spliced GPX track from ``load_gpx_dir_resolved`` for Excel export."""
     local_tz = cfg.trip.tz
@@ -1051,6 +1159,8 @@ def convert_gpx_dir_to_excel(
     include_weather_hourly: bool | None = None,
     include_biometrics: bool = True,
     include_biometrics_hourly: bool | None = None,
+    include_energy: bool = True,
+    include_energy_hourly: bool | None = None,
     cfg: CairnConfig | None = None,
 ) -> Path:
     """Convert all ``.gpx`` files in ``gpx_dir`` into one multi-sheet Excel workbook.
@@ -1123,6 +1233,21 @@ def convert_gpx_dir_to_excel(
             if do_b_hourly:
                 used_sheet_names.add("biometrics_hourly")
 
+    energy_report: TripEnergyReport | None = None
+    do_e_summary = include_energy and cfg.energy.enabled and cfg.energy.excel_summary
+    do_e_hourly = include_energy and cfg.energy.enabled and (
+        cfg.energy.excel_hourly if include_energy_hourly is None else include_energy_hourly
+    )
+    if do_e_summary or do_e_hourly:
+        energy_report = analyze_trip_energy(
+            cfg, gpx_tracks=tracks, bio_report=bio_report, weather_report=weather_report
+        )
+        if energy_report is not None:
+            if do_e_summary:
+                used_sheet_names.add("energy_summary")
+            if do_e_hourly:
+                used_sheet_names.add("energy_hourly")
+
     # Assign Excel-safe, unique worksheet names up front
     tracks_with_names: list[tuple[str, dict]] = []
     for idx, trk in enumerate(tracks, start=1):
@@ -1162,6 +1287,14 @@ def convert_gpx_dir_to_excel(
         ws_bh = wb.create_sheet(title="Biometrics_Hourly")
         populate_biometrics_hourly_sheet(ws_bh, bio_report, tz_label=tz_lbl)
 
+    # 6. Optional Energy_Summary & Energy_Hourly tabs
+    if energy_report is not None and do_e_summary:
+        ws_es = wb.create_sheet(title="Energy_Summary")
+        populate_energy_summary_sheet(ws_es, energy_report, tz_label=tz_lbl)
+    if energy_report is not None and do_e_hourly:
+        ws_eh = wb.create_sheet(title="Energy_Hourly")
+        populate_energy_hourly_sheet(ws_eh, energy_report, tz_label=tz_lbl)
+
     output_xlsx.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output_xlsx)
 
@@ -1188,6 +1321,10 @@ def convert_gpx_dir_to_excel(
         print(f"  [TAB] Biometrics_Summary ({len(bio_report.days)} day(s), {bio_report.total_trip_steps:,} steps)")
     if bio_report is not None and do_b_hourly:
         print(f"  [TAB] Biometrics_Hourly ({len(bio_report.hourly_rows)} hourly row(s))")
+    if energy_report is not None and do_e_summary:
+        print(f"  [TAB] Energy_Summary ({len(energy_report.days)} day(s), TDEE {energy_report.total_tdee_kcal:,.0f} kcal)")
+    if energy_report is not None and do_e_hourly:
+        print(f"  [TAB] Energy_Hourly ({len(energy_report.hourly_rows)} hourly row(s))")
     print(f"\nSaved Excel workbook -> {output_xlsx.resolve()}")
     return output_xlsx
 
@@ -1449,6 +1586,8 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--weather-hourly", action="store_true", help="Also add a Weather_Hourly tab (~1 row/hr across the trip).")
     parser.add_argument("--no-biometrics", action="store_true", help="Omit Biometrics_Summary / Biometrics_Hourly tabs.")
     parser.add_argument("--biometrics-hourly", action="store_true", help="Also add a Biometrics_Hourly tab (~1 row/hr across the trip).")
+    parser.add_argument("--no-energy", action="store_true", help="Omit Energy_Summary / Energy_Hourly tabs.")
+    parser.add_argument("--energy-hourly", action="store_true", help="Also add an Energy_Hourly tab (~1 row/hr across the trip).")
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--local-only", action="store_true", help="Build local Excel workbook only (skip Google Drive upload).")
     mode_group.add_argument("--upload-only", action="store_true", help="Skip rebuilding from GPX and upload existing .xlsx.")
@@ -1488,6 +1627,10 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
             cfg = replace(cfg, biometrics=replace(cfg.biometrics, excel_summary=False, excel_hourly=False))
         elif getattr(args, "biometrics_hourly", False):
             cfg = replace(cfg, biometrics=replace(cfg.biometrics, excel_hourly=True))
+        if getattr(args, "no_energy", False):
+            cfg = replace(cfg, energy=replace(cfg.energy, excel_summary=False, excel_hourly=False))
+        elif getattr(args, "energy_hourly", False):
+            cfg = replace(cfg, energy=replace(cfg.energy, excel_hourly=True))
         xlsx_path = convert_gpx_dir_to_excel(
             gpx_dir=gpx_dir,
             output_xlsx=xlsx_path,
@@ -1496,6 +1639,8 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
             include_weather_hourly=True if getattr(args, "weather_hourly", False) else None,
             include_biometrics=not getattr(args, "no_biometrics", False),
             include_biometrics_hourly=True if getattr(args, "biometrics_hourly", False) else None,
+            include_energy=not getattr(args, "no_energy", False),
+            include_energy_hourly=True if getattr(args, "energy_hourly", False) else None,
             cfg=cfg,
         )
         snap = save_resolved_config(cfg, command_name="excel")

@@ -52,6 +52,11 @@ from cairn_log.core.biometrics import (
     analyze_trip_biometrics,
     format_manifest_biometrics_section,
 )
+from cairn_log.core.energy import (
+    TripEnergyReport,
+    analyze_trip_energy,
+    format_manifest_energy_section,
+)
 from cairn_log.core.weather import (
     TripWeatherReport,
     analyze_trip_weather,
@@ -619,6 +624,7 @@ def write_day_manifest(
     notes_plan: DayFieldNotesPlan | None = None,
     weather_report: TripWeatherReport | None = None,
     biometrics_report: TripBiometricsReport | None = None,
+    energy_report: TripEnergyReport | None = None,
 ) -> None:
     """Write ``manifest.md`` summarizing the day and every story unit for LLM review."""
     tz_lbl = cfg.trip.tz_label
@@ -695,6 +701,14 @@ def write_day_manifest(
         )
         if b_lines:
             lines.extend(["", *b_lines])
+
+    energy_unit_cues: dict[str, list[str]] = {}
+    if energy_report is not None and cfg.energy.manifest_injection:
+        e_lines, energy_unit_cues = format_manifest_energy_section(
+            energy_report, day_num=day_num, date_str=date_str, units=unit_summaries
+        )
+        if e_lines:
+            lines.extend(["", *e_lines])
 
     if notes_plan is not None and (notes_plan.trip_notes or notes_plan.day_notes):
         lines.extend(["", "## Field Notes"])
@@ -805,6 +819,8 @@ def write_day_manifest(
             lines.append(f"- **Weather Cue:** {w_cue}")
         for b_cue in bio_unit_cues.get(u["unit_id"], []):
             lines.append(f"- **Biometrics Cue:** {b_cue}")
+        for e_cue in energy_unit_cues.get(u["unit_id"], []):
+            lines.append(f"- **Energy Cue:** {e_cue}")
 
         u_notes = notes_plan.unit_notes.get(u["unit_id"], []) if notes_plan is not None else []
         if u_notes:
@@ -892,6 +908,20 @@ def build_trip_plan(cfg: CairnConfig | None = None) -> tuple[list[dict], list[di
             print(
                 f"Biometrics   : {biometrics_report.total_trip_steps:,} steps "
                 f"({biometrics_report.store.scope} | {', '.join(biometrics_report.sources_used)})"
+            )
+
+    energy_report: TripEnergyReport | None = None
+    if cfg.energy.enabled and cfg.energy.manifest_injection and gpx_by_date:
+        energy_report = analyze_trip_energy(
+            cfg,
+            gpx_tracks=list(gpx_by_date.values()),
+            bio_report=biometrics_report,
+            weather_report=weather_report,
+        )
+        if energy_report is not None:
+            print(
+                f"Energy       : pack {energy_report.pack_start_lb:.1f}->{energy_report.pack_end_lb:.1f} lb | "
+                f"TDEE {energy_report.total_tdee_kcal:,.0f} vs intake {energy_report.total_intake_kcal:,.0f} kcal"
             )
 
     # 2. Discover media via unified photo_sources (data/photos/sources.yml or local folder)
@@ -996,6 +1026,7 @@ def build_trip_plan(cfg: CairnConfig | None = None) -> tuple[list[dict], list[di
                 "field_notes_doc": field_notes_doc,
                 "weather_report": weather_report,
                 "biometrics_report": biometrics_report,
+                "energy_report": energy_report,
             }
         )
 
@@ -1138,6 +1169,7 @@ def export_day(
         notes_plan=notes_plan,
         weather_report=day_plan.get("weather_report"),
         biometrics_report=day_plan.get("biometrics_report"),
+        energy_report=day_plan.get("energy_report"),
     )
     print(f"  [OK] manifest written -> {manifest_path}")
 
@@ -1167,6 +1199,11 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Skip injecting biometrics & step telemetry into manifest.md.",
     )
+    parser.add_argument(
+        "--no-energy",
+        action="store_true",
+        help="Skip injecting Looney LCDA energy & pack-weight telemetry into manifest.md.",
+    )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1189,6 +1226,8 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
         cfg = replace(cfg, weather=replace(cfg.weather, manifest_injection=False))
     if getattr(args, "no_biometrics", False):
         cfg = replace(cfg, biometrics=replace(cfg.biometrics, manifest_injection=False))
+    if getattr(args, "no_energy", False):
+        cfg = replace(cfg, energy=replace(cfg.energy, manifest_injection=False))
     do_sheets = cfg.contact_sheet.enabled if args.sheets is None else args.sheets
 
     print("=" * 92)

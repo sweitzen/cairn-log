@@ -20,6 +20,7 @@ from cairn_log.core.summaries import build_summary_input_bundle, bundle_summary_
 from cairn_log.pipeline import (
     alignment,
     biometrics_log,
+    energy_log,
     gpx_excel,
     maps,
     story_units,
@@ -100,6 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  4. cairn excel                 Convert GPX tracks to Excel & optional Google Sheet\n"
             "     cairn weather               (Optional) Ingest Govee ZIPs into SQLite & analyze microclimate\n"
             "     cairn biometrics            (Optional) Ingest Google Fit, LibreView CGM & Fenix biometrics\n"
+            "     cairn energy --chart        (Optional) Looney LCDA burn, pack-weight decay & calorie balance\n"
             "  5. cairn units --all           Partition into story units, manifest.md & contact sheets\n"
             "  6. cairn sync-splits           (Optional) Lock manual output/ folder splits into trip.yml\n"
             "  7. cairn tag --all --verify    Validate descriptions & embed ExifTool metadata\n"
@@ -122,6 +124,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--sheet-title", type=str, default=None, help="Optional default Google Sheet title.")
     p_init.add_argument("--clip-to-photos", type=float, default=None, metavar="MIN", help="Optional default Timeline clip padding (minutes).")
     p_init.add_argument("--with-notes", action="store_true", help="Also create a starter field_notes.md template inside the trip folder.")
+    p_init.add_argument("--with-fuel-log", action="store_true", help="Also create a starter fuel_log.yml template inside the trip folder.")
     p_init.add_argument("--force", action="store_true", help="Write missing template files inside an existing directory.")
     p_init.set_defaults(handler=workspace.run_init)
 
@@ -171,6 +174,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     biometrics_log.add_cli_arguments(p_bio)
     p_bio.set_defaults(handler=biometrics_log.run)
+
+    p_energy = sub.add_parser(
+        "energy",
+        parents=[global_parent],
+        help="Analyze Looney LCDA calorie burn, pack-weight burndown, macros & CGM alignment from fuel_log.yml.",
+    )
+    energy_log.add_cli_arguments(p_energy)
+    p_energy.set_defaults(handler=energy_log.run)
 
     p_units = sub.add_parser(
         "units",

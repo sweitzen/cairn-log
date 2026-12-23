@@ -59,6 +59,8 @@ paths:
   # and `trips/<slug>/biometrics/` (via `--archive-slice`) for standalone NAS use.
   shared_timeline_json: "shared/Timeline.json"
   shared_timezone_windows: "shared/timezone_windows.yml"
+  shared_athlete_profile: "shared/athlete_profile.yml"
+  shared_food_catalog: "shared/food_catalog.yml"
   shared_weather_dir: "shared"
   shared_biometrics_dir: "shared"
   telemetry_db: "shared/telemetry.sqlite"
@@ -69,6 +71,7 @@ paths:
   descriptions_dir: "data/descriptions"
   waypoints_csv: "data/waypoints.csv"
   field_notes: "data/field_notes.md"     # Optional trail notes log (trip workspace uses trips/<slug>/field_notes.md)
+  fuel_log: "data/fuel_log.yml"          # Optional trip fuel/pack-weight log (trips/<slug>/fuel_log.yml)
   weather_dir: "data/weather"            # Optional trip-local weather slice (takes precedence over telemetry.sqlite)
   biometrics_dir: "data/biometrics"      # Optional trip-local biometrics slice (takes precedence over telemetry.sqlite)
   timeline_json: null
@@ -383,3 +386,28 @@ biometrics:
   summary_injection: true                # Inject compact biometrics/CGM table into trip_summary_input.md
   excel_summary: true                    # Add `Biometrics_Summary` tab to gpx_tracks.xlsx
   excel_hourly: false                    # Optional `Biometrics_Hourly` tab (or `cairn excel --biometrics-hourly`)
+
+
+# -----------------------------------------------------------------------------
+# Energy, Fueling & Pack-Weight Modeling (`cairn energy`, `units`, `excel`, `bundle`)
+# -----------------------------------------------------------------------------
+energy:
+  enabled: true
+  default_terrain_factor: 1.20           # Default LCDA eta (1.0=paved, 1.1=dirt, 1.2=rocky trail, 1.5=sand)
+  standing_cost_w_per_kg: 0.21           # Unified Looney LCDA (2024) net standing cost (W/kg)
+  sleep_bmr_multiplier: 0.95             # Overnight sleep metabolic multiplier vs. BMR
+  camp_rest_bmr_multiplier: 1.05         # Seated/waking camp rest multiplier vs. BMR
+  vehicle_bmr_multiplier: 1.10           # Vehicle transit multiplier vs. BMR
+  include_tef: true                      # Include ~10% Thermic Effect of Food in daily TDEE
+  tef_fraction: 0.10                     # Fraction of daily caloric intake added as TEF
+  default_sleep_window: ["21:30", "06:00"]  # Fallback sleep window when no bio_sleep segments exist
+  default_drink_l_per_hr_trail: 0.45     # Default trail drinking rate (L/hr) between water refills
+  default_drink_l_per_hr_camp: 0.15      # Default awake camp drinking rate (L/hr)
+  grade_clamp_pct: [-40.0, 45.0]         # Validated Looney LCDA percent-grade bounds
+  max_walk_speed_mps: 2.2                # Upper walking speed clamp (m/s) before vehicle cutoff
+
+  # Downstream pipeline integration toggles (silently no-op when no fuel_log.yml exists)
+  manifest_injection: true               # Inject `## Energy & Pack Weight` into each day's manifest.md
+  summary_injection: true                # Inject compact energy table into trip_summary_input.md
+  excel_summary: true                    # Add `Energy_Summary` tab to gpx_tracks.xlsx
+  excel_hourly: false                    # Optional `Energy_Hourly` tab (or pass `cairn excel --energy-hourly`)

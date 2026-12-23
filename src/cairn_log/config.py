@@ -50,6 +50,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "trips_dir": "trips",
         "shared_timeline_json": "shared/Timeline.json",
         "shared_timezone_windows": "shared/timezone_windows.yml",
+        "shared_athlete_profile": "shared/athlete_profile.yml",
+        "shared_food_catalog": "shared/food_catalog.yml",
         "shared_weather_dir": "shared",
         "shared_biometrics_dir": "shared",
         "telemetry_db": "shared/telemetry.sqlite",
@@ -58,6 +60,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "descriptions_dir": "data/descriptions",
         "waypoints_csv": "data/waypoints.csv",
         "field_notes": "data/field_notes.md",
+        "fuel_log": "data/fuel_log.yml",
         "weather_dir": "data/weather",
         "biometrics_dir": "data/biometrics",
         "timeline_json": None,
@@ -270,6 +273,25 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "excel_summary": True,
         "excel_hourly": False,
     },
+    "energy": {
+        "enabled": True,
+        "default_terrain_factor": 1.20,
+        "standing_cost_w_per_kg": 0.21,
+        "sleep_bmr_multiplier": 0.95,
+        "camp_rest_bmr_multiplier": 1.05,
+        "vehicle_bmr_multiplier": 1.10,
+        "include_tef": True,
+        "tef_fraction": 0.10,
+        "default_sleep_window": ["21:30", "06:00"],
+        "default_drink_l_per_hr_trail": 0.45,
+        "default_drink_l_per_hr_camp": 0.15,
+        "grade_clamp_pct": [-40.0, 45.0],
+        "max_walk_speed_mps": 2.2,
+        "manifest_injection": True,
+        "summary_injection": True,
+        "excel_summary": True,
+        "excel_hourly": False,
+    },
 }
 
 FIXED_OFFSET_RE = re.compile(r"^(?:UTC)?\s*([+-]?)(\d{1,2})(?::(\d{2}))?$", re.IGNORECASE)
@@ -305,6 +327,8 @@ class PathsConfig:
     trips_dir: Path
     shared_timeline_json: Path | None
     shared_timezone_windows: Path
+    shared_athlete_profile: Path
+    shared_food_catalog: Path
     shared_weather_dir: Path
     shared_biometrics_dir: Path
     telemetry_db: Path
@@ -313,6 +337,7 @@ class PathsConfig:
     descriptions_dir: Path
     waypoints_csv: Path
     field_notes: Path
+    fuel_log: Path
     weather_dir: Path
     biometrics_dir: Path
     timeline_json: Path | None
@@ -595,6 +620,29 @@ class BiometricsConfig:
 
 
 @dataclass(frozen=True)
+class EnergyConfig:
+    """Looney LCDA metabolic burn, pack-weight, TEF, and downstream integration settings."""
+
+    enabled: bool
+    default_terrain_factor: float
+    standing_cost_w_per_kg: float
+    sleep_bmr_multiplier: float
+    camp_rest_bmr_multiplier: float
+    vehicle_bmr_multiplier: float
+    include_tef: bool
+    tef_fraction: float
+    default_sleep_window: tuple[str, str]
+    default_drink_l_per_hr_trail: float
+    default_drink_l_per_hr_camp: float
+    grade_clamp_pct: tuple[float, float]
+    max_walk_speed_mps: float
+    manifest_injection: bool
+    summary_injection: bool
+    excel_summary: bool
+    excel_hourly: bool
+
+
+@dataclass(frozen=True)
 class CairnConfig:
     """Complete, validated ``cairn-log`` configuration object."""
 
@@ -618,6 +666,7 @@ class CairnConfig:
     telemetry_db: TelemetryDbConfig
     weather: WeatherConfig
     biometrics: BiometricsConfig
+    energy: EnergyConfig
 
 
 def format_utc_offset(dt_or_delta: datetime | timedelta | None) -> str:
@@ -941,6 +990,8 @@ def config_to_serializable_dict(cfg: CairnConfig) -> dict[str, Any]:
             "trips_dir": _p(cfg.paths.trips_dir),
             "shared_timeline_json": _p(cfg.paths.shared_timeline_json),
             "shared_timezone_windows": _p(cfg.paths.shared_timezone_windows),
+            "shared_athlete_profile": _p(cfg.paths.shared_athlete_profile),
+            "shared_food_catalog": _p(cfg.paths.shared_food_catalog),
             "shared_weather_dir": _p(cfg.paths.shared_weather_dir),
             "shared_biometrics_dir": _p(cfg.paths.shared_biometrics_dir),
             "telemetry_db": _p(cfg.paths.telemetry_db),
@@ -949,6 +1000,7 @@ def config_to_serializable_dict(cfg: CairnConfig) -> dict[str, Any]:
             "descriptions_dir": _p(cfg.paths.descriptions_dir),
             "waypoints_csv": _p(cfg.paths.waypoints_csv),
             "field_notes": _p(cfg.paths.field_notes),
+            "fuel_log": _p(cfg.paths.fuel_log),
             "weather_dir": _p(cfg.paths.weather_dir),
             "biometrics_dir": _p(cfg.paths.biometrics_dir),
             "timeline_json": _p(cfg.paths.timeline_json),
@@ -1158,6 +1210,25 @@ def config_to_serializable_dict(cfg: CairnConfig) -> dict[str, Any]:
             "excel_summary": cfg.biometrics.excel_summary,
             "excel_hourly": cfg.biometrics.excel_hourly,
         },
+        "energy": {
+            "enabled": cfg.energy.enabled,
+            "default_terrain_factor": cfg.energy.default_terrain_factor,
+            "standing_cost_w_per_kg": cfg.energy.standing_cost_w_per_kg,
+            "sleep_bmr_multiplier": cfg.energy.sleep_bmr_multiplier,
+            "camp_rest_bmr_multiplier": cfg.energy.camp_rest_bmr_multiplier,
+            "vehicle_bmr_multiplier": cfg.energy.vehicle_bmr_multiplier,
+            "include_tef": cfg.energy.include_tef,
+            "tef_fraction": cfg.energy.tef_fraction,
+            "default_sleep_window": list(cfg.energy.default_sleep_window),
+            "default_drink_l_per_hr_trail": cfg.energy.default_drink_l_per_hr_trail,
+            "default_drink_l_per_hr_camp": cfg.energy.default_drink_l_per_hr_camp,
+            "grade_clamp_pct": list(cfg.energy.grade_clamp_pct),
+            "max_walk_speed_mps": cfg.energy.max_walk_speed_mps,
+            "manifest_injection": cfg.energy.manifest_injection,
+            "summary_injection": cfg.energy.summary_injection,
+            "excel_summary": cfg.energy.excel_summary,
+            "excel_hourly": cfg.energy.excel_hourly,
+        },
     }
 
 
@@ -1218,6 +1289,8 @@ def _parse_paths_config(
     trip_path_overrides = trip_overrides.get("paths") if isinstance(trip_overrides.get("paths"), dict) else {}
     shared_tl_path = _optional_path(p_sec.get("shared_timeline_json"))
     shared_tz_win_path = Path(str(p_sec.get("shared_timezone_windows") or "shared/timezone_windows.yml"))
+    shared_athlete_path = Path(str(p_sec.get("shared_athlete_profile") or "shared/athlete_profile.yml"))
+    shared_food_cat_path = Path(str(p_sec.get("shared_food_catalog") or "shared/food_catalog.yml"))
     shared_weather_dir = Path(str(p_sec.get("shared_weather_dir") or "shared"))
     shared_biometrics_dir = Path(str(p_sec.get("shared_biometrics_dir") or "shared"))
     telemetry_db_path = Path(str(p_sec.get("telemetry_db") or "shared/telemetry.sqlite"))
@@ -1235,6 +1308,9 @@ def _parse_paths_config(
         )
         field_notes = _resolve_trip_relative_path(
             trip_path_overrides.get("field_notes"), trip_root, trip_root / "field_notes.md"
+        )
+        fuel_log = _resolve_trip_relative_path(
+            trip_path_overrides.get("fuel_log"), trip_root, trip_root / "fuel_log.yml"
         )
         weather_dir = _resolve_trip_relative_path(
             trip_path_overrides.get("weather_dir"), trip_root, trip_root / "weather"
@@ -1260,6 +1336,7 @@ def _parse_paths_config(
         descriptions_dir = Path(str(p_sec["descriptions_dir"]))
         waypoints_csv = Path(str(p_sec["waypoints_csv"]))
         field_notes = Path(str(p_sec["field_notes"]))
+        fuel_log = Path(str(p_sec.get("fuel_log") or "data/fuel_log.yml"))
         weather_dir = Path(str(p_sec.get("weather_dir") or "data/weather"))
         biometrics_dir = Path(str(p_sec.get("biometrics_dir") or "data/biometrics"))
         output_dir = Path(str(p_sec["output_dir"]))
@@ -1272,6 +1349,8 @@ def _parse_paths_config(
         trips_dir=trips_dir,
         shared_timeline_json=shared_tl_path,
         shared_timezone_windows=shared_tz_win_path,
+        shared_athlete_profile=shared_athlete_path,
+        shared_food_catalog=shared_food_cat_path,
         shared_weather_dir=shared_weather_dir,
         shared_biometrics_dir=shared_biometrics_dir,
         telemetry_db=telemetry_db_path,
@@ -1280,6 +1359,7 @@ def _parse_paths_config(
         descriptions_dir=descriptions_dir,
         waypoints_csv=waypoints_csv,
         field_notes=field_notes,
+        fuel_log=fuel_log,
         weather_dir=weather_dir,
         biometrics_dir=biometrics_dir,
         timeline_json=timeline_json,
@@ -1740,6 +1820,39 @@ def _parse_biometrics_config(b_sec: dict[str, Any]) -> BiometricsConfig:
     return biometrics_cfg
 
 
+def _parse_energy_config(e_sec: dict[str, Any]) -> EnergyConfig:
+    """Parse Looney LCDA metabolic burn, TEF, hydration, and integration settings."""
+    raw_sleep = e_sec.get("default_sleep_window")
+    if isinstance(raw_sleep, (list, tuple)) and len(raw_sleep) == 2:
+        sleep_win = (str(raw_sleep[0]).strip(), str(raw_sleep[1]).strip())
+    else:
+        sleep_win = ("21:30", "06:00")
+    raw_gc = e_sec.get("grade_clamp_pct")
+    if isinstance(raw_gc, (list, tuple)) and len(raw_gc) == 2:
+        grade_clamp = (float(raw_gc[0]), float(raw_gc[1]))
+    else:
+        grade_clamp = (-40.0, 45.0)
+    return EnergyConfig(
+        enabled=bool(e_sec.get("enabled", True)),
+        default_terrain_factor=max(0.5, float(e_sec.get("default_terrain_factor", 1.20))),
+        standing_cost_w_per_kg=max(0.0, float(e_sec.get("standing_cost_w_per_kg", 0.21))),
+        sleep_bmr_multiplier=max(0.5, float(e_sec.get("sleep_bmr_multiplier", 0.95))),
+        camp_rest_bmr_multiplier=max(0.5, float(e_sec.get("camp_rest_bmr_multiplier", 1.05))),
+        vehicle_bmr_multiplier=max(0.5, float(e_sec.get("vehicle_bmr_multiplier", 1.10))),
+        include_tef=bool(e_sec.get("include_tef", True)),
+        tef_fraction=max(0.0, min(0.30, float(e_sec.get("tef_fraction", 0.10)))),
+        default_sleep_window=sleep_win,
+        default_drink_l_per_hr_trail=max(0.0, float(e_sec.get("default_drink_l_per_hr_trail", 0.45))),
+        default_drink_l_per_hr_camp=max(0.0, float(e_sec.get("default_drink_l_per_hr_camp", 0.15))),
+        grade_clamp_pct=grade_clamp,
+        max_walk_speed_mps=max(0.5, float(e_sec.get("max_walk_speed_mps", 2.2))),
+        manifest_injection=bool(e_sec.get("manifest_injection", True)),
+        summary_injection=bool(e_sec.get("summary_injection", True)),
+        excel_summary=bool(e_sec.get("excel_summary", True)),
+        excel_hourly=bool(e_sec.get("excel_hourly", False)),
+    )
+
+
 def load_config(
     config_path: Path | str | None = None,
     trip: str | Path | None = None,
@@ -1808,6 +1921,8 @@ def load_config(
     weather_cfg = _parse_weather_config(merged["weather"])
     b_sec = merged.get("biometrics") if isinstance(merged.get("biometrics"), dict) else {}
     biometrics_cfg = _parse_biometrics_config(b_sec)
+    e_sec = merged.get("energy") if isinstance(merged.get("energy"), dict) else {}
+    energy_cfg = _parse_energy_config(e_sec)
 
     return CairnConfig(
         source_path=resolved_global,
@@ -1830,4 +1945,5 @@ def load_config(
         telemetry_db=telemetry_db_cfg,
         weather=weather_cfg,
         biometrics=biometrics_cfg,
+        energy=energy_cfg,
     )
