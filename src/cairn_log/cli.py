@@ -22,6 +22,7 @@ from cairn_log.pipeline import (
     biometrics_log,
     energy_log,
     gpx_excel,
+    journal,
     maps,
     story_units,
     synthesize_gpx,
@@ -105,7 +106,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  5. cairn units --all           Partition into story units, manifest.md & contact sheets\n"
             "  6. cairn sync-splits           (Optional) Lock manual output/ folder splits into trip.yml\n"
             "  7. cairn tag --all --verify    Validate descriptions & embed ExifTool metadata\n"
-            "  8. cairn maps --all --gpx      Render topo map cards & export onX Backcountry GPX"
+            "  8. cairn maps --all --gpx      Render topo map cards & export onX Backcountry GPX\n"
+            "  9. cairn journal --all         Compile interactive static HTML & Leaflet 2D trip journal"
         ),
     )
     parser.add_argument("--version", action="version", version=f"cairn-log {__version__}")
@@ -269,6 +271,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     maps.add_cli_arguments(p_maps)
     p_maps.set_defaults(handler=maps.run)
+
+    p_journal = sub.add_parser(
+        "journal",
+        parents=[global_parent],
+        help="Compile an interactive static HTML & Leaflet 2D trip journal under output/_journal/.",
+    )
+    journal.add_cli_arguments(p_journal)
+    p_journal.set_defaults(handler=journal.run)
 
     p_cache = sub.add_parser(
         "clean-cache",

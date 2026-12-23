@@ -141,6 +141,7 @@ cairn-log/
 | **`unbundle`** | Split edited `DayXX_all.md` or `trip_summaries.md` (`--summaries`) back into `descriptions/` | `python cairn.py unbundle --dry-run` / `python cairn.py unbundle --summaries` |
 | **`tag`** | Validate descriptions & embed UTF-8 EXIF/IPTC/XMP/QuickTime tags (`--unit`, `--strict`, `--verify`, `--copy-review`, `--no-copy-review`, `--tag-overview-maps`, `--overview-maps-only`) | `python cairn.py tag --all --verify` / `python cairn.py tag --overview-maps-only --verify` |
 | **`maps`** | Render topo map cards (`--basemap`, `--contours`, `--unit`, `--maps-only`, `--gpx-only`, `--no-sync-output`, `--offline`) & export annotated onX GPX (`--gpx`, `--combine-gpx`, `--archive-gpx`) | `python cairn.py maps --all --gpx --combine-gpx` / `python cairn.py maps --day 1 --offline` |
+| **`journal`** | Build a self-contained static HTML, WebP & Leaflet 2D trip journal (`--all`, `--day`, `--out`, `--title`, `--media-mode web\|link-local`, `--transcode-video`, `--include-notes`, `--include-private-notes`, `--include-biometrics`, `--include-energy`, `--no-weather`, `--force`, `--open`, `--dry-run`) | `python cairn.py journal --all` / `python cairn.py journal --all --media-mode link-local --open` |
 | **`clean-cache`** | Report or wipe disposable `.cache/` map tiles & OpenRouteService routes | `python cairn.py clean-cache` / `python cairn.py clean-cache --yes` |
 
 ---
@@ -173,7 +174,9 @@ src/cairn_log/
 │   ├── biometrics.py       # Biometrics & CGM engine: priority resolution, pro-rating, GPX stride/rest/vehicle/CGM
 │   ├── energy.py           # Looney LCDA metabolic model, pack-weight state machine, macros & CGM/HR/Garmin cross-checks
 │   ├── energy_scenarios.py # Non-destructive `scenarios:` overlays (`extends:`), `--compare` & 1-D `--sweep` engine
-│   └── summaries.py        # DayXX_summary.md & trip_summary.md parser + compact --for-summary bundler
+│   ├── summaries.py        # DayXX_summary.md & trip_summary.md parser + compact --for-summary bundler
+│   └── journal.py          # Static HTML trip journal data assembler, 3-tier bearings & JS payload serializer
+├── assets/journal/         # Self-contained SPA shell, styles & local Leaflet 2D slippy map engine
 ├── terrain/                # Shared geospatial web services & disk caches
 │   ├── tiles.py            # Basemap presets (Esri.TopoHybrid, USGS.Hybrid, USTopo, OpenTopoMap) & XYZ stitcher
 │   ├── dem.py              # USGS 3DEP 10 m F32 DEM fetcher, bilinear sampler, vector contours & dynamic labels
@@ -189,7 +192,8 @@ src/cairn_log/
     ├── story_units.py      # DP & manual story-unit partitioning, contact sheets & manifest.md
     ├── tagger.py           # Pre-flight filename validation & batched ExifTool metadata writer
     ├── annotated_gpx.py    # onX Backcountry annotated GPX & source GPX exporter (used by `cairn maps`)
-    └── maps.py             # 3-level camera bearings, screen-space pin clustering & Matplotlib map cards
+    ├── maps.py             # 3-level camera bearings, screen-space pin clustering & Matplotlib map cards
+    └── journal.py          # `cairn journal` incremental WebP transcoder, EXIF stripper & static bundle writer
 ```
 
 ---
@@ -243,7 +247,7 @@ Keep personal physiology and staple trail food macros in gitignored `shared/athl
 
 ## Key Configuration Highlights (`config.yml` & `trip.yml`)
 
-`config.yml` (tracked in Git) organizes global defaults into 17 typed sections, any of which can be overridden per trip in `trips/<slug>/trip.yml` (gitignored):
+`config.yml` (tracked in Git) organizes global defaults into 18 typed sections, any of which can be overridden per trip in `trips/<slug>/trip.yml` (gitignored):
 
 | Section | Purpose |
 | :--- | :--- |
@@ -264,6 +268,7 @@ Keep personal physiology and staple trail food macros in gitignored `shared/athl
 | **`weather`** | Govee `export_timezone`, sensor labels, indoor auto-calibration, psychrometric tent classifier, and pipeline toggles |
 | **`biometrics`** | Per-metric `source_priority`, Google Fit filters, LibreView CGM timezone precedence, trail/vehicle/stride analysis, and pipeline toggles |
 | **`energy`** | Looney LCDA coefficients, TEF (10% default), sleep/camp/vehicle BMR multipliers, hydration drain rates, and pipeline toggles |
+| **`journal`** | Static HTML journal `media_mode` (`web` / `link-local`), WebP thumbnail/lightbox sizes & quality, `default_basemap`, `GPS Status` chip default, and privacy-first telemetry toggles |
 
 * **`trips/<slug>/trip.yml` (gitignored):** Put only per-trip overrides here—`trip.timezone`, `trip.timezone_label`, `media.exclude_files`, `story_units.manual_splits`, `photo_gpx.timeline_clip_to_photos_min`, or `google_drive.default_sheet_title`.
 * **Excluding culled, burst, or private photos (`media.exclude_files`):** List exact filenames or glob patterns (flat list or grouped by date) in `trip.yml` to skip them across `check`, `synth`, `units`, `maps`, and `status` as though they were not in your raw folders (your original files are never touched). You can also auto-capture files you already deleted from `output/<date>/DayXX_YY/` via `python cairn.py sync-splits --excludes-only`:
@@ -678,6 +683,7 @@ python -m unittest discover -s tests -v
 | **`tests/test_architecture.py`** | AST enforcement of module/class/function docstrings, zero production `assert`s, zero unused imports/parameters, zero cross-module private attribute accesses, strict package layer isolation, and `config.yml` / `DEFAULT_CONFIG` / `README.md` drift guards |
 | **`tests/test_adapters.py`** | `TelemetryDB` schema/CRUD & cascade safety, multi-source GPX priority & gap splicing, `adapters/google_timeline.py`, `adapters/garmin_fit.py` (including net active kcal), `adapters/libreview.py`, and `core/tz_history.py` boundary snapping |
 | **`tests/test_pipeline.py`** | End-to-end CLI runs across multi-trip workspaces, NAS archival, `media.exclude_files`, `field_notes.md`, day/trip summaries, weather microclimate, and biometrics/CGM workflows |
+| **`tests/test_journal.py`** | Multi-day `cairn journal` static HTML/WebP bundle compilation, raw EXIF stripping, `--media-mode link-local`, `GPS Status` toggle metadata, `?social=1` & `window.CAIRN_TRIP` serialization, 3-tier camera bearings, privacy defaults vs. opt-in telemetry, and incremental rebuilds |
 | **`tests/test_energy.py`** | Looney LCDA physics, `remaining_l` water anchors, rolling GPX grade, proportional partial-hour & 25h DST day budgets, `_resolved_energy.yml` NAS fallback, Garmin `.FIT` activity cross-checks, `core/energy_scenarios.py` (`--what-if`, `--compare`, `--sweep`), and full CLI/Excel/manifest/status integration |
 
 ---

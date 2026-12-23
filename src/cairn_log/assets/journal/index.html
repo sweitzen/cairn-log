@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>__CAIRN_PAGE_TITLE__</title>
+  <meta name="description" content="__CAIRN_META_DESC__">
+  <link rel="stylesheet" href="assets/vendor/leaflet.css">
+  <link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+  <header class="topbar" id="topbar">
+    <div class="topbar-brand">
+      <a href="#overview" class="brand-badge" id="brand-home" title="Trip Overview">
+        <span class="cairn-glyph" aria-hidden="true">▲</span>
+        <span class="brand-title" id="trip-title">Trip Journal</span>
+      </a>
+      <span class="brand-meta" id="trip-subtitle"></span>
+    </div>
+
+    <nav class="chapter-nav" id="chapter-tabs" aria-label="Trip Chapters"></nav>
+
+    <div class="topbar-actions">
+      <div class="search-wrap">
+        <input type="search" id="search-input" class="search-input" placeholder="Search stories, captions & tags (/)" aria-label="Search trip journal">
+        <button type="button" id="search-clear" class="icon-pill hidden" title="Clear search">✕</button>
+      </div>
+      <button type="button" id="tags-toggle" class="chip-btn" aria-expanded="false" title="Filter by tag">
+        <span>Tags</span>
+        <span class="chip-count" id="active-tag-badge"></span>
+      </button>
+      <button type="button" id="gps-toggle" class="chip-btn" aria-pressed="true" title="Show or hide GPS Status telemetry screenshots">
+        <span>GPS Status</span>
+        <span class="chip-count" id="gps-count-badge">0</span>
+      </button>
+      <button type="button" id="theme-toggle" class="icon-btn" title="Switch dark/light theme" aria-label="Switch theme">☀</button>
+    </div>
+  </header>
+
+  <div class="social-banner hidden" id="social-banner">
+    <div class="social-banner-left">
+      <span class="social-pill">SOCIAL HELPER</span>
+      <span id="social-progress-text">Posted 0 / 0 units</span>
+    </div>
+    <div class="social-banner-right">
+      <label class="social-check-label">
+        <input type="checkbox" id="social-hide-posted">
+        <span>Hide Posted Units</span>
+      </label>
+    </div>
+  </div>
+
+  <div class="tag-drawer hidden" id="tag-drawer" aria-label="Tag filters"></div>
+  <div class="search-banner hidden" id="search-banner"></div>
+
+  <main class="workspace" id="workspace">
+    <section class="story-pane" id="story-pane" aria-label="Trip Narrative">
+      <div class="story-content" id="story-content"></div>
+    </section>
+
+    <aside class="map-pane" id="map-pane" aria-label="Interactive Route Map & Elevation Profile">
+      <div class="map-stage">
+        <div id="leaflet-map" class="map-canvas"></div>
+        <div class="map-floating-pill" id="map-context-pill"></div>
+      </div>
+      <div class="elevation-stage" id="elevation-stage">
+        <div class="ele-header">
+          <span class="ele-title" id="ele-title">Elevation Profile</span>
+          <span class="ele-readout" id="ele-readout">Hover chart to scrub route</span>
+        </div>
+        <div class="ele-canvas-wrap">
+          <canvas id="ele-canvas"></canvas>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <div class="mobile-view-switch" id="mobile-switch">
+    <button type="button" class="mob-btn active" data-pane="story">Story</button>
+    <button type="button" class="mob-btn" data-pane="map">Map &amp; Profile</button>
+  </div>
+
+  <div class="lightbox hidden" id="lightbox" role="dialog" aria-modal="true" aria-label="Media Viewer">
+    <div class="lb-backdrop" id="lb-backdrop"></div>
+    <div class="lb-shell">
+      <header class="lb-top">
+        <div class="lb-meta-left">
+          <span class="lb-unit-pill" id="lb-unit"></span>
+          <span class="lb-index" id="lb-index"></span>
+          <span class="lb-filename" id="lb-filename"></span>
+        </div>
+        <div class="lb-actions">
+          <button type="button" class="lb-btn" id="lb-locate-btn" title="Locate on map (M)">Locate on Map</button>
+          <button type="button" class="lb-btn" id="lb-copy-btn" title="Copy caption (C)">Copy Caption</button>
+          <button type="button" class="lb-close" id="lb-close" aria-label="Close viewer (Esc)">✕</button>
+        </div>
+      </header>
+
+      <div class="lb-stage">
+        <button type="button" class="lb-nav lb-prev" id="lb-prev" aria-label="Previous item">‹</button>
+        <div class="lb-media-wrap" id="lb-media-wrap"></div>
+        <button type="button" class="lb-nav lb-next" id="lb-next" aria-label="Next item">›</button>
+      </div>
+
+      <footer class="lb-footer">
+        <div class="lb-telemetry" id="lb-telemetry"></div>
+        <p class="lb-caption" id="lb-caption"></p>
+      </footer>
+    </div>
+  </div>
+
+  <script src="data/trip_data.js"></script>
+  <script src="assets/vendor/leaflet.js"></script>
+  <script src="assets/app.js"></script>
+</body>
+</html>

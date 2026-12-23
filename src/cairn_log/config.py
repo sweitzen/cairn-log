@@ -67,6 +67,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "output_dir": "output",
         "review_subdir": "_review",
         "bundles_subdir": "_bundles",
+        "journal_subdir": "_journal",
         "output_xlsx": "output/gpx_tracks.xlsx",
         "credentials_path": "credentials/client_secret.json",
         "token_path": "credentials/token.json",
@@ -292,6 +293,24 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "excel_summary": True,
         "excel_hourly": False,
     },
+    "journal": {
+        "media_mode": "web",
+        "thumb_max_px": 480,
+        "thumb_webp_quality": 80,
+        "full_max_px": 1920,
+        "full_webp_quality": 84,
+        "map_webp_quality": 86,
+        "transcode_video": False,
+        "video_warn_mb": 25.0,
+        "video_hard_warn_mb": 100.0,
+        "default_basemap": "Esri.Hybrid",
+        "show_gps_status_default": True,
+        "include_weather": True,
+        "include_notes": False,
+        "include_private_notes": False,
+        "include_biometrics": False,
+        "include_energy": False,
+    },
 }
 
 FIXED_OFFSET_RE = re.compile(r"^(?:UTC)?\s*([+-]?)(\d{1,2})(?::(\d{2}))?$", re.IGNORECASE)
@@ -344,6 +363,7 @@ class PathsConfig:
     output_dir: Path
     review_subdir: str
     bundles_subdir: str
+    journal_subdir: str
     output_xlsx: Path
     credentials_path: Path
     token_path: Path
@@ -643,6 +663,28 @@ class EnergyConfig:
 
 
 @dataclass(frozen=True)
+class JournalConfig:
+    """Interactive static HTML & Leaflet 2D trip journal settings."""
+
+    media_mode: str
+    thumb_max_px: int
+    thumb_webp_quality: int
+    full_max_px: int
+    full_webp_quality: int
+    map_webp_quality: int
+    transcode_video: bool
+    video_warn_mb: float
+    video_hard_warn_mb: float
+    default_basemap: str
+    show_gps_status_default: bool
+    include_weather: bool
+    include_notes: bool
+    include_private_notes: bool
+    include_biometrics: bool
+    include_energy: bool
+
+
+@dataclass(frozen=True)
 class CairnConfig:
     """Complete, validated ``cairn-log`` configuration object."""
 
@@ -667,6 +709,7 @@ class CairnConfig:
     weather: WeatherConfig
     biometrics: BiometricsConfig
     energy: EnergyConfig
+    journal: JournalConfig
 
 
 def format_utc_offset(dt_or_delta: datetime | timedelta | None) -> str:
@@ -1007,6 +1050,7 @@ def config_to_serializable_dict(cfg: CairnConfig) -> dict[str, Any]:
             "output_dir": _p(cfg.paths.output_dir),
             "review_subdir": cfg.paths.review_subdir,
             "bundles_subdir": cfg.paths.bundles_subdir,
+            "journal_subdir": cfg.paths.journal_subdir,
             "output_xlsx": _p(cfg.paths.output_xlsx),
             "credentials_path": _p(cfg.paths.credentials_path),
             "token_path": _p(cfg.paths.token_path),
@@ -1229,6 +1273,24 @@ def config_to_serializable_dict(cfg: CairnConfig) -> dict[str, Any]:
             "excel_summary": cfg.energy.excel_summary,
             "excel_hourly": cfg.energy.excel_hourly,
         },
+        "journal": {
+            "media_mode": cfg.journal.media_mode,
+            "thumb_max_px": cfg.journal.thumb_max_px,
+            "thumb_webp_quality": cfg.journal.thumb_webp_quality,
+            "full_max_px": cfg.journal.full_max_px,
+            "full_webp_quality": cfg.journal.full_webp_quality,
+            "map_webp_quality": cfg.journal.map_webp_quality,
+            "transcode_video": cfg.journal.transcode_video,
+            "video_warn_mb": cfg.journal.video_warn_mb,
+            "video_hard_warn_mb": cfg.journal.video_hard_warn_mb,
+            "default_basemap": cfg.journal.default_basemap,
+            "show_gps_status_default": cfg.journal.show_gps_status_default,
+            "include_weather": cfg.journal.include_weather,
+            "include_notes": cfg.journal.include_notes,
+            "include_private_notes": cfg.journal.include_private_notes,
+            "include_biometrics": cfg.journal.include_biometrics,
+            "include_energy": cfg.journal.include_energy,
+        },
     }
 
 
@@ -1366,6 +1428,7 @@ def _parse_paths_config(
         output_dir=output_dir,
         review_subdir=str(p_sec["review_subdir"] or "").strip(),
         bundles_subdir=str(p_sec["bundles_subdir"] or "_bundles").strip(),
+        journal_subdir=str(p_sec.get("journal_subdir") or "_journal").strip(),
         output_xlsx=output_xlsx,
         credentials_path=Path(str(p_sec["credentials_path"])),
         token_path=Path(str(p_sec["token_path"])),
@@ -1853,6 +1916,49 @@ def _parse_energy_config(e_sec: dict[str, Any]) -> EnergyConfig:
     )
 
 
+def _parse_journal_config(j_sec: dict[str, Any]) -> JournalConfig:
+    """Parse and validate ``journal`` static HTML & WebP exporter settings."""
+    media_mode = str(j_sec.get("media_mode") or "web").strip().lower()
+    if media_mode not in {"web", "link-local"}:
+        raise ValueError("journal.media_mode must be 'web' or 'link-local'.")
+    thumb_max_px = int(j_sec.get("thumb_max_px", 480))
+    full_max_px = int(j_sec.get("full_max_px", 1920))
+    thumb_q = int(j_sec.get("thumb_webp_quality", 80))
+    full_q = int(j_sec.get("full_webp_quality", 84))
+    map_q = int(j_sec.get("map_webp_quality", 86))
+    if thumb_max_px < 120 or full_max_px < 320:
+        raise ValueError("journal.thumb_max_px must be >= 120 and journal.full_max_px must be >= 320.")
+    for q_name, q_val in (
+        ("thumb_webp_quality", thumb_q),
+        ("full_webp_quality", full_q),
+        ("map_webp_quality", map_q),
+    ):
+        if not (1 <= q_val <= 100):
+            raise ValueError(f"journal.{q_name} must be between 1 and 100.")
+    default_basemap = str(j_sec.get("default_basemap") or "Esri.Hybrid").strip()
+    valid_basemaps = {"Esri.Hybrid", "USGS.USTopo", "USGS.USImagery", "OpenTopoMap", "Offline.Grid"}
+    if default_basemap not in valid_basemaps:
+        raise ValueError(f"journal.default_basemap must be one of: {', '.join(sorted(valid_basemaps))}.")
+    return JournalConfig(
+        media_mode=media_mode,
+        thumb_max_px=thumb_max_px,
+        thumb_webp_quality=thumb_q,
+        full_max_px=full_max_px,
+        full_webp_quality=full_q,
+        map_webp_quality=map_q,
+        transcode_video=bool(j_sec.get("transcode_video", False)),
+        video_warn_mb=max(1.0, float(j_sec.get("video_warn_mb", 25.0))),
+        video_hard_warn_mb=max(1.0, float(j_sec.get("video_hard_warn_mb", 100.0))),
+        default_basemap=default_basemap,
+        show_gps_status_default=bool(j_sec.get("show_gps_status_default", True)),
+        include_weather=bool(j_sec.get("include_weather", True)),
+        include_notes=bool(j_sec.get("include_notes", False)),
+        include_private_notes=bool(j_sec.get("include_private_notes", False)),
+        include_biometrics=bool(j_sec.get("include_biometrics", False)),
+        include_energy=bool(j_sec.get("include_energy", False)),
+    )
+
+
 def load_config(
     config_path: Path | str | None = None,
     trip: str | Path | None = None,
@@ -1923,6 +2029,8 @@ def load_config(
     biometrics_cfg = _parse_biometrics_config(b_sec)
     e_sec = merged.get("energy") if isinstance(merged.get("energy"), dict) else {}
     energy_cfg = _parse_energy_config(e_sec)
+    j_sec = merged.get("journal") if isinstance(merged.get("journal"), dict) else {}
+    journal_cfg = _parse_journal_config(j_sec)
 
     return CairnConfig(
         source_path=resolved_global,
@@ -1946,4 +2054,5 @@ def load_config(
         weather=weather_cfg,
         biometrics=biometrics_cfg,
         energy=energy_cfg,
+        journal=journal_cfg,
     )

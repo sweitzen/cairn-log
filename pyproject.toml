@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "cairn-log"
 version = "2.0.0"
-description = "Non-destructive hiking & travel photo/GPX storytelling pipeline, unified SQLite telemetry & Looney LCDA energy analyzer, topo map card renderer, and ExifTool metadata tagger."
+description = "Non-destructive hiking & travel photo/GPX storytelling pipeline, unified SQLite telemetry & Looney LCDA energy analyzer, topo map card renderer, interactive static HTML trip journal, and ExifTool metadata tagger."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -50,3 +50,6 @@ cairn = "cairn_log.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+cairn_log = ["assets/journal/**/*", "assets/journal/*"]

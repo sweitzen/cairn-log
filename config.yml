@@ -81,6 +81,7 @@ paths:
   # Subdirectory names inside each day's/trip's output/ folder
   review_subdir: "_review"
   bundles_subdir: "_bundles"
+  journal_subdir: "_journal"
 
   # Shared repo-level credentials & ExifTool (keep credentials/ in .gitignore)
   credentials_path: "credentials/client_secret.json"
@@ -411,3 +412,25 @@ energy:
   summary_injection: true                # Inject compact energy table into trip_summary_input.md
   excel_summary: true                    # Add `Energy_Summary` tab to gpx_tracks.xlsx
   excel_hourly: false                    # Optional `Energy_Hourly` tab (or pass `cairn excel --energy-hourly`)
+
+
+# -----------------------------------------------------------------------------
+# Interactive Static HTML Trip Journal (`cairn journal`)
+# -----------------------------------------------------------------------------
+journal:
+  media_mode: "web"                      # web (self-contained WebP) | link-local (relative links to output/<date>/)
+  thumb_max_px: 480                      # Long-edge pixel cap for lazy-loaded grid thumbnails
+  thumb_webp_quality: 80                 # Pillow WebP quality (1-100) for grid thumbnails
+  full_max_px: 1920                      # Long-edge pixel cap for full-screen lightbox photos
+  full_webp_quality: 84                  # Pillow WebP quality (1-100) for lightbox photos
+  map_webp_quality: 86                   # Pillow WebP quality (1-100) for static topo map cards
+  transcode_video: false                 # Opt-in: transcode videos via ffmpeg (720p H.264 +faststart) when available
+  video_warn_mb: 25.0                    # Warn when a copied video exceeds Cloudflare Pages' 25 MB per-file cap
+  video_hard_warn_mb: 100.0              # Warn when a copied video exceeds GitHub Pages' 100 MB per-file cap
+  default_basemap: "Esri.Hybrid"         # Esri.Hybrid | USGS.USTopo | USGS.USImagery | OpenTopoMap | Offline.Grid
+  show_gps_status_default: true          # Initial state of the GPS Status screenshot toggle chip
+  include_weather: true                  # Show daily trail & overnight camp weather chips when available
+  include_notes: false                   # Privacy default: omit non-private field_notes.md unless opted in
+  include_private_notes: false           # Privacy default: omit [private] field_notes.md unless opted in
+  include_biometrics: false              # Privacy default: omit personal steps/HR/CGM telemetry unless opted in
+  include_energy: false                  # Privacy default: omit personal kcal/pack-weight telemetry unless opted in

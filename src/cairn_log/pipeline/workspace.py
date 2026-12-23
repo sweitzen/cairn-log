@@ -409,7 +409,15 @@ def run_status(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
     xlsx_s = f"{xlsx_p} ({_format_bytes(xlsx_p.stat().st_size)})" if xlsx_p.is_file() else "<not generated>"
     snap_p = cfg.paths.output_dir / "_resolved_config.yml"
     snap_s = str(snap_p) if snap_p.is_file() else "<not saved yet>"
+    j_dir = cfg.paths.output_dir / cfg.paths.journal_subdir
+    j_idx = j_dir / "index.html"
+    if j_idx.is_file():
+        j_bytes, j_cnt = _dir_size_and_count(j_dir)
+        journal_s = f"{j_idx} ({j_cnt} files, {_format_bytes(j_bytes)})"
+    else:
+        journal_s = "<not generated> (run `python cairn.py journal --all`)"
     print(f"  Excel book   : {xlsx_s}")
+    print(f"  Journal site : {journal_s}")
     print(f"  Config snap  : {snap_s}")
 
     out_root = cfg.paths.output_dir
