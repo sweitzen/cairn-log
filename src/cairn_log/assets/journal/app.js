@@ -95,6 +95,7 @@
     searchQuery: "",
     activeTag: null,
     hidePosted: false,
+    mobileFiltersOpen: false,
     basemapKey: (TRIP.settings && BASEMAPS[TRIP.settings.default_basemap])
       ? TRIP.settings.default_basemap
       : "Esri.Hybrid",
@@ -339,6 +340,26 @@
       pts.push(destinationLatLng(lat, lng, ang, radiusMeters));
     }
     return pts;
+  }
+
+  function isMobileViewport() {
+    return Boolean(window.matchMedia && window.matchMedia("(max-width: 960px)").matches);
+  }
+
+  function setMobilePane(paneName) {
+    var showMap = paneName === "map";
+    var ws = document.getElementById("workspace");
+    if (ws) ws.classList.toggle("mobile-show-map", showMap);
+    document.querySelectorAll(".mob-btn").forEach(function (b) {
+      b.classList.toggle("active", b.getAttribute("data-pane") === (showMap ? "map" : "story"));
+    });
+    if (showMap) {
+      map.invalidateSize();
+      requestAnimationFrame(function () {
+        map.invalidateSize();
+        renderElevationProfile(null);
+      });
+    }
   }
 
   function setMapContextPill(text) {
@@ -773,11 +794,35 @@
   });
   eleCanvas.addEventListener("mouseleave", function () {
     if (scrubMarker) map.removeLayer(scrubMarker);
-    eleReadout.textContent = "Hover chart to scrub route";
+    eleReadout.textContent = "Hover or drag chart to scrub route";
     renderElevationProfile(null);
   });
   eleCanvas.addEventListener("click", function (e) {
-    handleElevationScrub(e.clientX, true);
+    handleElevationScrub(e.clientX, !isMobileViewport());
+  });
+
+  var eleTouchStartX = 0;
+  var eleTouchMoved = false;
+  eleCanvas.addEventListener("touchstart", function (e) {
+    if (e.touches && e.touches.length === 1) {
+      e.preventDefault();
+      eleTouchStartX = e.touches[0].clientX;
+      eleTouchMoved = false;
+      handleElevationScrub(eleTouchStartX, false);
+    }
+  }, { passive: false });
+  eleCanvas.addEventListener("touchmove", function (e) {
+    if (e.touches && e.touches.length === 1) {
+      e.preventDefault();
+      var cx = e.touches[0].clientX;
+      if (Math.abs(cx - eleTouchStartX) > 6) eleTouchMoved = true;
+      handleElevationScrub(cx, false);
+    }
+  }, { passive: false });
+  eleCanvas.addEventListener("touchend", function (e) {
+    if (!eleTouchMoved && e.changedTouches && e.changedTouches.length === 1) {
+      handleElevationScrub(e.changedTouches[0].clientX, !isMobileViewport());
+    }
   });
 
   // Topbar & Filter Rendering
@@ -813,6 +858,17 @@
       tagBtn.classList.add("hidden");
     }
 
+    var mobFilterBtn = document.getElementById("mobile-filter-toggle");
+    var mobFilterBadge = document.getElementById("mobile-filter-badge");
+    if (mobFilterBtn && mobFilterBadge) {
+      var activeFilters = (state.searchQuery.trim() ? 1 : 0) +
+        (state.activeTag ? 1 : 0) +
+        ((!state.showGpsStatus && gpsCount > 0) ? 1 : 0);
+      mobFilterBtn.classList.toggle("active", state.mobileFiltersOpen || activeFilters > 0);
+      mobFilterBtn.setAttribute("aria-expanded", state.mobileFiltersOpen ? "true" : "false");
+      mobFilterBadge.textContent = activeFilters > 0 ? String(activeFilters) : "";
+    }
+
     if (isSocialMode) {
       var banner = document.getElementById("social-banner");
       banner.classList.remove("hidden");
@@ -846,6 +902,10 @@
     if (TRIP.days.length > 1) {
       var totalHits = TRIP.days.reduce(function (acc, d) { return acc + countDayMatches(d); }, 0);
       makeTab("all", "All Days", "all-days-tab", totalHits);
+    }
+    var activeTabEl = nav.querySelector(".chapter-tab.active");
+    if (activeTabEl && nav.scrollWidth > nav.clientWidth) {
+      nav.scrollLeft = Math.max(0, activeTabEl.offsetLeft - (nav.clientWidth - activeTabEl.offsetWidth) / 2);
     }
   }
 
@@ -1075,11 +1135,14 @@
 
     var focusBtn = card.querySelector(".day-focus-btn");
     focusBtn.addEventListener("click", function () {
+      if (isMobileViewport()) {
+        setMobilePane("map");
+      }
       state.activeUnitId = null;
       document.querySelectorAll(".unit-card.active-unit").forEach(function (el) { el.classList.remove("active-unit"); });
+      renderMapForState(false);
       var coords = (day.track || []).map(function (p) { return [p[0], p[1]]; });
       if (coords.length) map.flyToBounds(coords, { padding: [42, 42], maxZoom: 16.5 });
-      renderMapForState(false);
     });
 
     var ovBtn = card.querySelector(".day-ov-map-btn");
@@ -1159,6 +1222,9 @@
 
     var focusBtn = card.querySelector(".unit-focus-btn");
     focusBtn.addEventListener("click", function () {
+      if (isMobileViewport()) {
+        setMobilePane("map");
+      }
       setActiveUnit(unit.unit_id, "unit");
     });
 
@@ -1442,12 +1508,47 @@
     var item = state.lightboxItems[state.lightboxIdx];
     if (item && Number.isFinite(item.lat)) {
       closeLightbox();
+      if (isMobileViewport()) {
+        setMobilePane("map");
+      }
+      var uidKey = String(item.unit_id || "").toLowerCase();
+      if (unitById.has(uidKey)) {
+        setActiveUnit(item.unit_id, false);
+      }
       map.setView([item.lat, item.lon], 17.5);
       highlightMediaOnMap(item.unit_id, item.index, true);
-      document.getElementById("workspace").classList.add("mobile-show-map");
-      map.invalidateSize();
     }
   });
+
+  var lbStageEl = document.getElementById("lb-stage");
+  var lbSwipe = { active: false, x0: 0, y0: 0, t0: 0 };
+  if (lbStageEl) {
+    lbStageEl.addEventListener("touchstart", function (e) {
+      if (!e.touches || e.touches.length !== 1 || (e.target && e.target.tagName === "VIDEO")) {
+        lbSwipe.active = false;
+        return;
+      }
+      lbSwipe.active = true;
+      lbSwipe.x0 = e.touches[0].clientX;
+      lbSwipe.y0 = e.touches[0].clientY;
+      lbSwipe.t0 = Date.now();
+    }, { passive: true });
+    lbStageEl.addEventListener("touchmove", function (e) {
+      if (e.touches && e.touches.length > 1) {
+        lbSwipe.active = false;
+      }
+    }, { passive: true });
+    lbStageEl.addEventListener("touchend", function (e) {
+      if (!lbSwipe.active || !e.changedTouches || e.changedTouches.length !== 1) return;
+      lbSwipe.active = false;
+      var dx = e.changedTouches[0].clientX - lbSwipe.x0;
+      var dy = e.changedTouches[0].clientY - lbSwipe.y0;
+      var dt = Date.now() - lbSwipe.t0;
+      if (dt <= 850 && Math.abs(dx) >= 44 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+        stepLightbox(dx < 0 ? 1 : -1);
+      }
+    }, { passive: true });
+  }
 
   // Keyboard Shortcuts
   window.addEventListener("keydown", function (e) {
@@ -1507,13 +1608,18 @@
     });
   }
 
+  var mobFilterToggle = document.getElementById("mobile-filter-toggle");
+  if (mobFilterToggle) {
+    mobFilterToggle.addEventListener("click", function () {
+      state.mobileFiltersOpen = !state.mobileFiltersOpen;
+      document.getElementById("topbar").classList.toggle("mobile-filters-open", state.mobileFiltersOpen);
+      syncFilterButtons();
+    });
+  }
+
   document.querySelectorAll(".mob-btn").forEach(function (btn) {
     btn.addEventListener("click", function () {
-      document.querySelectorAll(".mob-btn").forEach(function (b) { b.classList.remove("active"); });
-      btn.classList.add("active");
-      var showMap = btn.getAttribute("data-pane") === "map";
-      document.getElementById("workspace").classList.toggle("mobile-show-map", showMap);
-      if (showMap) setTimeout(function () { map.invalidateSize(); renderElevationProfile(null); }, 30);
+      setMobilePane(btn.getAttribute("data-pane") || "story");
     });
   });
 

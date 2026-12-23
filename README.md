@@ -141,7 +141,7 @@ cairn-log/
 | **`unbundle`** | Split edited `DayXX_all.md` or `trip_summaries.md` (`--summaries`) back into `descriptions/` | `python cairn.py unbundle --dry-run` / `python cairn.py unbundle --summaries` |
 | **`tag`** | Validate descriptions & embed UTF-8 EXIF/IPTC/XMP/QuickTime tags (`--unit`, `--strict`, `--verify`, `--copy-review`, `--no-copy-review`, `--tag-overview-maps`, `--overview-maps-only`) | `python cairn.py tag --all --verify` / `python cairn.py tag --overview-maps-only --verify` |
 | **`maps`** | Render topo map cards (`--basemap`, `--contours`, `--unit`, `--maps-only`, `--gpx-only`, `--no-sync-output`, `--offline`) & export annotated onX GPX (`--gpx`, `--combine-gpx`, `--archive-gpx`) | `python cairn.py maps --all --gpx --combine-gpx` / `python cairn.py maps --day 1 --offline` |
-| **`journal`** | Build a self-contained static HTML, WebP & Leaflet 2D trip journal (`--all`, `--day`, `--out`, `--title`, `--media-mode web\|link-local`, `--transcode-video`, `--include-notes`, `--include-private-notes`, `--include-biometrics`, `--include-energy`, `--no-weather`, `--force`, `--open`, `--dry-run`) | `python cairn.py journal --all` / `python cairn.py journal --all --media-mode link-local --open` |
+| **`journal`** | Build a self-contained static HTML, WebP & Leaflet 2D trip journal (`--all`, `--day`, `--out`, `--title`, `--base-url`, `--og-image`, `--media-mode web\|link-local`, `--transcode-video`, `--include-notes`, `--include-private-notes`, `--include-biometrics`, `--include-energy`, `--no-weather`, `--force`, `--open`, `--dry-run`) | `python cairn.py journal --all` / `python cairn.py journal --all --media-mode link-local --open` |
 | **`clean-cache`** | Report or wipe disposable `.cache/` map tiles & OpenRouteService routes | `python cairn.py clean-cache` / `python cairn.py clean-cache --yes` |
 
 ---
@@ -268,7 +268,7 @@ Keep personal physiology and staple trail food macros in gitignored `shared/athl
 | **`weather`** | Govee `export_timezone`, sensor labels, indoor auto-calibration, psychrometric tent classifier, and pipeline toggles |
 | **`biometrics`** | Per-metric `source_priority`, Google Fit filters, LibreView CGM timezone precedence, trail/vehicle/stride analysis, and pipeline toggles |
 | **`energy`** | Looney LCDA coefficients, TEF (10% default), sleep/camp/vehicle BMR multipliers, hydration drain rates, and pipeline toggles |
-| **`journal`** | Static HTML journal `media_mode` (`web` / `link-local`), WebP thumbnail/lightbox sizes & quality, `default_basemap`, `GPS Status` chip default, and privacy-first telemetry toggles |
+| **`journal`** | Static HTML journal `media_mode` (`web` / `link-local`), WebP thumbnail/lightbox sizes & quality, `default_basemap`, `base_url` / `og_image` OpenGraph link-preview settings, `GPS Status` chip default, and privacy-first telemetry toggles |
 
 * **`trips/<slug>/trip.yml` (gitignored):** Put only per-trip overrides here—`trip.timezone`, `trip.timezone_label`, `media.exclude_files`, `story_units.manual_splits`, `photo_gpx.timeline_clip_to_photos_min`, or `google_drive.default_sheet_title`.
 * **Excluding culled, burst, or private photos (`media.exclude_files`):** List exact filenames or glob patterns (flat list or grouped by date) in `trip.yml` to skip them across `check`, `synth`, `units`, `maps`, and `status` as though they were not in your raw folders (your original files are never touched). You can also auto-capture files you already deleted from `output/<date>/DayXX_YY/` via `python cairn.py sync-splits --excludes-only`:

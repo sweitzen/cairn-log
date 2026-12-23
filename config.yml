@@ -434,3 +434,5 @@ journal:
   include_private_notes: false           # Privacy default: omit [private] field_notes.md unless opted in
   include_biometrics: false              # Privacy default: omit personal steps/HR/CGM telemetry unless opted in
   include_energy: false                  # Privacy default: omit personal kcal/pack-weight telemetry unless opted in
+  base_url: null                         # Optional public URL (e.g., "https://example.com/trips/gc-2026") for absolute OpenGraph tags
+  og_image: null                         # Optional hero photo filename or path for 1200x630 media/og_preview.jpg link card

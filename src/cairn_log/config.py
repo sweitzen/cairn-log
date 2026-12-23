@@ -310,6 +310,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "include_private_notes": False,
         "include_biometrics": False,
         "include_energy": False,
+        "base_url": None,
+        "og_image": None,
     },
 }
 
@@ -682,6 +684,8 @@ class JournalConfig:
     include_private_notes: bool
     include_biometrics: bool
     include_energy: bool
+    base_url: str | None = None
+    og_image: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1290,6 +1294,8 @@ def config_to_serializable_dict(cfg: CairnConfig) -> dict[str, Any]:
             "include_private_notes": cfg.journal.include_private_notes,
             "include_biometrics": cfg.journal.include_biometrics,
             "include_energy": cfg.journal.include_energy,
+            "base_url": cfg.journal.base_url,
+            "og_image": cfg.journal.og_image,
         },
     }
 
@@ -1916,6 +1922,16 @@ def _parse_energy_config(e_sec: dict[str, Any]) -> EnergyConfig:
     )
 
 
+def _normalize_journal_base_url(raw_val: Any) -> str | None:
+    """Validate and normalize an optional public ``http(s)://`` base URL for OpenGraph tags."""
+    s = _optional_str(raw_val)
+    if s is None:
+        return None
+    if not (s.startswith("https://") or s.startswith("http://")):
+        raise ValueError("journal.base_url must start with 'https://' or 'http://'.")
+    return s.rstrip("/")
+
+
 def _parse_journal_config(j_sec: dict[str, Any]) -> JournalConfig:
     """Parse and validate ``journal`` static HTML & WebP exporter settings."""
     media_mode = str(j_sec.get("media_mode") or "web").strip().lower()
@@ -1956,6 +1972,8 @@ def _parse_journal_config(j_sec: dict[str, Any]) -> JournalConfig:
         include_private_notes=bool(j_sec.get("include_private_notes", False)),
         include_biometrics=bool(j_sec.get("include_biometrics", False)),
         include_energy=bool(j_sec.get("include_energy", False)),
+        base_url=_normalize_journal_base_url(j_sec.get("base_url")),
+        og_image=_optional_str(j_sec.get("og_image")),
     )
 
 

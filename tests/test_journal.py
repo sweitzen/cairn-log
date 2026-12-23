@@ -720,12 +720,73 @@ class TestJournalPipeline(unittest.TestCase):
             self.assertTrue(rel_full.startswith("../2026-11-22/Day01_01/"))
             self.assertTrue((local_out / rel_full).resolve().is_file())
 
+            # Verify default OpenGraph preview card (1200x630 EXIF-stripped JPEG) & relative og:image before host URL exists
+            og_jpg = j_dir / "media" / "og_preview.jpg"
+            self.assertTrue(og_jpg.is_file())
+            with Image.open(og_jpg) as og_im:
+                self.assertEqual(og_im.format, "JPEG")
+                self.assertEqual(og_im.size, (1200, 630))
+                self.assertEqual(len(og_im.getexif()), 0)
+            html_default = (j_dir / "index.html").read_text(encoding="utf-8")
+            self.assertIn('property="og:title" content="Grand Canyon Hermit–Tonto Loop"', html_default)
+            self.assertIn('property="og:image" content="media/og_preview.jpg"', html_default)
+            self.assertIn('name="twitter:card" content="summary_large_image"', html_default)
+            self.assertNotIn('property="og:url"', html_default)
+            self.assertIn("Stepping below the South Rim", html_default)
+
+            # Verify --base-url and --og-image stamp absolute https:// OpenGraph & canonical tags
+            self.assertEqual(
+                cli_main([
+                    "--trip",
+                    str(trip_dir),
+                    "journal",
+                    "--all",
+                    "--base-url",
+                    "https://example.com/trips/grand-canyon-2026/",
+                    "--og-image",
+                    "20261123_083000.jpg",
+                ]),
+                0,
+            )
+            html_hosted = (j_dir / "index.html").read_text(encoding="utf-8")
+            self.assertIn('<link rel="canonical" href="https://example.com/trips/grand-canyon-2026/">', html_hosted)
+            self.assertIn('<meta property="og:url" content="https://example.com/trips/grand-canyon-2026/">', html_hosted)
+            self.assertIn(
+                '<meta property="og:image" content="https://example.com/trips/grand-canyon-2026/media/og_preview.jpg">',
+                html_hosted,
+            )
+            self.assertIn(
+                '<meta name="twitter:image" content="https://example.com/trips/grand-canyon-2026/media/og_preview.jpg">',
+                html_hosted,
+            )
+
             # 5. cairn status surfaces the compiled Journal site
             st_buf = io.StringIO()
             with patch("sys.stdout", st_buf):
                 self.assertEqual(cli_main(["--trip", str(trip_dir), "status"]), 0)
             self.assertIn("Journal site :", st_buf.getvalue())
             self.assertIn("index.html", st_buf.getvalue())
+
+    def test_mobile_header_dvh_touch_scrub_swipe_and_pane_autoswitch_assets(self) -> None:
+        """Verify mobile 100dvh layout, collapsible filter drawer, touch elevation scrub, lightbox swipe & auto-switch."""
+        assets_root = Path(__file__).resolve().parents[1] / "src" / "cairn_log" / "assets" / "journal"
+        html_tpl = (assets_root / "index.html").read_text(encoding="utf-8")
+        css_txt = (assets_root / "styles.css").read_text(encoding="utf-8")
+        js_txt = (assets_root / "app.js").read_text(encoding="utf-8")
+
+        self.assertIn("viewport-fit=cover", html_tpl)
+        self.assertIn('id="mobile-filter-toggle"', html_tpl)
+        self.assertIn('id="lb-stage"', html_tpl)
+
+        self.assertIn("height: 100dvh;", css_txt)
+        self.assertIn("env(safe-area-inset-bottom", css_txt)
+        self.assertIn("touch-action: none;", css_txt)
+        self.assertIn(".topbar.mobile-filters-open .topbar-actions", css_txt)
+
+        self.assertIn("function isMobileViewport()", js_txt)
+        self.assertIn("function setMobilePane(", js_txt)
+        self.assertIn('eleCanvas.addEventListener("touchmove"', js_txt)
+        self.assertIn('lbStageEl.addEventListener("touchend"', js_txt)
 
 
 if __name__ == "__main__":

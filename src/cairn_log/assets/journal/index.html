@@ -2,9 +2,11 @@
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#131a24">
   <title>__CAIRN_PAGE_TITLE__</title>
   <meta name="description" content="__CAIRN_META_DESC__">
+__CAIRN_SOCIAL_META__
   <link rel="stylesheet" href="assets/vendor/leaflet.css">
   <link rel="stylesheet" href="assets/styles.css">
 </head>
@@ -18,11 +20,16 @@
       <span class="brand-meta" id="trip-subtitle"></span>
     </div>
 
+    <button type="button" id="mobile-filter-toggle" class="chip-btn mobile-only-btn" aria-expanded="false" aria-controls="topbar-actions" title="Search, tags &amp; display options">
+      <span>⌕ Filters</span>
+      <span class="chip-count" id="mobile-filter-badge"></span>
+    </button>
+
     <nav class="chapter-nav" id="chapter-tabs" aria-label="Trip Chapters"></nav>
 
-    <div class="topbar-actions">
+    <div class="topbar-actions" id="topbar-actions">
       <div class="search-wrap">
-        <input type="search" id="search-input" class="search-input" placeholder="Search stories, captions & tags (/)" aria-label="Search trip journal">
+        <input type="search" id="search-input" class="search-input" placeholder="Search stories, captions &amp; tags (/)" aria-label="Search trip journal">
         <button type="button" id="search-clear" class="icon-pill hidden" title="Clear search">✕</button>
       </div>
       <button type="button" id="tags-toggle" class="chip-btn" aria-expanded="false" title="Filter by tag">
@@ -58,7 +65,7 @@
       <div class="story-content" id="story-content"></div>
     </section>
 
-    <aside class="map-pane" id="map-pane" aria-label="Interactive Route Map & Elevation Profile">
+    <aside class="map-pane" id="map-pane" aria-label="Interactive Route Map &amp; Elevation Profile">
       <div class="map-stage">
         <div id="leaflet-map" class="map-canvas"></div>
         <div class="map-floating-pill" id="map-context-pill"></div>
@@ -66,7 +73,7 @@
       <div class="elevation-stage" id="elevation-stage">
         <div class="ele-header">
           <span class="ele-title" id="ele-title">Elevation Profile</span>
-          <span class="ele-readout" id="ele-readout">Hover chart to scrub route</span>
+          <span class="ele-readout" id="ele-readout">Hover or drag chart to scrub route</span>
         </div>
         <div class="ele-canvas-wrap">
           <canvas id="ele-canvas"></canvas>
@@ -96,7 +103,7 @@
         </div>
       </header>
 
-      <div class="lb-stage">
+      <div class="lb-stage" id="lb-stage">
         <button type="button" class="lb-nav lb-prev" id="lb-prev" aria-label="Previous item">‹</button>
         <div class="lb-media-wrap" id="lb-media-wrap"></div>
         <button type="button" class="lb-nav lb-next" id="lb-next" aria-label="Next item">›</button>
