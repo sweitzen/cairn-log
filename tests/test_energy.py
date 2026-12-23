@@ -255,5 +255,91 @@ class TestEnergyEngineAndPipeline(unittest.TestCase):
                 os.chdir(orig_cwd)
 
 
+    def test_water_remaining_anchors_and_dense_short_step_grade(self) -> None:
+        """Verify ``remaining_l`` pins water levels without hitting zero and short GPX steps preserve climb grade."""
+        from datetime import timezone
+        from cairn_log.config import load_config
+        from cairn_log.core.energy import analyze_trip_energy
+
+        mst = timezone(timedelta(hours=-7))
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            shutil.copy2(REPO_ROOT / "config.yml", t / "config.yml")
+            (t / "shared").mkdir()
+            (t / "shared" / "athlete_profile.yml").write_text(
+                "body_weight_lb: 165.0\nheight_in: 65.0\nage: 56\nsex: male\n",
+                encoding="utf-8",
+            )
+            td = t / "trips" / "2026-11-28-dense-test"
+            td.mkdir(parents=True)
+            (td / "fuel_log.yml").write_text(
+                "schema_version: 1\n"
+                "pack:\n"
+                "  base_weight_lb: 14.4\n"
+                "  food_container_lb: 1.0\n"
+                "  initial_water_l: 4.0\n"
+                "  max_water_capacity_l: 8.2\n"
+                "  initial_food_gross_lb: 5.0\n"
+                "days:\n"
+                "  '2026-11-28':\n"
+                "    terrain_factor: 1.20\n"
+                "    water:\n"
+                "      - time: '10:00'\n"
+                "        location: 'Horn Creek'\n"
+                "        remaining_l: 3.2\n"
+                "        refill_to_l: 7.2\n"
+                "      - time: '12:00'\n"
+                "        location: 'Camp'\n"
+                "        remaining_l: 6.0\n"
+                "    pack_events:\n"
+                "      - time: '11:00'\n"
+                "        kind: trash_drop\n"
+                "        delta_lb: -1.5\n"
+                "    intake: []\n",
+                encoding="utf-8",
+            )
+
+            # Build dense 10-ft-step steep climb (300 pts over 0.57 mi, +600 ft -> ~20% grade, every step < 15 ft!)
+            t0 = datetime(2026, 11, 28, 8, 0, tzinfo=mst)
+            pts = []
+            for k in range(301):
+                tk = t0 + timedelta(seconds=k * 12)  # 1 hour total, 10 ft per 12s step (~0.57 mph)
+                pts.append({
+                    "lat": 36.06 + (k * 0.0000274),  # ~3.05 m (~10 ft) per step
+                    "lon": -112.20,
+                    "ele_ft": 3500.0 + k * 2.0,      # +600 ft total (~20% grade)
+                    "time_utc": tk.astimezone(timezone.utc),
+                    "ts": tk.timestamp(),
+                })
+            # Flat control track with identical horizontal speed & step spacing
+            pts_flat = [{**p, "ele_ft": 3500.0} for p in pts]
+
+            orig_cwd = Path.cwd()
+            try:
+                os.chdir(t)
+                cfg = load_config(t / "config.yml", trip=str(td))
+                rep_climb = analyze_trip_energy(cfg, gpx_tracks=[{"date_local": "2026-11-28", "route_title": "Climb", "points": pts}])
+                rep_flat = analyze_trip_energy(cfg, gpx_tracks=[{"date_local": "2026-11-28", "route_title": "Flat", "points": pts_flat}])
+            finally:
+                os.chdir(orig_cwd)
+            self.assertIsNotNone(rep_climb)
+            self.assertIsNotNone(rep_flat)
+
+            # Rolling-window grade must yield substantially higher active climb burn than flat control
+            self.assertGreater(rep_climb.days[0].trail_active_kcal, rep_flat.days[0].trail_active_kcal + 100.0)
+
+            # Water level must stay strictly anchored (never drops to 0; hits 3.2 before refill & 7.2 after)
+            w_before = rep_climb._state_timeline.evaluate(datetime(2026, 11, 28, 9, 59, tzinfo=mst).timestamp()).water_lb * 0.45359237
+            w_after = rep_climb._state_timeline.evaluate(datetime(2026, 11, 28, 10, 1, tzinfo=mst).timestamp()).water_lb * 0.45359237
+            w_camp = rep_climb._state_timeline.evaluate(datetime(2026, 11, 28, 11, 59, tzinfo=mst).timestamp()).water_lb * 0.45359237
+            self.assertAlmostEqual(w_before, 3.2, delta=0.1)
+            self.assertAlmostEqual(w_after, 7.2, delta=0.1)
+            self.assertAlmostEqual(w_camp, 6.0, delta=0.1)
+
+            # Stacked pack bands never invert even after a -1.5 lb trash drop
+            for hr in rep_climb.hourly_rows:
+                self.assertGreaterEqual(hr.pack_weight_lb + 1e-6, hr.base_weight_lb + hr.food_rem_lb + hr.trash_lb)
+
+
 if __name__ == "__main__":
     unittest.main()

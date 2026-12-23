@@ -235,11 +235,12 @@ class IntakeEvent:
 
 @dataclass(frozen=True)
 class WaterEvent:
-    """Water refill, addition, or trash-drop event along the route."""
+    """Water refill, observed level anchor, addition, or trash-drop event along the route."""
 
     date_str: str
     time_local: datetime | None
     location: str
+    remaining_l: float | None = None
     refill_to_l: float | None = None
     add_l: float | None = None
     trash_drop: bool = False
@@ -322,6 +323,7 @@ class HourlyEnergyRow:
     cumulative_net_kcal: float
     hr_avg_bpm: float | None = None
     cgm_avg_mg_dl: float | None = None
+    base_weight_lb: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -707,6 +709,7 @@ def load_fuel_log(cfg: CairnConfig, fuel_log_path: Path | None = None) -> FuelLo
             if not isinstance(we, dict):
                 continue
             t_loc = _parse_local_hhmm(date_str, we.get("time"), local_tz)
+            rem_l = we.get("remaining_l") if we.get("remaining_l") is not None else we.get("level_l")
             r_to = we.get("refill_to_l")
             add_l = we.get("add_l")
             td_lb = we.get("trash_drop_lb")
@@ -715,6 +718,7 @@ def load_fuel_log(cfg: CairnConfig, fuel_log_path: Path | None = None) -> FuelLo
                     date_str=date_str,
                     time_local=t_loc,
                     location=str(we.get("location") or "Water Source").strip(),
+                    remaining_l=float(rem_l) if rem_l is not None else None,
                     refill_to_l=float(r_to) if r_to is not None else None,
                     add_l=float(add_l) if add_l is not None else None,
                     trash_drop=bool(we.get("trash_drop", False)),
@@ -799,10 +803,16 @@ class _PackStateTimeline:
 
         self._ramps: list[tuple[float, float, float, float, float, float, float, float]] = []
         self._steps: list[tuple[float, str, float, float, float, float]] = []
+        self._water_events: list[tuple[float, float | None, float | None, float | None]] = []
+        self._water_segments: list[tuple[float, float, float | None, float | None]] = []
+        self._eat_water_draws: list[tuple[float, float]] = []
         self._intake_spans: list[tuple[float, float, float, float]] = []
 
         self._build_schedule()
         self._steps.sort(key=lambda x: x[0])
+        self._water_events.sort(key=lambda x: x[0])
+        self._eat_water_draws.sort(key=lambda x: x[0])
+        self._build_water_segments()
 
     def _day_bounds_utc(self, date_str: str) -> tuple[float, float]:
         """Return ``(day_start_ts, day_end_ts)`` in UTC seconds for ``date_str``."""
@@ -844,6 +854,8 @@ class _PackStateTimeline:
                     self._intake_spans.append((ts, ts, ev.kcal, ev.carbs_g))
                     if ev.carried:
                         self._steps.append((ts, "eat", ev.net_g, ev.packaging_g, fuel_g, w_mix_l))
+                        if w_mix_l > 0.0:
+                            self._eat_water_draws.append((ts, w_mix_l))
                 else:
                     t0, t1 = self._default_window_for_phase(date_str, ev.phase)
                     self._intake_spans.append((t0, t1, ev.kcal, ev.carbs_g))
@@ -858,10 +870,8 @@ class _PackStateTimeline:
                 else:
                     ts = d0 + 12.0 * 3600.0
 
-                if we.refill_to_l is not None:
-                    self._steps.append((ts, "water_set", we.refill_to_l, 0.0, 0.0, 0.0))
-                elif we.add_l is not None:
-                    self._steps.append((ts, "water_add", we.add_l, 0.0, 0.0, 0.0))
+                if we.remaining_l is not None or we.refill_to_l is not None or we.add_l is not None:
+                    self._water_events.append((ts, we.remaining_l, we.refill_to_l, we.add_l))
                 if we.trash_drop:
                     td_g = (we.trash_drop_lb * G_PER_LB) if we.trash_drop_lb is not None else -1.0
                     self._steps.append((ts, "trash_drop", td_g, 0.0, 0.0, 0.0))
@@ -904,21 +914,86 @@ class _PackStateTimeline:
             if ov > 0.0:
                 mix_l += w_mix_l * (ov / (r1 - r0))
 
+        for e_ts, e_mix_l in self._eat_water_draws:
+            if t_a < e_ts <= t_b:
+                mix_l += e_mix_l
+
         return drink_l + mix_l
 
-    def evaluate(self, t_utc: float) -> PackMassBreakdown:
-        """Return the exact ``PackMassBreakdown`` (in pounds) at UTC timestamp ``t_utc``."""
+    def _build_water_segments(self) -> None:
+        """Build piecewise water-carry segments honoring observed ``remaining_l`` anchors."""
         if self._trail_windows:
             t_origin = min(w0 for w0, _ in self._trail_windows.values())
+        elif self._water_events:
+            t_origin = self._water_events[0][0]
         elif self._steps:
             t_origin = self._steps[0][0]
         else:
-            t_origin = t_utc
+            return
 
+        cur_t = t_origin
+        cur_w = max(0.0, min(self._max_water_l, self._spec.pack.initial_water_l))
+        self._water_segments = []
+
+        for ts, rem_l, refill_l, add_l in self._water_events:
+            if ts < cur_t:
+                # Pre-trailhead update before origin
+                if refill_l is not None:
+                    cur_w = max(0.0, min(self._max_water_l, refill_l))
+                elif rem_l is not None:
+                    cur_w = max(0.0, min(self._max_water_l, rem_l))
+                elif add_l is not None:
+                    cur_w = max(0.0, min(self._max_water_l, cur_w + add_l))
+                continue
+
+            if rem_l is not None:
+                arr_w = max(0.0, min(self._max_water_l, rem_l))
+                self._water_segments.append((cur_t, cur_w, ts, arr_w))
+            else:
+                arr_w = max(0.0, cur_w - self._water_drain_between(cur_t, ts))
+                self._water_segments.append((cur_t, cur_w, ts, None))
+
+            if refill_l is not None:
+                cur_w = max(0.0, min(self._max_water_l, refill_l))
+            elif add_l is not None:
+                cur_w = max(0.0, min(self._max_water_l, arr_w + add_l))
+            else:
+                cur_w = arr_w
+            cur_t = ts
+
+        self._water_segments.append((cur_t, cur_w, None, None))
+
+    def _water_at(self, t_utc: float) -> float:
+        """Evaluate carried water (liters) at ``t_utc`` using anchored or rate-based segments."""
+        if not self._water_segments:
+            return max(0.0, min(self._max_water_l, self._spec.pack.initial_water_l))
+        if t_utc <= self._water_segments[0][0]:
+            return self._water_segments[0][1]
+
+        for t_a, w_start, t_b, w_end in self._water_segments:
+            if t_b is None:
+                return max(0.0, w_start - self._water_drain_between(t_a, t_utc))
+            if t_utc < t_b:
+                if t_utc <= t_a:
+                    return w_start
+                if w_end is not None:
+                    total_drain = self._water_drain_between(t_a, t_b)
+                    if total_drain > 1e-9:
+                        frac = self._water_drain_between(t_a, t_utc) / total_drain
+                    else:
+                        frac = (t_utc - t_a) / max(1.0, t_b - t_a)
+                    frac = max(0.0, min(1.0, frac))
+                    return max(0.0, min(self._max_water_l, w_start + (w_end - w_start) * frac))
+                return max(0.0, w_start - self._water_drain_between(t_a, t_utc))
+
+        last_t, last_w, _, _ = self._water_segments[-1]
+        return max(0.0, last_w - self._water_drain_between(last_t, t_utc))
+
+    def evaluate(self, t_utc: float) -> PackMassBreakdown:
+        """Return the exact ``PackMassBreakdown`` (in pounds) at UTC timestamp ``t_utc``."""
         food_g = self._init_food_g
         trash_g = 0.0
         fuel_g = self._init_fuel_g
-        water_l = self._spec.pack.initial_water_l
         pack_delta_lb = 0.0
 
         for r0, r1, net_g, pkg_g, r_fuel_g, _w_mix_l, _kc, _cg in self._ramps:
@@ -929,22 +1004,13 @@ class _PackStateTimeline:
             trash_g += pkg_g * frac
             fuel_g -= r_fuel_g * frac
 
-        cur_t = min(t_origin, t_utc)
-        for ts, kind, v1, v2, v3, v4 in self._steps:
+        for ts, kind, v1, v2, v3, _v4 in self._steps:
             if ts > t_utc:
                 break
-            if ts > cur_t:
-                water_l = max(0.0, water_l - self._water_drain_between(cur_t, ts))
-                cur_t = ts
             if kind == "eat":
                 food_g -= (v1 + v2)
                 trash_g += v2
                 fuel_g -= v3
-                water_l = max(0.0, water_l - v4)
-            elif kind == "water_set":
-                water_l = max(0.0, min(self._max_water_l, v1))
-            elif kind == "water_add":
-                water_l = max(0.0, min(self._max_water_l, water_l + v1))
             elif kind == "trash_drop":
                 if v1 < 0.0:
                     trash_g = 0.0
@@ -959,8 +1025,7 @@ class _PackStateTimeline:
             elif kind == "pack_delta":
                 pack_delta_lb += v1
 
-        if t_utc > cur_t:
-            water_l = max(0.0, water_l - self._water_drain_between(cur_t, t_utc))
+        water_l = self._water_at(t_utc)
 
         food_lb = max(0.0, food_g / G_PER_LB)
         trash_lb = max(0.0, trash_g / G_PER_LB)
@@ -1161,6 +1226,12 @@ def analyze_trip_energy(
         ]
         sm_eles_m = _smooth_elevations_m(raw_eles_m, cfg.telemetry.ele_smooth_window)
 
+        # Precompute cumulative 2D distance (m) for rolling-window grade on short dense steps
+        cum_d_m = [0.0]
+        for k in range(len(pts) - 1):
+            cum_d_m.append(cum_d_m[-1] + haversine_m(pts[k]["lat"], pts[k]["lon"], pts[k + 1]["lat"], pts[k + 1]["lon"]))
+        min_grade_m = max(12.0, min_grade_ft / FT_PER_M)
+
         day_start_loc = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=local_tz)
         day_end_loc = day_start_loc + timedelta(days=1)
         hour_buckets: dict[int, dict[str, float]] = {}
@@ -1270,7 +1341,29 @@ def analyze_trip_energy(
                 if e0_m is not None and e1_m is not None and m_to_ft(d_m) >= min_grade_ft:
                     grade_pct = 100.0 * (e1_m - e0_m) / max(0.1, d_m)
                 else:
-                    grade_pct = 0.0
+                    # Expand symmetrically across neighboring points until spanning >= min_grade_m
+                    lo_i, hi_i = i, i + 1
+                    n_pts = len(pts)
+                    while (cum_d_m[hi_i] - cum_d_m[lo_i]) < min_grade_m and (hi_i - lo_i) < 16:
+                        moved = False
+                        if lo_i > 0 and (float(pts[lo_i]["ts"]) - float(pts[lo_i - 1]["ts"])) <= max_gap_sec:
+                            lo_i -= 1
+                            moved = True
+                        if (
+                            (cum_d_m[hi_i] - cum_d_m[lo_i]) < min_grade_m
+                            and hi_i + 1 < n_pts
+                            and (float(pts[hi_i + 1]["ts"]) - float(pts[hi_i]["ts"])) <= max_gap_sec
+                        ):
+                            hi_i += 1
+                            moved = True
+                        if not moved:
+                            break
+                    span_m = cum_d_m[hi_i] - cum_d_m[lo_i]
+                    elo, ehi = sm_eles_m[lo_i], sm_eles_m[hi_i]
+                    if elo is not None and ehi is not None and span_m >= (min_grade_ft / FT_PER_M):
+                        grade_pct = 100.0 * (ehi - elo) / span_m
+                    else:
+                        grade_pct = 0.0
                 w_kg = looney_lcda_w_per_kg(
                     speed_mps, grade_pct, load_ratio, terrain_factor, m_rest, stand_w, grade_clamp, max_speed
                 )
@@ -1366,8 +1459,8 @@ def analyze_trip_energy(
         cum_net_kcal += net_bal
 
         trail_hr = (moving_sec + trail_rest_sec) / 3600.0
-        trail_carbs = sum(e.carbs_g for e in intake_events if e.phase == "trail")
-        trail_carbs_hr = (trail_carbs / trail_hr) if trail_hr > 0.1 else None
+        _trail_in_kcal, trail_carbs = state_tl.intake_in_window(t_gpx0, t_gpx1)
+        trail_carbs_hr = (trail_carbs / trail_hr) if (trail_hr > 0.1 and trail_carbs > 0.0) else None
         trail_burn_hr = ((trail_moving_kcal + trail_rest_kcal) / trail_hr) if trail_hr > 0.1 else None
 
         hr_est_kcal: float | None = None
@@ -1463,6 +1556,7 @@ def analyze_trip_energy(
                     cumulative_net_kcal=running_hr_cum,
                     hr_avg_bpm=bh.hr_avg_bpm if bh is not None else None,
                     cgm_avg_mg_dl=bh.glucose_avg_mg_dl if bh is not None else None,
+                    base_weight_lb=max(0.0, st_h.base_and_container_lb + st_h.pack_delta_lb),
                 )
             )
 

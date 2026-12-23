@@ -54,15 +54,16 @@ def render_energy_chart(report: TripEnergyReport, out_path: Path) -> Path:
     )
 
     xs_h = [r.hour_local.replace(tzinfo=None) for r in report.hourly_rows]
-    base_y = [report.spec.pack.base_weight_lb + report.spec.pack.food_container_lb for _ in report.hourly_rows]
+    base_y = [r.base_weight_lb for r in report.hourly_rows]
     food_y = [b + r.food_rem_lb + r.trash_lb for b, r in zip(base_y, report.hourly_rows)]
-    tot_y = [r.pack_weight_lb for r in report.hourly_rows]
+    tot_y = [max(fy, r.pack_weight_lb) for fy, r in zip(food_y, report.hourly_rows)]
 
     ax_pk.set_facecolor(panel_bg)
     ax_pk.fill_between(xs_h, 0.0, base_y, color="#475569", alpha=0.70, label="Base Gear + Containers")
     ax_pk.fill_between(xs_h, base_y, food_y, color="#F59E0B", alpha=0.65, label="Food + Trash")
     ax_pk.fill_between(xs_h, food_y, tot_y, color="#38BDF8", alpha=0.65, label="Water Carry")
     ax_pk.plot(xs_h, tot_y, color="#F8FAFC", linewidth=1.6, label="Total Pack (lb)")
+    ax_pk.set_ylim(0.0, max(10.0, max(tot_y) * 1.18))
     ax_pk.set_ylabel("Pack Weight (lb)", color=fg, fontsize=10, fontweight="bold")
     ax_pk.set_title(
         f"Trip Energy, Fueling & Pack-Weight Profile  |  Start {report.pack_start_lb:.1f} lb -> "
@@ -95,9 +96,16 @@ def render_energy_chart(report: TripEnergyReport, out_path: Path) -> Path:
     ax_day.grid(True, axis="y", color=grid_c, alpha=0.45, linewidth=0.6)
     ax_day.tick_params(colors=muted, labelsize=8.5)
 
+    max_daily_bar = max([1000.0] + tdee_vals + int_vals)
+    ax_day.set_ylim(0.0, max_daily_bar * 1.22)
+
     ax_cum = ax_day.twinx()
     ax_cum.plot(x_idx, cum_vals, color="#A855F7", marker="o", linewidth=2.0, markersize=5, label="Cumulative Balance")
     ax_cum.axhline(0.0, color=muted, linestyle="--", linewidth=0.9, alpha=0.7)
+    c_lo = min(0.0, min(cum_vals))
+    c_hi = max(0.0, max(cum_vals))
+    c_span = max(500.0, c_hi - c_lo)
+    ax_cum.set_ylim(c_lo - 0.12 * c_span, c_hi + 0.25 * c_span)
     ax_cum.set_ylabel("Cumulative Balance (kcal)", color="#C084FC", fontsize=9.5, fontweight="bold")
     ax_cum.tick_params(colors="#C084FC", labelsize=8.5)
     for sp in ax_day.spines.values():
@@ -107,11 +115,12 @@ def render_energy_chart(report: TripEnergyReport, out_path: Path) -> Path:
 
     h1, l1 = ax_day.get_legend_handles_labels()
     h2, l2 = ax_cum.get_legend_handles_labels()
-    ax_day.legend(h1 + h2, l1 + l2, loc="upper right", facecolor=bg, edgecolor=grid_c, labelcolor=fg, fontsize=8.5, ncol=3)
+    ax_day.legend(h1 + h2, l1 + l2, loc="upper left", facecolor=bg, edgecolor=grid_c, labelcolor=fg, fontsize=8.5, ncol=3)
 
     ax_hr.set_facecolor(panel_bg)
     burn_y = [r.total_burn_kcal for r in report.hourly_rows]
     ax_hr.bar(xs_h, burn_y, width=0.038, color="#FB923C", alpha=0.78, label="Hourly Burn (kcal/hr)")
+    ax_hr.set_ylim(0.0, max(100.0, max(burn_y) * 1.18))
     ax_hr.set_ylabel("Burn Rate (kcal/hr)", color=fg, fontsize=10, fontweight="bold")
     ax_hr.set_xlabel(f"Local Time ({report.tz_label})", color=muted, fontsize=9.5)
     ax_hr.grid(True, color=grid_c, alpha=0.45, linewidth=0.6)
