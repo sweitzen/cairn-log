@@ -98,6 +98,7 @@ cairn-log/
             ├── biometrics_chart.png # Optional hourly steps, HR & CGM chart (`cairn biometrics --chart`)
             ├── energy_log.md        # Optional Looney LCDA burn & pack-weight log (`cairn energy`)
             ├── energy_chart.png     # Optional 3-panel pack/balance/CGM chart (`cairn energy --chart`)
+            ├── _scenarios/          # Optional non-destructive `--compare` / `--what-if` / `--sweep` outputs
             ├── trip_annotated.gpx
             ├── _bundles/            # Cross-day LLM review bundles (`cairn bundle` / `unbundle`)
             └── 2026-11-21/
@@ -132,7 +133,7 @@ cairn-log/
 | **`excel`** | Build multi-tab `output/gpx_tracks.xlsx` (GPX + auto `Weather_Summary` & `Biometrics_Summary`, opt-in `--weather-hourly` / `--biometrics-hourly`, `--no-weather`, `--no-biometrics`) & optional Google Sheet (`--sheet-title`, `--drive-folder`, `--upload-only`) | `python cairn.py excel --local-only --weather-hourly --biometrics-hourly` |
 | **`weather`** | Ingest Govee ZIP/CSV exports into `shared/telemetry.sqlite` (`--ingest`, `--source`, `--device`, `--force`) & analyze microclimate (`weather_log.md`, `--chart`, `--archive-slice`) | `python cairn.py weather --ingest` / `python cairn.py weather --chart --archive-slice` |
 | **`biometrics`** | Ingest Google Fit `.zip`, LibreView CGM `.csv`, and Garmin `.fit` into `shared/telemetry.sqlite` (`--ingest`, `--source`, `--tz-window`, `--no-timeline-tz`, `--force`) & analyze movement, stride, vehicle flags & CGM (`--chart`, `--archive-slice`, `--export-gpx`, `--export-wide`) | `python cairn.py biometrics --ingest` / `python cairn.py biometrics --chart --archive-slice` |
-| **`energy`** | Model Looney LCDA metabolic burn (+ 10% TEF), pack-weight decay, macros & CGM alignment from `fuel_log.yml` (`--chart`, `--export-wide`, `--archive-snapshot`, `--no-tef`) | `python cairn.py energy --chart` / `python cairn.py energy --export-wide energy_1h.csv --with-weather` |
+| **`energy`** | Model Looney LCDA metabolic burn (+ 10% TEF), pack-weight decay, macros & CGM alignment from `fuel_log.yml` (`--chart`, `--export-wide`, `--archive-snapshot`, `--no-tef`), plus non-destructive counterfactuals (`--what-if`, `--compare`, `--sweep`) | `python cairn.py energy --chart` / `python cairn.py energy --compare --chart` / `python cairn.py energy --sweep base_weight_lb=10,12,14.4,18 --chart` |
 | **`units`** | Partition media into ≤ 24-item story units (`DayXX_YY/`), `manifest.md` & optional contact sheets (`--no-copy`, `--sheets`, `--no-weather`, `--no-biometrics`, `--include-private-notes`) | `python cairn.py units --all --no-copy` / `python cairn.py units --day 1 --sheets` |
 | **`sync-splits`** | Capture manual `output/<date>/DayXX_YY/` splits (`story_units.manual_splits`) and/or culled photos (`media.exclude_files`) into `trip.yml` | `python cairn.py sync-splits --with-excludes` / `python cairn.py sync-splits --excludes-only --dry-run` |
 | **`bundle`** | Combine unit descriptions (`DayXX_all.md`), build compact summary input (`--for-summary`), or bundle summaries (`--summaries`) | `python cairn.py bundle` / `python cairn.py bundle --for-summary` |

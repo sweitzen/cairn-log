@@ -341,5 +341,173 @@ class TestEnergyEngineAndPipeline(unittest.TestCase):
                 self.assertGreaterEqual(hr.pack_weight_lb + 1e-6, hr.base_weight_lb + hr.food_rem_lb + hr.trash_lb)
 
 
+    def test_scenarios_what_if_compare_and_numeric_sweep(self) -> None:
+        """Verify named scenarios (with extends), ad-hoc --what-if, --compare chart, --sweep curve & isolation."""
+        from datetime import timezone
+        from cairn_log.cli import main as cli_main
+        from cairn_log.core.energy import parse_sweep_spec
+
+        # Verify range & list sweep syntax parsing
+        p1, v1 = parse_sweep_spec("base_weight_lb=10,12,14.4,18")
+        self.assertEqual(p1, "base_weight_lb")
+        self.assertEqual(v1, [10.0, 12.0, 14.4, 18.0])
+        p2, v2 = parse_sweep_spec("eta=1.0:1.4:0.2")
+        self.assertEqual(p2, "terrain_factor")
+        self.assertEqual(v2, [1.0, 1.2, 1.4])
+
+        mst = timezone(timedelta(hours=-7))
+        orig_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            shutil.copy2(REPO_ROOT / "config.yml", t / "config.yml")
+            (t / "shared").mkdir()
+            (t / "shared" / "athlete_profile.yml").write_text(
+                "body_weight_lb: 165.0\nheight_in: 65.0\nage: 56\nsex: male\n",
+                encoding="utf-8",
+            )
+            (t / "shared" / "food_catalog.yml").write_text(
+                "items:\n"
+                "  recpak_coffee:\n"
+                "    label: 'RecPak: Coffee'\n"
+                "    gross_g: 188.0\n"
+                "    net_g: 166.0\n"
+                "    kcal: 700\n"
+                "    carbs_g: 87\n"
+                "    fat_g: 19\n"
+                "    protein_g: 43\n"
+                "    water_mix_ml: 350\n"
+                "  macadamia_dough:\n"
+                "    label: 'Macadamia Dough'\n"
+                "    gross_g: 75.0\n"
+                "    net_g: 70.0\n"
+                "    kcal: 400\n"
+                "    carbs_g: 20\n"
+                "    fat_g: 34\n"
+                "    protein_g: 14\n"
+                "    water_mix_ml: 0\n"
+                "  skratch_super_high_carb:\n"
+                "    label: 'Skratch Super High-Carb'\n"
+                "    gross_g: 56.0\n"
+                "    net_g: 53.0\n"
+                "    kcal: 200\n"
+                "    carbs_g: 50\n"
+                "    water_mix_ml: 600\n",
+                encoding="utf-8",
+            )
+
+            td = t / "trips" / "2026-11-28-scen-test"
+            (td / "gpx").mkdir(parents=True)
+            (td / "output").mkdir(parents=True)
+            (td / "trip.yml").write_text("trip:\n  timezone: America/Phoenix\n  timezone_label: MST\n", encoding="utf-8")
+
+            # Write a 1-day GPX 1.1 climb track
+            gpx_lines = [
+                '<?xml version="1.0" encoding="UTF-8"?>',
+                '<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1">',
+                "  <trk><name>Test Climb</name><trkseg>",
+            ]
+            t0 = datetime(2026, 11, 28, 8, 0, tzinfo=mst)
+            for k in range(41):
+                tk = (t0 + timedelta(minutes=k * 3)).astimezone(timezone.utc)
+                lat = 36.0600 + k * 0.001
+                ele_m = 1000.0 + k * 15.0
+                gpx_lines.append(
+                    f'    <trkpt lat="{lat:.6f}" lon="-112.200000"><ele>{ele_m:.1f}</ele><time>{tk:%Y-%m-%dT%H:%M:%SZ}</time></trkpt>'
+                )
+            gpx_lines.extend(["  </trkseg></trk>", "</gpx>"])
+            (td / "gpx" / "20261128-test-climb.gpx").write_text("\n".join(gpx_lines), encoding="utf-8")
+
+            (td / "fuel_log.yml").write_text(
+                "schema_version: 1\n"
+                "pack:\n"
+                "  base_weight_lb: 14.4\n"
+                "  food_container_lb: 1.0\n"
+                "  initial_water_l: 4.0\n"
+                "  max_water_capacity_l: 8.0\n"
+                "  default_terrain_factor: 1.20\n"
+                "  initial_food_gross_lb: 5.0\n"
+                "days:\n"
+                "  '2026-11-28':\n"
+                "    terrain_factor: 1.20\n"
+                "    water:\n"
+                "      - time: '10:00'\n"
+                "        location: 'Summit'\n"
+                "        remaining_l: 2.5\n"
+                "    pack_events:\n"
+                "      - time: '11:00'\n"
+                "        kind: food_giveaway\n"
+                "        delta_lb: -1.0\n"
+                "    intake:\n"
+                "      - label: 'Town breakfast'\n"
+                "        phase: pre_hike\n"
+                "        carried: false\n"
+                "        kcal: 800\n"
+                "      - item: recpak_coffee\n"
+                "        qty: 3\n"
+                "        phase: trail\n"
+                "      - item: macadamia_dough\n"
+                "        qty: 2\n"
+                "        phase: trail\n"
+                "scenarios:\n"
+                "  lean_recpaks:\n"
+                "    label: '3 RecPaks Only'\n"
+                "    pack:\n"
+                "      initial_food_gross_lb: null\n"
+                "      food_container_lb: 0.75\n"
+                "    intake_rules:\n"
+                "      keep_items: [recpak_coffee]\n"
+                "      keep_off_pack: true\n"
+                "    drop_pack_events: [food_giveaway]\n"
+                "  lean_plus_carbs:\n"
+                "    label: '3 RecPaks + Climb Carbs'\n"
+                "    extends: lean_recpaks\n"
+                "    days:\n"
+                "      '2026-11-28':\n"
+                "        add_intake:\n"
+                "          - item: skratch_super_high_carb\n"
+                "            qty: 2\n"
+                "            phase: trail\n",
+                encoding="utf-8",
+            )
+
+            try:
+                os.chdir(t)
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    # 1. Named --compare (all scenarios) + overlay chart
+                    self.assertEqual(cli_main(["energy", "--compare", "--chart"]), 0)
+                    # Canonical output/energy_log.md must NOT be created by --compare
+                    self.assertFalse((td / "output" / "energy_log.md").exists())
+                    comp_md = td / "output" / "_scenarios" / "energy_compare.md"
+                    comp_png = td / "output" / "_scenarios" / "energy_compare.png"
+                    self.assertTrue(comp_md.is_file())
+                    self.assertTrue(comp_png.is_file())
+                    comp_txt = comp_md.read_text(encoding="utf-8")
+                    self.assertIn("Baseline (Actual)", comp_txt)
+                    self.assertIn("3 RecPaks Only", comp_txt)
+                    self.assertIn("3 RecPaks + Climb Carbs", comp_txt)
+
+                    # 2. Ad-hoc --what-if CLI override (--drop-items + --base-weight-lb)
+                    self.assertEqual(
+                        cli_main(["energy", "--what-if", "--drop-items", "macadamia_dough", "--base-weight-lb", "11.0", "--dry-run"]),
+                        0,
+                    )
+
+                    # 3. Numeric --sweep + sensitivity chart
+                    self.assertEqual(
+                        cli_main(["energy", "--sweep", "base_weight_lb=10,14.4,20", "--chart"]),
+                        0,
+                    )
+                    sw_md = td / "output" / "_scenarios" / "energy_sweep_base_weight_lb.md"
+                    sw_png = td / "output" / "_scenarios" / "energy_sweep_base_weight_lb.png"
+                    self.assertTrue(sw_md.is_file())
+                    self.assertTrue(sw_png.is_file())
+                    self.assertIn("Average Sensitivity:", sw_md.read_text(encoding="utf-8"))
+                    # Still zero canonical files touched
+                    self.assertFalse((td / "output" / "energy_log.md").exists())
+            finally:
+                os.chdir(orig_cwd)
+
+
 if __name__ == "__main__":
     unittest.main()
