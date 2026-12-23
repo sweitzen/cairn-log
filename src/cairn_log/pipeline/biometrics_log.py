@@ -191,6 +191,11 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
         ),
     )
     parser.add_argument(
+        "--no-timeline-tz",
+        action="store_true",
+        help="Disable automatic travel timezone window inference from shared/Timeline.json during LibreView ingest.",
+    )
+    parser.add_argument(
         "--force",
         action="store_true",
         help="Re-ingest files even if their SHA-256 hash is already recorded in ingest_log.",
@@ -284,12 +289,14 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
     if getattr(args, "ingest", False):
         raw_tz_specs = getattr(args, "tz_windows", None) or []
         cli_tz_windows = [parse_tz_window_cli_spec(s) for s in raw_tz_specs]
+        use_tl_tz = False if getattr(args, "no_timeline_tz", False) else None
         ingested = ingest_biometrics_sources(
             cfg,
             source_paths=getattr(args, "source_paths", None),
             force=bool(getattr(args, "force", False)),
             dry_run=args.dry_run,
             tz_windows=cli_tz_windows or None,
+            use_timeline_tz=use_tl_tz,
         )
         if not ingested:
             print(
@@ -305,9 +312,10 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
                     )
                 else:
                     prefix = "[DRY-RUN]" if r.dry_run else "[OK]"
+                    tz_bit = f"; tz_windows: {r.tz_windows_summary}" if r.tz_windows_summary else ""
                     print(
                         f"  {prefix} {r.source_path.name} [{r.adapter}] -> {r.target_db} "
-                        f"(steps +{r.step_rows_new:,}, samples +{r.sample_rows_new:,}, sleep +{r.sleep_rows_new:,}; {span})"
+                        f"(steps +{r.step_rows_new:,}, samples +{r.sample_rows_new:,}, sleep +{r.sleep_rows_new:,}; {span}{tz_bit})"
                     )
         if ingest_only:
             return 0

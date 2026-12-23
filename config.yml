@@ -53,6 +53,7 @@ paths:
   # Shared multi-year Google Timeline JSON, unified SQLite telemetry store & raw drop-ins (optional, gitignored).
   # Trip folders can also override with their own `Timeline.json` or `weather/` CSV archive slice.
   shared_timeline_json: "shared/Timeline.json"
+  shared_timezone_windows: "shared/timezone_windows.yml"
   shared_weather_dir: "shared"
   shared_biometrics_dir: "shared"
   telemetry_db: "shared/telemetry.sqlite"
@@ -347,11 +348,8 @@ biometrics:
     home_timezone_fallback_offset_hours: -6
     include_scans: true                  # Store Record Type 1 manual scans as `glucose_scan_mg_dl`
     source_id: "libreview_cgm"           # Canonical device_id collapsing cross-serial phone upgrades
-    timezone_windows: []                 # Optional travel overrides (or pass --tz-window on --ingest)
-    # Example travel wall-clock override:
-    # - start: "2026-11-21 06:55"
-    #   end: "2026-11-30 11:45"
-    #   timezone: "America/Phoenix" 
+    use_timeline_tz: true                # Auto-infer travel timezones from shared/Timeline.json (snap to CSV flips)
+    timezone_windows: []                 # Keep personal travel dates in shared/timezone_windows.yml or trip.yml
 
   # Trail movement, rest, vehicle, and terrain-roughness analysis parameters
   analysis:

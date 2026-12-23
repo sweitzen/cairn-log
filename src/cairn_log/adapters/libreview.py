@@ -66,6 +66,8 @@ class LibreViewTzWindow:
     end_naive: datetime
     tz: tzinfo
     tz_name: str = ""
+    snappable: bool = False
+    source: str = "config"
 
 
 @dataclass(frozen=True)
@@ -268,19 +270,27 @@ def _assign_duplicate_run_tzs(
     if _is_dst_fallback_hour(mid_dt, active_tz):
         return active_tz, 0, active_tz, 1
 
-    # Case 2: Westbound travel boundary matching a configured timezone window
+    # Case 2: Westbound travel boundary matching a configured/inferred timezone window
     cand_win = win
     if cand_win is None:
         for w in windows:
             if (run_dts[0] - timedelta(hours=24)) <= w.start_naive <= (run_dts[-1] + timedelta(hours=2)):
                 cand_win = w
                 break
+            if (run_dts[0] - timedelta(hours=2)) <= w.end_naive <= (run_dts[-1] + timedelta(hours=24)):
+                cand_win = w
+                break
 
     if cand_win is not None:
         home_off = mid_dt.replace(tzinfo=home_tz, fold=0).utcoffset()
         win_off = mid_dt.replace(tzinfo=cand_win.tz, fold=0).utcoffset()
-        if home_off is not None and win_off is not None and win_off < home_off:
-            return home_tz, 0, cand_win.tz, 0
+        if home_off is not None and win_off is not None:
+            if win_off < home_off:
+                # Westbound entry (e.g., CST -6 -> MST -7): earlier track is home_tz, later is travel tz
+                return home_tz, 0, cand_win.tz, 0
+            if win_off > home_off:
+                # Westbound exit (e.g., EST -5 -> CST -6): earlier track is travel tz, later is home_tz
+                return cand_win.tz, 0, home_tz, 0
         if win_off is not None:
             earlier_tz = timezone(win_off + timedelta(hours=1))
             return earlier_tz, 0, cand_win.tz, 0
@@ -289,6 +299,122 @@ def _assign_duplicate_run_tzs(
     base_off = mid_dt.replace(tzinfo=active_tz, fold=0).utcoffset() or timedelta(0)
     west_tz = timezone(base_off - timedelta(hours=1))
     return active_tz, 0, west_tz, 0
+
+
+def _snap_timeline_windows(
+    windows: Sequence[LibreViewTzWindow],
+    hist_by_block: dict[tuple[str, str], dict[datetime, list[float]]],
+    home_tz: tzinfo,
+) -> tuple[LibreViewTzWindow, ...]:
+    """Refine coarse ``snappable=True`` Timeline windows to exact LibreView clock-flip minutes.
+
+    Uses two physical signatures already present in the LibreView CSV:
+      - Westbound clock fall-back -> contiguous duplicate wall-clock hour (snaps to run start/end)
+      - Eastbound clock jump-forward -> single ~60-min (or ~120-min) forward gap matching ``|Δoffset|``
+    Explicit (``snappable=False``) windows are returned verbatim.
+    """
+    if not windows or not any(w.snappable for w in windows):
+        return tuple(windows)
+
+    dup_runs: list[tuple[datetime, datetime]] = []
+    fwd_gaps: list[tuple[datetime, datetime, float]] = []
+
+    for dt_map in hist_by_block.values():
+        ordered = sorted(dt_map.keys())
+        n = len(ordered)
+        i = 0
+        while i < n:
+            if len(dt_map[ordered[i]]) >= 2:
+                j = i
+                while j < n and len(dt_map[ordered[j]]) >= 2:
+                    if j > i and (ordered[j] - ordered[j - 1]) > timedelta(minutes=25):
+                        break
+                    j += 1
+                mid = ordered[(i + j - 1) // 2]
+                if not _is_dst_fallback_hour(mid, home_tz):
+                    dup_runs.append((ordered[i], ordered[j - 1]))
+                i = j
+            else:
+                i += 1
+        for d0, d1 in zip(ordered, ordered[1:]):
+            gap_m = (d1 - d0).total_seconds() / 60.0
+            if 45.0 <= gap_m <= 205.0:
+                fwd_gaps.append((d0, d1, gap_m))
+
+    snapped: list[LibreViewTzWindow] = []
+    for w in windows:
+        if not w.snappable:
+            snapped.append(w)
+            continue
+
+        new_start = w.start_naive
+        new_end = w.end_naive
+
+        w_off_s = w.start_naive.replace(tzinfo=w.tz, fold=0).utcoffset() or timedelta(0)
+        h_off_s = w.start_naive.replace(tzinfo=home_tz, fold=0).utcoffset() or timedelta(0)
+        delta_s_min = (w_off_s - h_off_s).total_seconds() / 60.0
+
+        # Entry snap: search [-4h, +2h] around Timeline's first travel anchor
+        if delta_s_min < 0:
+            cands = [
+                (abs((r0 - w.start_naive).total_seconds()), r0)
+                for r0, _r1 in dup_runs
+                if (w.start_naive - timedelta(hours=4)) <= r0 <= (w.start_naive + timedelta(hours=2))
+            ]
+            if cands:
+                cands.sort(key=lambda x: x[0])
+                new_start = cands[0][1]
+        elif delta_s_min > 0:
+            cands = [
+                (abs((d1 - w.start_naive).total_seconds()), d1)
+                for _d0, d1, gm in fwd_gaps
+                if (delta_s_min - 15.0) <= gm <= (delta_s_min + 25.0)
+                and (w.start_naive - timedelta(hours=4)) <= d1 <= (w.start_naive + timedelta(hours=2))
+            ]
+            if cands:
+                cands.sort(key=lambda x: x[0])
+                new_start = cands[0][1]
+
+        w_off_e = w.end_naive.replace(tzinfo=w.tz, fold=0).utcoffset() or timedelta(0)
+        h_off_e = w.end_naive.replace(tzinfo=home_tz, fold=0).utcoffset() or timedelta(0)
+        delta_e_min = (h_off_e - w_off_e).total_seconds() / 60.0
+
+        # Exit snap: search [-2h, +4h] around Timeline's last travel anchor
+        if delta_e_min > 0:
+            cands = [
+                (abs((d0 - w.end_naive).total_seconds()), d0)
+                for d0, _d1, gm in fwd_gaps
+                if (delta_e_min - 15.0) <= gm <= (delta_e_min + 25.0)
+                and (w.end_naive - timedelta(hours=2)) <= d0 <= (w.end_naive + timedelta(hours=4))
+            ]
+            if cands:
+                cands.sort(key=lambda x: x[0])
+                new_end = cands[0][1]
+        elif delta_e_min < 0:
+            cands = [
+                (abs((r1 - w.end_naive).total_seconds()), r1)
+                for _r0, r1 in dup_runs
+                if (w.end_naive - timedelta(hours=2)) <= r1 <= (w.end_naive + timedelta(hours=4))
+            ]
+            if cands:
+                cands.sort(key=lambda x: x[0])
+                new_end = cands[0][1]
+
+        if new_end < new_start:
+            new_start, new_end = w.start_naive, w.end_naive
+
+        snapped.append(
+            LibreViewTzWindow(
+                start_naive=new_start,
+                end_naive=new_end,
+                tz=w.tz,
+                tz_name=w.tz_name,
+                snappable=w.snappable,
+                source=w.source,
+            )
+        )
+
+    return tuple(snapped)
 
 
 def parse_libreview_csv(
@@ -375,6 +501,8 @@ def parse_libreview_csv(
             else:
                 skipped_event_rows += 1
 
+    effective_windows = _snap_timeline_windows(timezone_windows, hist_by_block, home_tz)
+
     dedup_samples: dict[tuple[str, int, str], BioSampleRow] = {}
     deinterleaved_hours = 0
     cross_device_dups = 0
@@ -400,7 +528,7 @@ def parse_libreview_csv(
             dt_cur = ordered_dts[i]
             vals = dt_map[dt_cur]
             if len(vals) == 1:
-                tz_obj, _win = _resolve_active_tz(dt_cur, home_tz, timezone_windows)
+                tz_obj, _win = _resolve_active_tz(dt_cur, home_tz, effective_windows)
                 ts_ms = dt_to_utc_ms(dt_cur.replace(tzinfo=tz_obj, fold=0))
                 _put_sample("glucose_mg_dl", ts_ms, vals[0], 0)
                 i += 1
@@ -423,7 +551,7 @@ def parse_libreview_csv(
                 next_val = dt_map[ordered_dts[j]][0]
 
             t0_vals, t1_vals = _deinterleave_duplicate_hour(prev_val, pairs, next_val)
-            tz0, fold0, tz1, fold1 = _assign_duplicate_run_tzs(run_dts, home_tz, timezone_windows)
+            tz0, fold0, tz1, fold1 = _assign_duplicate_run_tzs(run_dts, home_tz, effective_windows)
             deinterleaved_hours += 1
 
             for d_i, v0, v1 in zip(run_dts, t0_vals, t1_vals):
@@ -435,12 +563,12 @@ def parse_libreview_csv(
             i = j
 
     for dt_naive, val in scan_rows_raw:
-        tz_obj, _win = _resolve_active_tz(dt_naive, home_tz, timezone_windows)
+        tz_obj, _win = _resolve_active_tz(dt_naive, home_tz, effective_windows)
         ts_ms = dt_to_utc_ms(dt_naive.replace(tzinfo=tz_obj, fold=0))
         _put_sample("glucose_scan_mg_dl", ts_ms, val, 1)
 
     for dt_naive, val in strip_rows_raw:
-        tz_obj, _win = _resolve_active_tz(dt_naive, home_tz, timezone_windows)
+        tz_obj, _win = _resolve_active_tz(dt_naive, home_tz, effective_windows)
         ts_ms = dt_to_utc_ms(dt_naive.replace(tzinfo=tz_obj, fold=0))
         _put_sample("glucose_strip_mg_dl", ts_ms, val, 2)
 

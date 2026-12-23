@@ -49,6 +49,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "paths": {
         "trips_dir": "trips",
         "shared_timeline_json": "shared/Timeline.json",
+        "shared_timezone_windows": "shared/timezone_windows.yml",
         "shared_weather_dir": "shared",
         "shared_biometrics_dir": "shared",
         "telemetry_db": "shared/telemetry.sqlite",
@@ -252,6 +253,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "home_timezone_fallback_offset_hours": -6.0,
             "include_scans": True,
             "source_id": "libreview_cgm",
+            "use_timeline_tz": True,
             "timezone_windows": [],
         },
         "analysis": {
@@ -302,6 +304,7 @@ class PathsConfig:
 
     trips_dir: Path
     shared_timeline_json: Path | None
+    shared_timezone_windows: Path
     shared_weather_dir: Path
     shared_biometrics_dir: Path
     telemetry_db: Path
@@ -576,6 +579,7 @@ class BiometricsConfig:
     libreview_home_tz: tzinfo
     libreview_include_scans: bool
     libreview_source_id: str
+    libreview_use_timeline_tz: bool
     libreview_timezone_windows: tuple[LibreViewTimezoneWindowConfig, ...]
     active_window_min: float
     active_min_cadence_spm: float
@@ -935,6 +939,7 @@ def config_to_serializable_dict(cfg: CairnConfig) -> dict[str, Any]:
         "paths": {
             "trips_dir": _p(cfg.paths.trips_dir),
             "shared_timeline_json": _p(cfg.paths.shared_timeline_json),
+            "shared_timezone_windows": _p(cfg.paths.shared_timezone_windows),
             "shared_weather_dir": _p(cfg.paths.shared_weather_dir),
             "shared_biometrics_dir": _p(cfg.paths.shared_biometrics_dir),
             "telemetry_db": _p(cfg.paths.telemetry_db),
@@ -1132,6 +1137,7 @@ def config_to_serializable_dict(cfg: CairnConfig) -> dict[str, Any]:
                 "home_timezone_fallback_offset_hours": cfg.biometrics.libreview_home_timezone_fallback_offset_hours,
                 "include_scans": cfg.biometrics.libreview_include_scans,
                 "source_id": cfg.biometrics.libreview_source_id,
+                "use_timeline_tz": cfg.biometrics.libreview_use_timeline_tz,
                 "timezone_windows": [
                     {"start": w.start, "end": w.end, "timezone": w.timezone_name}
                     for w in cfg.biometrics.libreview_timezone_windows
@@ -1249,6 +1255,7 @@ def load_config(
     p_sec = merged["paths"]
     trip_path_overrides = trip_overrides.get("paths") if isinstance(trip_overrides.get("paths"), dict) else {}
     shared_tl_path = _optional_path(p_sec.get("shared_timeline_json"))
+    shared_tz_win_path = Path(str(p_sec.get("shared_timezone_windows") or "shared/timezone_windows.yml"))
     shared_weather_dir = Path(str(p_sec.get("shared_weather_dir") or "shared"))
     shared_biometrics_dir = Path(str(p_sec.get("shared_biometrics_dir") or "shared"))
     telemetry_db_path = Path(str(p_sec.get("telemetry_db") or "shared/telemetry.sqlite"))
@@ -1302,6 +1309,7 @@ def load_config(
     paths_cfg = PathsConfig(
         trips_dir=trips_dir,
         shared_timeline_json=shared_tl_path,
+        shared_timezone_windows=shared_tz_win_path,
         shared_weather_dir=shared_weather_dir,
         shared_biometrics_dir=shared_biometrics_dir,
         telemetry_db=telemetry_db_path,
@@ -1711,6 +1719,7 @@ def load_config(
         libreview_home_tz=lr_home_tz,
         libreview_include_scans=bool(b_lr.get("include_scans", True)),
         libreview_source_id=str(b_lr.get("source_id") or "libreview_cgm").strip() or "libreview_cgm",
+        libreview_use_timeline_tz=bool(b_lr.get("use_timeline_tz", True)),
         libreview_timezone_windows=tuple(lr_windows),
         active_window_min=max(0.5, float(b_an.get("active_window_min", 2.0))),
         active_min_cadence_spm=max(1.0, float(b_an.get("active_min_cadence_spm", 15.0))),

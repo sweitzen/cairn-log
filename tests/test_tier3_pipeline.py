@@ -1851,5 +1851,160 @@ class TestTier3EndToEndWorkflow(unittest.TestCase):
                 os.chdir(orig_cwd)
 
 
+    def test_timeline_json_auto_tz_windows_and_csv_boundary_snapping(self) -> None:
+        """Verify Timeline.json auto-infers travel TZ windows (ignoring home DST), snaps to CSV flips, & loads shared YAML."""
+        import io
+        from contextlib import redirect_stdout
+        from zoneinfo import ZoneInfo
+        from cairn_log.adapters.libreview import parse_libreview_csv
+        from cairn_log.cli import main as cli_main
+        from cairn_log.core.telemetry_db import TelemetryDB
+        from cairn_log.core.tz_history import extract_timeline_tz_windows, load_shared_timezone_windows
+
+        orig_cwd = Path.cwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            ws = t / "repo_tl_tz"
+            ws.mkdir()
+            shutil.copy2(REPO_ROOT / "config.yml", ws / "config.yml")
+            shared_dir = ws / "shared"
+            shared_dir.mkdir(parents=True)
+
+            # Mirror real Android Timeline.json structure:
+            # - Home CDT (-300) in Aug, Colorado MDT (-360) in Aug, Home CST (-360) in Nov,
+            #   and Grand Canyon MST (-420) starting via transition seg 08:04:47-06:00 -> 09:54:59-06:00 (-360 .. -420)
+            tl_data = {
+                "semanticSegments": [
+                    # Home CDT in August (-300 == America/Chicago CDT) -> must NOT create a travel window
+                    {
+                        "startTime": "2026-08-10T08:00:00.000-06:00",
+                        "endTime": "2026-08-10T18:00:00.000-06:00",
+                        "startTimeTimezoneUtcOffsetMinutes": -300,
+                        "endTimeTimezoneUtcOffsetMinutes": -300,
+                    },
+                    # Colorado MDT in August (-360 != -300 CDT) -> MUST create a travel window
+                    {
+                        "startTime": "2026-08-15T12:00:00.000-06:00",
+                        "endTime": "2026-08-21T16:00:00.000-06:00",
+                        "startTimeTimezoneUtcOffsetMinutes": -360,
+                        "endTimeTimezoneUtcOffsetMinutes": -360,
+                    },
+                    # Home CST in Nov (-360 == America/Chicago CST) + timelinePath wrapper (None offsets)
+                    {
+                        "startTime": "2026-11-21T07:00:00.000-06:00",
+                        "endTime": "2026-11-21T09:00:00.000-06:00",
+                    },
+                    {
+                        "startTime": "2026-11-21T00:57:29.000-06:00",
+                        "endTime": "2026-11-21T08:04:47.000-06:00",
+                        "startTimeTimezoneUtcOffsetMinutes": -360,
+                        "endTimeTimezoneUtcOffsetMinutes": -360,
+                    },
+                    # Exact westbound crossing segment (-360 -> -420)
+                    {
+                        "startTime": "2026-11-21T08:04:47.000-06:00",
+                        "endTime": "2026-11-21T09:54:59.000-06:00",
+                        "startTimeTimezoneUtcOffsetMinutes": -360,
+                        "endTimeTimezoneUtcOffsetMinutes": -420,
+                    },
+                    {
+                        "startTime": "2026-11-21T09:54:59.000-06:00",
+                        "endTime": "2026-11-30T11:30:00.000-06:00",
+                        "startTimeTimezoneUtcOffsetMinutes": -420,
+                        "endTimeTimezoneUtcOffsetMinutes": -420,
+                    },
+                    # Eastbound crossing segment (-420 -> -360)
+                    {
+                        "startTime": "2026-11-30T11:30:00.000-06:00",
+                        "endTime": "2026-11-30T13:15:00.000-06:00",
+                        "startTimeTimezoneUtcOffsetMinutes": -420,
+                        "endTimeTimezoneUtcOffsetMinutes": -360,
+                    },
+                    {
+                        "startTime": "2026-11-30T13:15:00.000-06:00",
+                        "endTime": "2026-11-30T18:00:00.000-06:00",
+                        "startTimeTimezoneUtcOffsetMinutes": -360,
+                        "endTimeTimezoneUtcOffsetMinutes": -360,
+                    },
+                ]
+            }
+            tl_path = shared_dir / "Timeline.json"
+            tl_path.write_text(json.dumps(tl_data), encoding="utf-8")
+
+            inferred = extract_timeline_tz_windows(tl_path, ZoneInfo("America/Chicago"))
+            self.assertEqual(len(inferred), 2)
+            self.assertEqual(inferred[0].tz_name, "UTC-06:00")
+            self.assertEqual(inferred[1].tz_name, "UTC-07:00")
+            self.assertTrue(inferred[1].snappable)
+
+            # Optional gitignored shared/timezone_windows.yml for pre-Timeline trip (2024)
+            shared_yml = shared_dir / "timezone_windows.yml"
+            shared_yml.write_text(
+                "timezone_windows:\n"
+                "  - start: '2024-07-10 08:00'\n"
+                "    end: '2024-07-14 16:00'\n"
+                "    timezone: 'America/Denver'\n",
+                encoding="utf-8",
+            )
+            shared_wins = load_shared_timezone_windows(shared_yml)
+            self.assertEqual(len(shared_wins), 1)
+            self.assertFalse(shared_wins[0].snappable)
+
+            # CSV with Nov 21 duplicate hour at 06:55..07:05 (~2h before Timeline's 08:54:59 MST end of crossing seg)
+            # AND Nov 30 forward 65m gap at 11:45 -> 12:50 (~1.25h after Timeline's 10:30 MST start of crossing seg)
+            lr_csv = shared_dir / "auto_tz_glucose.csv"
+            lr_csv.write_text(
+                "\n".join([
+                    "Glucose Data,Generated on,12-22-2026 10:37 PM UTC,Generated by,Test Hiker",
+                    "Device,Serial Number,Device Timestamp,Record Type,Historic Glucose mg/dL,Scan Glucose mg/dL",
+                    # Pre-Timeline 2024 trip covered by shared/timezone_windows.yml (MDT = UTC-6)
+                    "FreeStyle Libre 3,ser-old,07-12-2024 10:00 AM,0,130,",
+                    # Nov 21 westbound crossing (06:55..07:05 duplicate hour) + 07:55 MST (between flip & Timeline seg end!)
+                    "Libre app,ser-A,11-21-2026 06:50 AM,0,199,",
+                    "Libre app,ser-A,11-21-2026 06:55 AM,0,194,",
+                    "Libre app,ser-A,11-21-2026 06:55 AM,0,174,",
+                    "Libre app,ser-A,11-21-2026 07:00 AM,0,179,",
+                    "Libre app,ser-A,11-21-2026 07:00 AM,0,186,",
+                    "Libre app,ser-A,11-21-2026 07:05 AM,0,180,",
+                    "Libre app,ser-A,11-21-2026 07:05 AM,0,187,",
+                    "Libre app,ser-A,11-21-2026 07:55 AM,0,232,",
+                    # Nov 22 mid-trip MST
+                    "Libre app,ser-A,11-22-2026 12:25 PM,0,400,",
+                    # Nov 30 eastbound crossing: 11:45 MST (18:45 UTC) -> 12:50 CST (18:50 UTC)
+                    "Libre app,ser-A,11-30-2026 11:45 AM,0,390,",
+                    "Libre app,ser-A,11-30-2026 12:50 PM,0,385,",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            # Ingest with ZERO --tz-window flags -> Timeline.json + shared/timezone_windows.yml must handle all 3!
+            try:
+                os.chdir(ws)
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    self.assertEqual(cli_main(["biometrics", "--ingest"]), 0)
+                out = buf.getvalue()
+                self.assertIn("Timeline.json", out)
+                self.assertIn("shared_yml", out)
+
+                with TelemetryDB(shared_dir / "telemetry.sqlite", create=False) as db:
+                    rows = db.query_bio_samples(metrics=["glucose_mg_dl"])
+                by_ts = {r.ts_ms: r.value for r in rows}
+
+                # 2024-07-12 10:00 MDT (-06:00) == 16:00 UTC (via shared/timezone_windows.yml)
+                self.assertEqual(by_ts[int(datetime(2024, 7, 12, 16, 0, tzinfo=timezone.utc).timestamp() * 1000)], 130.0)
+                # 2026-11-21 07:00 CST (13:00 UTC)=186, 07:00 MST (14:00 UTC)=179, 07:55 MST (14:55 UTC)=232 (snapped!)
+                self.assertEqual(by_ts[int(datetime(2026, 11, 21, 13, 0, tzinfo=timezone.utc).timestamp() * 1000)], 186.0)
+                self.assertEqual(by_ts[int(datetime(2026, 11, 21, 14, 0, tzinfo=timezone.utc).timestamp() * 1000)], 179.0)
+                self.assertEqual(by_ts[int(datetime(2026, 11, 21, 14, 55, tzinfo=timezone.utc).timestamp() * 1000)], 232.0)
+                # 2026-11-22 12:25 MST (-07:00) == 19:25 UTC
+                self.assertEqual(by_ts[int(datetime(2026, 11, 22, 19, 25, tzinfo=timezone.utc).timestamp() * 1000)], 400.0)
+                # 2026-11-30 11:45 MST (18:45 UTC)=390 -> 12:50 CST (18:50 UTC)=385 (snapped 5-min continuity!)
+                self.assertEqual(by_ts[int(datetime(2026, 11, 30, 18, 45, tzinfo=timezone.utc).timestamp() * 1000)], 390.0)
+                self.assertEqual(by_ts[int(datetime(2026, 11, 30, 18, 50, tzinfo=timezone.utc).timestamp() * 1000)], 385.0)
+            finally:
+                os.chdir(orig_cwd)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -49,6 +49,7 @@ from cairn_log.adapters.libreview import (
 from cairn_log.config import CairnConfig, resolve_timezone
 from cairn_log.core.geo import haversine_m, m_to_mi
 from cairn_log.core.gpx_io import load_gpx_dir_resolved
+from cairn_log.core.tz_history import extract_timeline_tz_windows, load_shared_timezone_windows
 from cairn_log.core.telemetry_db import (
     BioSampleRow,
     BioSleepRow,
@@ -122,6 +123,7 @@ class BiometricsIngestResult:
     activity_record_rows_total: int = 0
     daily_rows_total: int = 0
     exported_gpx: Path | None = None
+    tz_windows_summary: str | None = None
 
 
 @dataclass(frozen=True)
@@ -677,19 +679,51 @@ def parse_tz_window_cli_spec(spec: str) -> LibreViewTzWindow:
 def _resolve_libreview_tz_windows(
     cfg: CairnConfig,
     extra_tz_windows: Sequence[LibreViewTzWindow] | None = None,
-) -> list[LibreViewTzWindow]:
-    """Combine CLI ``--tz-window`` overrides (highest priority) with ``biometrics.libreview.timezone_windows``."""
-    resolved: list[LibreViewTzWindow] = list(extra_tz_windows or ())
-    for w in cfg.biometrics.libreview_timezone_windows:
-        resolved.append(
-            LibreViewTzWindow(
-                start_naive=parse_libreview_window_bound(w.start, is_end=False),
-                end_naive=parse_libreview_window_bound(w.end, is_end=True),
-                tz=w.tz,
-                tz_name=w.timezone_name,
-            )
+    use_timeline_tz: bool | None = None,
+) -> tuple[list[LibreViewTzWindow], str | None]:
+    """Assemble LibreView travel timezone windows in precedence order:
+    1. CLI ``--tz-window`` overrides
+    2. Active ``trip.yml`` / config ``biometrics.libreview.timezone_windows``
+    3. Gitignored ``shared/timezone_windows.yml`` (for pre-Timeline trips)
+    4. Auto-inferred travel spans from ``shared/Timeline.json`` (snappable to CSV flips)
+    """
+    resolved: list[LibreViewTzWindow] = []
+    counts: list[str] = []
+
+    cli_list = list(extra_tz_windows or ())
+    if cli_list:
+        resolved.extend(cli_list)
+        counts.append(f"{len(cli_list)} CLI")
+
+    cfg_list = [
+        LibreViewTzWindow(
+            start_naive=parse_libreview_window_bound(w.start, is_end=False),
+            end_naive=parse_libreview_window_bound(w.end, is_end=True),
+            tz=w.tz,
+            tz_name=w.timezone_name,
+            snappable=False,
+            source="config",
         )
-    return resolved
+        for w in cfg.biometrics.libreview_timezone_windows
+    ]
+    if cfg_list:
+        resolved.extend(cfg_list)
+        counts.append(f"{len(cfg_list)} config/trip")
+
+    shared_list = load_shared_timezone_windows(cfg.paths.shared_timezone_windows)
+    if shared_list:
+        resolved.extend(shared_list)
+        counts.append(f"{len(shared_list)} shared_yml")
+
+    allow_tl = cfg.biometrics.libreview_use_timeline_tz if use_timeline_tz is None else use_timeline_tz
+    if allow_tl:
+        tl_path = cfg.paths.timeline_json or cfg.paths.shared_timeline_json
+        tl_list = extract_timeline_tz_windows(tl_path, cfg.biometrics.libreview_home_tz)
+        if tl_list:
+            resolved.extend(tl_list)
+            counts.append(f"{len(tl_list)} Timeline.json")
+
+    return resolved, (", ".join(counts) if counts else None)
 
 
 def ingest_biometrics_file_to_db(
@@ -698,6 +732,7 @@ def ingest_biometrics_file_to_db(
     force: bool = False,
     dry_run: bool = False,
     tz_windows: Sequence[LibreViewTzWindow] | None = None,
+    use_timeline_tz: bool | None = None,
 ) -> BiometricsIngestResult:
     """Ingest one biometric export (Google Fit ``.zip``, LibreView ``.csv``, or Fenix ``.fit``/``.zip``)."""
     if not source_path.is_file():
@@ -728,6 +763,7 @@ def ingest_biometrics_file_to_db(
                 )
 
     garmin_parsed: GarminFitParseResult | None = None
+    tz_win_summary: str | None = None
     if is_google_fit_takeout_zip(source_path):
         parsed = parse_google_fit_takeout_zip(
             source_path,
@@ -745,7 +781,9 @@ def ingest_biometrics_file_to_db(
         parsed = garmin_parsed
         adapter_name = "garmin_fit_zip"
     elif is_libreview_glucose_csv(source_path):
-        eff_windows = _resolve_libreview_tz_windows(cfg, extra_tz_windows=tz_windows)
+        eff_windows, tz_win_summary = _resolve_libreview_tz_windows(
+            cfg, extra_tz_windows=tz_windows, use_timeline_tz=use_timeline_tz
+        )
         parsed = parse_libreview_csv(
             source_path,
             home_tz=cfg.biometrics.libreview_home_tz,
@@ -787,6 +825,7 @@ def ingest_biometrics_file_to_db(
             activity_rows_total=len(act_rows),
             activity_record_rows_total=len(actrec_rows),
             daily_rows_total=len(daily_rows),
+            tz_windows_summary=tz_win_summary,
         )
 
     with TelemetryDB(db_path, journal_mode=cfg.telemetry_db.journal_mode, create=True) as db:
@@ -828,6 +867,7 @@ def ingest_biometrics_file_to_db(
         activity_rows_total=act_tot,
         activity_record_rows_total=rec_tot,
         daily_rows_total=day_tot,
+        tz_windows_summary=tz_win_summary,
     )
 
 
@@ -837,13 +877,16 @@ def ingest_biometrics_sources(
     force: bool = False,
     dry_run: bool = False,
     tz_windows: Sequence[LibreViewTzWindow] | None = None,
+    use_timeline_tz: bool | None = None,
 ) -> list[BiometricsIngestResult]:
     """Ingest explicit ``--source`` files or auto-discovered Google Fit, LibreView CGM, and Garmin exports."""
     results: list[BiometricsIngestResult] = []
     if source_paths:
         for sp in source_paths:
             results.append(
-                ingest_biometrics_file_to_db(cfg, sp, force=force, dry_run=dry_run, tz_windows=tz_windows)
+                ingest_biometrics_file_to_db(
+                    cfg, sp, force=force, dry_run=dry_run, tz_windows=tz_windows, use_timeline_tz=use_timeline_tz
+                )
             )
         return results
 
@@ -884,7 +927,9 @@ def ingest_biometrics_sources(
             if is_libreview_glucose_csv(cp):
                 seen.add(cp.resolve())
                 results.append(
-                    ingest_biometrics_file_to_db(cfg, cp, force=force, dry_run=dry_run, tz_windows=tz_windows)
+                    ingest_biometrics_file_to_db(
+                        cfg, cp, force=force, dry_run=dry_run, tz_windows=tz_windows, use_timeline_tz=use_timeline_tz
+                    )
                 )
     return results
 
