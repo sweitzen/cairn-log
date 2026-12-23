@@ -3,10 +3,10 @@
 # =============================================================================
 # Stores stable, trip-agnostic tool defaults tracked in Git.
 #
-# Per-trip overrides (timezone, manual_splits, default_sheet_title, Timeline
-# clip padding, etc.) live inside each trip's self-contained folder under
-# `trips/<slug>/trip.yml` (gitignored), so switching trips or archiving a trip
-# to a NAS drive never dirties this file.
+# Per-trip overrides (timezone, manual_splits, exclude_files, weather shelter
+# notes, Google Sheet title, Timeline clip padding, etc.) live inside each
+# trip's self-contained folder under `trips/<slug>/trip.yml` (gitignored), so
+# switching trips or archiving a trip to a NAS drive never dirties this file.
 #
 # Configuration Precedence (highest to lowest):
 #   1. Command-line flags (e.g., --trip, --day, --basemap, --clip-to-photos)
@@ -14,9 +14,10 @@
 #   3. Global defaults in this `config.yml` (or an alternate file via --config)
 #   4. Built-in defaults in `src/cairn_log/config.py`
 #
-# Security Note:
-#   NEVER place API keys, passwords, or OAuth tokens in this file. Store only
-#   relative file paths under `credentials/` (excluded by .gitignore).
+# Security & Privacy Note:
+#   NEVER place API keys, passwords, OAuth tokens, or personal travel dates in
+#   this file. Store credentials under `credentials/` and personal travel
+#   timezone overrides in `shared/timezone_windows.yml` (both gitignored).
 # =============================================================================
 
 
@@ -24,15 +25,18 @@
 # Default Trip & Timezone Settings (Override per trip in trips/<slug>/trip.yml)
 # -----------------------------------------------------------------------------
 trip:
-  # Local timezone for the trip. Accepts an IANA timezone name (recommended for
-  # DST-observing regions, e.g. "America/Phoenix", "America/Denver",
-  # "America/Los_Angeles"; on Windows non-Phoenix IANA zones need `tzdata`)
-  # OR a fixed UTC offset string/number ("-07:00", "+02:00", -7).
+  # Local timezone for displaying trip timestamps across reports, maps & Excel.
+  # Accepts an IANA timezone name (recommended for DST-observing regions, e.g.
+  # "America/Phoenix", "America/Denver", "America/Los_Angeles"; on Windows
+  # non-Phoenix IANA zones require `pip install tzdata`) OR a fixed UTC offset
+  # string/number ("-07:00", "+02:00", -7).
   timezone: "America/Phoenix"
   timezone_fallback_offset_hours: -7
 
   # Short timezone label shown in console output, manifest.md, maps & Excel.
-  # Set to null to derive automatically from `trip.timezone`.
+  # Set to null to derive from `trip.timezone` using today's date — NOTE: when
+  # processing an off-season trip in a DST zone (e.g., an August Colorado trip
+  # during winter), set this explicitly ("MDT") so it doesn't label as "MST".
   timezone_label: "MST"
 
   # Default day(s) targeted when neither --day nor --all is passed.
@@ -47,11 +51,12 @@ trip:
 paths:
   # Multi-trip workspace root (gitignored). When `trips/` contains one folder,
   # cairn auto-selects it; when multiple exist, pass `--trip <slug>` or a full
-  # path (including archived trips on a NAS drive).
+  # filesystem/NAS path (e.g., `--trip Z:\Archives\2026-11-22-grand-canyon-np`).
   trips_dir: "trips"
 
-  # Shared multi-year Google Timeline JSON, unified SQLite telemetry store & raw drop-ins (optional, gitignored).
-  # Trip folders can also override with their own `Timeline.json` or `weather/` CSV archive slice.
+  # Shared multi-year assets & unified SQLite telemetry store (optional, gitignored).
+  # Trip folders can self-archive compact CSV slices under `trips/<slug>/weather/`
+  # and `trips/<slug>/biometrics/` (via `--archive-slice`) for standalone NAS use.
   shared_timeline_json: "shared/Timeline.json"
   shared_timezone_windows: "shared/timezone_windows.yml"
   shared_weather_dir: "shared"
@@ -64,8 +69,8 @@ paths:
   descriptions_dir: "data/descriptions"
   waypoints_csv: "data/waypoints.csv"
   field_notes: "data/field_notes.md"     # Optional trail notes log (trip workspace uses trips/<slug>/field_notes.md)
-  weather_dir: "data/weather"            # Optional trip-local weather CSVs (trip workspace uses trips/<slug>/weather/)
-  biometrics_dir: "data/biometrics"      # Optional trip-local biometrics CSV slice (trips/<slug>/biometrics/)
+  weather_dir: "data/weather"            # Optional trip-local weather slice (takes precedence over telemetry.sqlite)
+  biometrics_dir: "data/biometrics"      # Optional trip-local biometrics slice (takes precedence over telemetry.sqlite)
   timeline_json: null
   output_dir: "output"
   output_xlsx: "output/gpx_tracks.xlsx"
@@ -82,7 +87,7 @@ paths:
 
 
 # -----------------------------------------------------------------------------
-# Supported Media Extensions
+# Supported Media Extensions & Global Exclusions
 # -----------------------------------------------------------------------------
 media:
   image_exts:
@@ -101,8 +106,8 @@ media:
 
   # Filenames or glob patterns to exclude across the entire pipeline (check,
   # synth, units, maps, status) — treated as though the files do not exist.
-  # Typically configured per trip in `trips/<slug>/trip.yml` as either a flat
-  # list or a date-grouped mapping (e.g., `"2026-11-22": ["20261122_161500.jpg"]`).
+  # Typically set per trip in `trips/<slug>/trip.yml` (additive with this list)
+  # as a flat list or date-grouped map, or captured via `cairn sync-splits --with-excludes`.
   exclude_files: []
 
 
@@ -168,9 +173,9 @@ contact_sheet:
 maps:
   output_subdir: "_maps"
   archive_source_gpx: false      # Opt-in: copy source .gpx into _maps/ (unneeded in trips/<slug>/)
-  sync_units_from_output: true
+  sync_units_from_output: true   # Honor manual output/<date>/DayXX_YY/ splits & culls on disk
   basemap: "Esri.TopoHybrid"     # Esri.TopoHybrid | USGS.Hybrid | USGS.USTopo | USGS.USImagery | Esri.Hybrid | OpenTopoMap
-  show_gnis_features: true
+  show_gnis_features: true       # Overlay cached USGS GNIS geographic feature names
   contour_source: "3dep_dem"     # 3dep_dem | usgs_raster
   contour_mode: "auto"           # auto | index | full | off
   contour_label_spacing_px: 56
@@ -241,7 +246,7 @@ photo_gpx:
 # Google Drive & Google Sheets Sync Defaults (`cairn excel`)
 # -----------------------------------------------------------------------------
 google_drive:
-  default_sheet_title: null
+  default_sheet_title: null      # Typically set per trip in trips/<slug>/trip.yml
   default_drive_folder: null
 
 
@@ -264,23 +269,28 @@ alignment:
   gpx_gap_warn_min: 15.0
   max_outliers_per_track: 10
 
+
 # -----------------------------------------------------------------------------
 # Unified SQLite Telemetry Database (`shared/telemetry.sqlite`)
 # -----------------------------------------------------------------------------
 telemetry_db:
   journal_mode: "WAL"                    # WAL (fast local SSD) | DELETE (use if shared/ is cloud-synced or SMB)
-  archive_slice_format: "csv"            # Always writes human-readable tall UTC CSV slices into trips/<slug>/
+  archive_slice_format: "csv"            # Writes human-readable tall UTC CSV slices into trips/<slug>/
+
 
 # -----------------------------------------------------------------------------
 # Weather & Microclimate Telemetry (`cairn weather`, `units`, `excel`, `bundle`)
 # -----------------------------------------------------------------------------
 weather:
   enabled: true
-  # Timezone used by the phone/app when exporting Govee CSVs (converted to trip.timezone)
+  # Timezone used by the phone/app AT EXPORT TIME for Govee CSVs.
+  # Govee exports all rows in one fixed export timezone (unlike LibreView), so
+  # weather ingestion intentionally does NOT apply Timeline.json travel windows.
   export_timezone: "America/Chicago"
   export_timezone_fallback_offset_hours: -6
 
-  # Configured thermo-hygrometer CSVs (checked in trips/<slug>/weather/ first, then shared/)
+  # Sensor metadata & legacy filename mappings.
+  # Read precedence: trips/<slug>/weather/ CSV slice -> shared/telemetry.sqlite -> legacy shared/ CSVs.
   sensors:
     - id: "a"
       name: "Thermo-Hygrometer"
@@ -311,21 +321,24 @@ weather:
     camp_pulse_jump_f: 5.0               # Sudden camp warmth/handling pulse threshold (°F)
     camp_pulse_window_min: 10            # Time window (minutes) for detecting brief camp pulses
 
-  # Downstream pipeline integration toggles (all silently no-op if no CSVs exist)
+  # Downstream pipeline integration toggles (silently no-op when no weather data exists)
   manifest_injection: true               # Inject `## Weather & Microclimate` into each day's manifest.md
   summary_injection: true                # Inject compact trip weather summary into trip_summary_input.md
   excel_summary: true                    # Add `Weather_Summary` tab to gpx_tracks.xlsx
   excel_hourly: false                    # Optional `Weather_Hourly` tab (or pass `cairn excel --weather-hourly`)
 
-  # Optional per-night shelter/placement overrides (typically set per-trip in trips/<slug>/trip.yml)
+  # Optional per-night shelter/placement overrides (set per trip in trips/<slug>/trip.yml)
   nights: {}
 
+
 # -----------------------------------------------------------------------------
-# Biometrics & Movement Telemetry (`cairn biometrics`, `units`, `excel`, `bundle`)
+# Biometrics, CGM & Movement Telemetry (`cairn biometrics`, `units`, `excel`, `bundle`)
 # -----------------------------------------------------------------------------
 biometrics:
   enabled: true
-  # Highest-to-lowest device priority when overlapping sources exist in telemetry.sqlite
+  # Highest-to-lowest device priority when multiple sources overlap on the same
+  # metric (steps, HR, sleep, CGM). Applied per metric so CGM (`libreview_cgm`)
+  # never displaces step or heart-rate devices.
   source_priority:
     - "garmin_fenix9"
     - "fitbit"
@@ -343,13 +356,17 @@ biometrics:
     drop_zero_step_intervals: true       # Strip 0-step sensor heartbeats on ingest
 
   # Abbott FreeStyle Libre / LibreView CGM CSV adapter (`cairn biometrics --ingest`)
+  # Timezone precedence for floating wall-clock `Device Timestamp` values:
+  #   1. CLI `--tz-window`  2. `trip.yml` / config `timezone_windows`
+  #   3. `shared/timezone_windows.yml`  4. Auto-inferred from `shared/Timeline.json`
+  #   5. `home_timezone` below (also used to ignore normal home DST transitions)
   libreview:
-    home_timezone: "America/Chicago"     # Default local wall-clock timezone for LibreView Device Timestamp
+    home_timezone: "America/Chicago"
     home_timezone_fallback_offset_hours: -6
     include_scans: true                  # Store Record Type 1 manual scans as `glucose_scan_mg_dl`
     source_id: "libreview_cgm"           # Canonical device_id collapsing cross-serial phone upgrades
-    use_timeline_tz: true                # Auto-infer travel timezones from shared/Timeline.json (snap to CSV flips)
-    timezone_windows: []                 # Keep personal travel dates in shared/timezone_windows.yml or trip.yml
+    use_timeline_tz: true                # Auto-infer travel spans from shared/Timeline.json (snap to CSV flips)
+    timezone_windows: []                 # Keep personal travel dates in shared/timezone_windows.yml (gitignored)
 
   # Trail movement, rest, vehicle, and terrain-roughness analysis parameters
   analysis:
@@ -359,10 +376,10 @@ biometrics:
     vehicle_max_steps_per_mile: 400.0
     roughness_window_min: 3.0            # Rolling bin size (minutes) for grade-normalized stride
     archive_buffer_days: 1               # Include ±N buffer days around trip in --archive-slice
-    pack_weight_lbs: null                # Optional per-trip fallback in trip.yml (until Fenix 9 .FIT)
+    pack_weight_lbs: null                # Optional per-trip fallback in trip.yml (until fuel_log.yml / Fenix 9)
 
-  # Downstream pipeline integration toggles (all silently no-op if no biometrics exist)
+  # Downstream pipeline integration toggles (silently no-op when no biometrics exist)
   manifest_injection: true               # Inject `## Biometrics & Movement` into each day's manifest.md
-  summary_injection: true                # Inject compact biometrics table into trip_summary_input.md
+  summary_injection: true                # Inject compact biometrics/CGM table into trip_summary_input.md
   excel_summary: true                    # Add `Biometrics_Summary` tab to gpx_tracks.xlsx
   excel_hourly: false                    # Optional `Biometrics_Hourly` tab (or `cairn excel --biometrics-hourly`)
