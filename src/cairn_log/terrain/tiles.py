@@ -1,6 +1,12 @@
 """
-cairn-log :: Basemap Presets, Web Mercator Tile Stitcher & Raster Contour Styling
-=================================================================================
+cairn-log :: Basemap Presets, Web Mercator Tile Stitcher & Raster Overlays
+==========================================================================
+
+Defines configurable 2D basemap presets (``Esri.TopoHybrid``, ``USGS.Hybrid``,
+``USGS.USTopo``, ``USGS.USImagery``, ``Esri.Hybrid``, ``OpenTopoMap``),
+fetches and caches 256x256 XYZ tiles and dynamic ArcGIS export overlays using
+Pillow and Python's standard library, and stitches cropped high-resolution
+basemap images for ``cairn maps``.
 """
 
 from __future__ import annotations
@@ -18,13 +24,13 @@ from pathlib import Path
 
 from PIL import Image, ImageFilter
 
+from cairn_log import USER_AGENT
 from cairn_log.core.geo import (
     EARTH_MERCATOR_RADIUS_M,
     INITIAL_RES_M_PER_PX,
+    M_PER_MI,
     mercator_to_lonlat,
 )
-
-USER_AGENT = "cairn-log/2.0 (+https://github.com/cairn-log; local hiking map tool)"
 USGS_CONTOUR_INDEX_LAYERS = "show:1,2,3,4,5,6,7,8,10,11,15,16,21,25,29,33"
 
 
@@ -217,7 +223,7 @@ def _fetch_cached_xyz_tile(
         try:
             with Image.open(cache_path) as im:
                 return im.convert("RGBA")
-        except Exception:
+        except (OSError, ValueError):
             pass
 
     if offline:
@@ -233,7 +239,7 @@ def _fetch_cached_xyz_tile(
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         rgba.save(cache_path, format="PNG")
         return rgba
-    except Exception:
+    except (OSError, ValueError):
         return None
 
 
@@ -413,7 +419,7 @@ def _fetch_cached_arcgis_export_overlay(
         try:
             with Image.open(cache_path) as im:
                 return im.convert("RGBA")
-        except Exception:
+        except (OSError, ValueError):
             pass
 
     if offline:
@@ -442,7 +448,7 @@ def _fetch_cached_arcgis_export_overlay(
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         rgba.save(cache_path, format="PNG")
         return rgba
-    except Exception:
+    except (OSError, ValueError):
         return None
 
 
@@ -505,7 +511,7 @@ def fetch_basemap_image(
     ).resize((target_w_px, target_h_px), Image.Resampling.LANCZOS)
 
     _, mid_lat = mercator_to_lonlat(0.5 * (xmin + xmax), 0.5 * (ymin + ymax))
-    ground_width_mi = ((xmax - xmin) * max(0.2, math.cos(math.radians(mid_lat)))) / 1609.344
+    ground_width_mi = ((xmax - xmin) * max(0.2, math.cos(math.radians(mid_lat)))) / M_PER_MI
 
     if loaded > 0:
         for ov_slug, ov_url in preset.overlay_export_urls:

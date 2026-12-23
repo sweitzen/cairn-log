@@ -1,80 +1,19 @@
 """
-cairn-log :: Photo-to-GPX Synthesizer (Breadcrumb & OpenRouteService Routed)
-============================================================================
+cairn-log :: Photo-to-GPX Synthesizer & Timeline Fusion Stage (`cairn synth`)
+=============================================================================
 
-Purpose
--------
-Runs the ``cairn-log`` geospatial pipeline in reverse for past hikes, road
-trips, or mixed travel days that have **geotagged, timestamped photos** but no
-recorded GPX track. Extracts EXIF GPS coordinates and timestamps, buckets media
-by true local date (fixing UTC midnight rollover), filters single-frame GPS
-teleports, collapses colocated photo bursts into Arrival/Departure stops, and
-generates standard **GPX 1.1** daily tracks in ``data/gpx/`` so all downstream
-scripts (``export_units.py``, ``gpx_to_excel.py``, ``export_maps.py``, and
-``media_metadata_tagger.py``) work seamlessly.
+Synthesizes standard GPX 1.1 daily tracks in ``trips/<slug>/gpx/`` from
+geotagged photos and optional Google Maps Timeline JSON exports:
+  - Collapses colocated photo bursts into Arrival/Departure stops and filters
+    isolated GPS teleports.
+  - Fuses Timeline breadcrumbs, stationary visits (with a 500 ft broad-park
+    roaming guard), and travel-mode activities, optionally clipped via
+    ``--clip-to-photos`` or ``--time-window``.
+  - Supports offline zero-key ``breadcrumb`` mode and HeiGIT OpenRouteService
+    v2 ``routed`` mode (``foot-hiking`` / ``driving-car``) with disk caching
+    and USGS 3DEP 10 m DEM elevation enrichment.
 
-Two Synthesis Modes
--------------------
-1. **``breadcrumb`` *(zero-key offline default)*:**
-   Connects collapsed photo stops directly using strictly real photo EXIF
-   timestamps (emitting both Arrival and Departure points when dwell time
-   exceeds ``photo_gpx.min_dwell_sec`` so rest time is preserved). Tags GPX
-   metadata with ``mode=breadcrumb`` so ``export_maps.py`` renders the path
-   with distinct dashed point-to-point styling.
-2. **``routed`` *(OpenRouteService API v2)*:**
-   Snaps consecutive stops onto OpenStreetMap trails (``foot-hiking``) or roads
-   (``driving-car``) via OpenRouteService's free Directions API, with automatic
-   per-leg hike/drive classification on mixed days, batching + local JSON disk
-   caching under ``.cache/ors_routes/``, off-trail wild-detour fallback to
-   breadcrumb segments, and strictly monotonic sub-second timestamp
-   interpolation weighted by ORS road step durations (driving) or Tobler's
-   Hiking Function slope pace (hiking).
-
-3-Tier Elevation Enrichment
----------------------------
-Replaces noisy phone EXIF altitudes automatically under
-``photo_gpx.elevation_source: "auto"``:
-  1. **USGS 3DEP 10m DEM** (US trips; bilinear sampling from cached F32 TIFFs)
-  2. **OpenRouteService 3D elevation** (worldwide coverage via Directions or
-     ``api.heigit.org/openelevationservice/v0/line``)
-  3. **EXIF GPS altitude** (zero-network offline fallback)
-
-Safety & Overwrite Protection
------------------------------
-Writes generated ``photo-YYYYMMDD-<mode>.gpx`` files directly into ``data/gpx/``
-(or ``--out-dir``) so downstream tools discover them immediately. Automatically
-inspects existing ``.gpx`` files for each date and **refuses to overwrite any
-recorded (non-``photo-*``) GPX file**—or any existing generated GPX—unless
-``--force`` is explicitly passed.
-
-Dependencies
-------------
-Uses only Python stdlib and existing ``cairn-log`` core packages (``gpxpy``,
-``Pillow``, ``PyYAML``, and ``numpy`` when sampling 3DEP DEMs)—zero new pip
-installs required.
-
-Usage Examples
---------------
-Generate offline zero-key breadcrumb GPX files for all discovered photo dates::
-
-    python photos_to_gpx.py --all
-
-Preview detected stops, inferred hike/drive legs, and conflicts (zero writes)::
-
-    python photos_to_gpx.py --all --mode routed --dry-run
-
-Generate ORS-routed GPX for specific days (mixed hike + drive auto-detection)::
-
-    python photos_to_gpx.py --day 1 2 --mode routed --profile auto
-    python photos_to_gpx.py --day 2026-11-22 --mode routed --force
-
-Force road-trip driving mode with custom route title slug & embedded stop pins::
-
-    python photos_to_gpx.py --all --mode routed --profile drive --title "utah-mighty-five" --waypoints
-
-Re-run offline from cached ORS responses & cached 3DEP DEM grids::
-
-    python photos_to_gpx.py --all --mode routed --offline --force
+Runnable via ``cairn synth`` or ``python -m cairn_log.pipeline.synthesize_gpx``.
 """
 
 from __future__ import annotations
@@ -92,19 +31,25 @@ import urllib.error
 import urllib.request
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
 
+from cairn_log import USER_AGENT
+from cairn_log.adapters.google_timeline import (
+    TimelineActivity,
+    TimelineDayData,
+    TimelineLoadResult,
+    TimelinePoint,
+    load_google_timeline,
+)
 from cairn_log.config import CairnConfig, DEFAULT_CONFIG_PATH, load_config, save_resolved_config
 from cairn_log.core.geo import (
     FT_PER_M,
-    M_PER_MI,
     compute_framed_mercator_bounds,
     extract_date_str,
     format_duration,
     haversine_m,
-    m_to_ft,
     m_to_mi,
 )
 from cairn_log.core.media_io import extract_media_item
@@ -113,17 +58,6 @@ from cairn_log.core.photo_sources import (
     format_source_summary,
     in_date_range,
     scan_media_files,
-)
-from cairn_log.pipeline.timeline import (
-    TimelineActivity,
-    TimelineDayData,
-    TimelineLoadResult,
-    TimelinePoint,
-    filter_timeline_activities_to_window,
-    infer_leg_profile_from_timeline,
-    load_google_timeline,
-    parse_local_time_window,
-    select_timeline_points_for_fusion,
 )
 from cairn_log.terrain.dem import (
     bilinear_sample_dem_ft,
@@ -140,7 +74,6 @@ ORS_DIRECTIONS_BASE = "https://api.heigit.org/openrouteservice/v2/directions"
 ORS_ELEVATION_LINE_URL = "https://api.heigit.org/openelevationservice/v0/line"
 ORS_MAX_BATCH_WAYPOINTS = 45       # Safely under ORS's 50-waypoint free limit
 ORS_MIN_REQUEST_INTERVAL_SEC = 1.6  # Polite pacing under 40 req/min free cap
-USER_AGENT = "cairn-log/1.0 (+https://github.com/cairn-log; local photo-to-gpx tool)"
 
 
 _LAST_ORS_CALL_MONO = 0.0
@@ -459,6 +392,314 @@ def collapse_photo_stops(
     return stops
 
 
+
+# Max roaming radius (meters) before a stationary Timeline visit is treated as a
+# broad area/park roam rather than a single stop.
+MAX_STATIONARY_VISIT_ROAM_M = 152.4  # 500 ft
+
+# =============================================================================
+# Photo + Timeline Fusion & Activity-Mode Inference Helpers
+# =============================================================================
+
+def _filter_timeline_point_teleports(
+    pts: list[TimelinePoint],
+    max_speed_mph: float,
+) -> tuple[list[TimelinePoint], int]:
+    """Drop isolated single-point Timeline spikes jumping faster than ``max_speed_mph``."""
+    if len(pts) < 3 or max_speed_mph <= 0:
+        return list(pts), 0
+
+    kept: list[TimelinePoint] = [pts[0]]
+    dropped = 0
+
+    for i in range(1, len(pts) - 1):
+        prev_p = kept[-1]
+        cur_p = pts[i]
+        next_p = pts[i + 1]
+
+        d_in_mi = m_to_mi(haversine_m(prev_p.lat, prev_p.lon, cur_p.lat, cur_p.lon))
+        d_out_mi = m_to_mi(haversine_m(cur_p.lat, cur_p.lon, next_p.lat, next_p.lon))
+        d_byp_mi = m_to_mi(haversine_m(prev_p.lat, prev_p.lon, next_p.lat, next_p.lon))
+
+        dt_in_hr = max(1.0, cur_p.ts - prev_p.ts) / 3600.0
+        dt_out_hr = max(1.0, next_p.ts - cur_p.ts) / 3600.0
+        dt_byp_hr = max(1.0, next_p.ts - prev_p.ts) / 3600.0
+
+        v_in = d_in_mi / dt_in_hr
+        v_out = d_out_mi / dt_out_hr
+        v_byp = d_byp_mi / dt_byp_hr
+
+        both_fast = (v_in > max_speed_mph) and (v_out > max_speed_mph)
+        triangle_spike = (
+            max(v_in, v_out) > max_speed_mph
+            and (d_in_mi + d_out_mi) >= max(1.0, d_byp_mi * 4.0)
+        )
+        plausible_bypass = (v_byp <= max_speed_mph * 0.5) or (d_byp_mi <= 0.25)
+
+        if d_in_mi >= 0.25 and d_out_mi >= 0.25 and plausible_bypass and (both_fast or triangle_spike):
+            dropped += 1
+        else:
+            kept.append(cur_p)
+
+    kept.append(pts[-1])
+    return kept, dropped
+
+
+TIME_WINDOW_RE = re.compile(
+    r"^\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(?:-|–|to)\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*$",
+    re.IGNORECASE,
+)
+
+
+def parse_local_time_window(
+    spec: str,
+    date_str: str,
+    local_tz: tzinfo,
+) -> tuple[datetime, datetime]:
+    """Parse a local time window string like ``'08:30-16:30'`` into ``(start_utc, end_utc)``."""
+    m = TIME_WINDOW_RE.match(spec or "")
+    if not m:
+        raise ValueError(
+            f"Invalid --time-window value '{spec}'. Expected 'HH:MM-HH:MM' (e.g., '08:30-16:30')."
+        )
+    h1, m1, s1, h2, m2, s2 = (int(x) if x is not None else 0 for x in m.groups())
+    base_day = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=local_tz)
+
+    if not (0 <= h1 <= 23 and 0 <= m1 <= 59 and 0 <= s1 <= 59):
+        raise ValueError(f"Invalid start time in --time-window '{spec}'.")
+    t0_loc = base_day.replace(hour=h1, minute=m1, second=s1)
+
+    if h2 == 24 and m2 == 0 and s2 == 0:
+        t1_loc = base_day + timedelta(days=1) - timedelta(seconds=1)
+    elif 0 <= h2 <= 23 and 0 <= m2 <= 59 and 0 <= s2 <= 59:
+        t1_loc = base_day.replace(hour=h2, minute=m2, second=s2)
+    else:
+        raise ValueError(f"Invalid end time in --time-window '{spec}'.")
+
+    if t1_loc <= t0_loc:
+        raise ValueError(f"--time-window end must be after start: '{spec}'.")
+    return t0_loc.astimezone(timezone.utc), t1_loc.astimezone(timezone.utc)
+
+
+def filter_timeline_activities_to_window(
+    activities: list[TimelineActivity] | None,
+    window_utc: tuple[datetime, datetime] | None,
+) -> list[TimelineActivity]:
+    """Return activities overlapping ``window_utc`` (clamped to the window bounds)."""
+    if not activities:
+        return []
+    if window_utc is None:
+        return list(activities)
+    w0, w1 = window_utc
+    kept: list[TimelineActivity] = []
+    for act in activities:
+        if act.end_utc < w0 or act.start_utc > w1:
+            continue
+        kept.append(
+            TimelineActivity(
+                start_utc=max(act.start_utc, w0),
+                end_utc=min(act.end_utc, w1),
+                activity_type=act.activity_type,
+                mapped_profile=act.mapped_profile,
+                start_lat=act.start_lat,
+                start_lon=act.start_lon,
+                end_lat=act.end_lat,
+                end_lon=act.end_lon,
+                distance_m=act.distance_m,
+                probability=act.probability,
+            )
+        )
+    return kept
+
+
+def select_timeline_points_for_fusion(
+    clean_photos: list[dict],
+    day_timeline: TimelineDayData | None,
+    cfg: CairnConfig,
+    window_utc: tuple[datetime, datetime] | None = None,
+) -> tuple[list[TimelinePoint], dict[str, int]]:
+    """Select clean Timeline points and genuine visit edges to fuse with ``clean_photos``.
+
+    Applies four safeguards so Timeline enriches unphotographed stretches without
+    degrading high-accuracy photo EXIF anchors:
+      1. **Broad-visit guard:** Skips injecting a ``visit`` centroid if photos or
+         ``timelinePath`` / ``rawSignals`` points during that visit window roam
+         more than 500 ft (152 m) away (e.g., an entire National Park logged as
+         one visit while you hiked miles away).
+      2. **Redundant endpoint thinning:** Skips ``activity_endpoint`` anchors when
+         a denser ``timeline_path`` or ``raw_signal`` point already sits within
+         60 s of that timestamp.
+      3. **Photo-EXIF priority suppression:** Drops any Timeline point within
+         ``±photo_gpx.timeline_photo_priority_sec`` of a geotagged photo.
+      4. **Timeline teleport filter:** Drops isolated single-point spikes exceeding
+         ``photo_gpx.teleport_speed_mph``.
+
+    Returns:
+        Tuple ``(selected_points, stats_dict)``.
+    """
+    stats = {
+        "raw_candidates": 0,
+        "kept_points": 0,
+        "clipped_points": 0,
+        "clipped_visits": 0,
+        "suppressed_near_photo": 0,
+        "visits_added": 0,
+        "visits_skipped_roaming": 0,
+        "teleports_dropped": 0,
+    }
+    if day_timeline is None:
+        return [], stats
+
+    pg = cfg.photo_gpx
+    prio_sec = max(0.0, pg.timeline_photo_priority_sec)
+    photo_ts = [p["ts"] for p in clean_photos]
+
+    def _near_any_photo(ts_val: float) -> bool:
+        """Return ``True`` if ``ts_val`` falls within ``prio_sec`` of any geotagged photo."""
+        if not photo_ts or prio_sec <= 0.0:
+            return False
+        for pts_val in photo_ts:
+            if abs(ts_val - pts_val) <= prio_sec:
+                return True
+        return False
+
+    # Separate primary breadcrumbs from secondary activity endpoints
+    all_primary_pts = [p for p in day_timeline.points if p.source != "activity_endpoint"]
+    all_endpoint_pts = [p for p in day_timeline.points if p.source == "activity_endpoint"]
+
+    if window_utc is not None:
+        w0_ts, w1_ts = window_utc[0].timestamp(), window_utc[1].timestamp()
+        primary_pts = [p for p in all_primary_pts if w0_ts <= p.ts <= w1_ts]
+        endpoint_pts = [p for p in all_endpoint_pts if w0_ts <= p.ts <= w1_ts]
+        stats["clipped_points"] = (len(all_primary_pts) - len(primary_pts)) + (len(all_endpoint_pts) - len(endpoint_pts))
+    else:
+        primary_pts = all_primary_pts
+        endpoint_pts = all_endpoint_pts
+
+    primary_ts = [p.ts for p in primary_pts]
+
+    candidates: list[TimelinePoint] = list(primary_pts)
+    for ep in endpoint_pts:
+        if not any(abs(ep.ts - t0) <= 60.0 for t0 in primary_ts):
+            candidates.append(ep)
+
+    # Evaluate stationary visits with the broad-roam (National Park) guard
+    for v in day_timeline.visits:
+        v_t0 = v.start_utc.timestamp()
+        v_t1 = v.end_utc.timestamp()
+
+        # Check if photos or moving path points during the visit roamed > 500 ft away
+        roamed_far = False
+        for p in clean_photos:
+            if v_t0 <= p["ts"] <= v_t1:
+                if haversine_m(v.lat, v.lon, p["exif_lat"], p["exif_lon"]) > MAX_STATIONARY_VISIT_ROAM_M:
+                    roamed_far = True
+                    break
+        if not roamed_far:
+            for tp in all_primary_pts:
+                if v_t0 <= tp.ts <= v_t1:
+                    if haversine_m(v.lat, v.lon, tp.lat, tp.lon) > MAX_STATIONARY_VISIT_ROAM_M:
+                        roamed_far = True
+                        break
+
+        if roamed_far:
+            stats["visits_skipped_roaming"] += 1
+            continue
+
+        # Genuine stationary stay: clamp edges to local date (and optional clip window)
+        day_start_loc = datetime.strptime(day_timeline.date_str, "%Y-%m-%d").replace(tzinfo=cfg.trip.tz)
+        day_end_loc = day_start_loc + timedelta(days=1) - timedelta(seconds=1)
+        eff_lo = day_start_loc.astimezone(timezone.utc)
+        eff_hi = day_end_loc.astimezone(timezone.utc)
+        if window_utc is not None:
+            if v.end_utc < window_utc[0] or v.start_utc > window_utc[1]:
+                stats["clipped_visits"] += 1
+                continue
+            eff_lo = max(eff_lo, window_utc[0])
+            eff_hi = min(eff_hi, window_utc[1])
+
+        clamped_start = max(v.start_utc, eff_lo)
+        clamped_end = min(v.end_utc, eff_hi)
+        if clamped_end < clamped_start:
+            stats["clipped_visits"] += 1
+            continue
+
+        lbl = v.name or v.semantic_type or "visit"
+        candidates.append(
+            TimelinePoint(
+                lat=v.lat,
+                lon=v.lon,
+                time_utc=clamped_start,
+                source="visit_start",
+                label=lbl,
+            )
+        )
+        if (clamped_end - clamped_start).total_seconds() >= pg.min_dwell_sec:
+            candidates.append(
+                TimelinePoint(
+                    lat=v.lat,
+                    lon=v.lon,
+                    time_utc=clamped_end,
+                    source="visit_end",
+                    label=lbl,
+                )
+            )
+        stats["visits_added"] += 1
+
+    candidates.sort(key=lambda p: (p.ts, p.source))
+    stats["raw_candidates"] = len(candidates)
+
+    # Filter isolated Timeline GPS spikes before suppressing near photos
+    clean_tl, dropped_tp = _filter_timeline_point_teleports(candidates, pg.teleport_speed_mph)
+    stats["teleports_dropped"] = dropped_tp
+
+    # Apply photo-EXIF priority suppression & deduplicate identical timestamps
+    kept: list[TimelinePoint] = []
+    for tp in clean_tl:
+        if _near_any_photo(tp.ts):
+            stats["suppressed_near_photo"] += 1
+            continue
+        if kept and abs(tp.ts - kept[-1].ts) < 5.0 and haversine_m(tp.lat, tp.lon, kept[-1].lat, kept[-1].lon) < 10.0:
+            continue
+        kept.append(tp)
+
+    stats["kept_points"] = len(kept)
+    return kept, stats
+
+
+def infer_leg_profile_from_timeline(
+    t_start_utc: datetime,
+    t_end_utc: datetime,
+    activities: list[TimelineActivity] | None,
+) -> str | None:
+    """Return dominant Timeline routing hint (``'foot-hiking'``, ``'driving-car'``, ``'flying'``) for a leg.
+
+    Computes temporal overlap between ``[t_start_utc, t_end_utc]`` and all
+    ``TimelineActivity`` entries carrying a mapped profile. Returns the winning
+    profile when it accounts for >= 35% of the leg duration, else ``None``.
+    """
+    if not activities:
+        return None
+    leg_t0 = t_start_utc.timestamp()
+    leg_t1 = t_end_utc.timestamp()
+    leg_dur = max(1.0, leg_t1 - leg_t0)
+
+    overlap_by_prof: dict[str, float] = defaultdict(float)
+    for act in activities:
+        if act.mapped_profile is None:
+            continue
+        ov = min(leg_t1, act.end_utc.timestamp()) - max(leg_t0, act.start_utc.timestamp())
+        if ov > 0.0:
+            overlap_by_prof[act.mapped_profile] += ov
+
+    if not overlap_by_prof:
+        return None
+
+    best_prof, best_ov = max(overlap_by_prof.items(), key=lambda kv: kv[1])
+    if best_ov >= max(1.0, leg_dur * 0.35):
+        return best_prof
+    return None
+
 # =============================================================================
 # Stage 3 & 4: Per-Leg Profile Classifier & OpenRouteService v2 Client
 # =============================================================================
@@ -582,7 +823,7 @@ def _load_cached_ors_leg(cache_path: Path, profile: str) -> RoutedLeg | None:
             steps=list(data.get("steps") or []),
             fallback_reason=data.get("fallback_reason"),
         )
-    except Exception:
+    except (OSError, ValueError, KeyError, TypeError):
         return None
 
 
@@ -600,7 +841,7 @@ def _save_cached_ors_leg(cache_path: Path, leg: RoutedLeg) -> None:
             "fallback_reason": leg.fallback_reason,
         }
         cache_path.write_text(json.dumps(payload), encoding="utf-8")
-    except Exception:
+    except OSError:
         pass
 
 
@@ -800,6 +1041,7 @@ def route_stops_ors(
         leg = results[i]
 
         def _is_wild_detour(candidate: RoutedLeg | None) -> bool:
+            """Return ``True`` if ``candidate`` exceeds the straight-line detour guard."""
             if candidate is None or not candidate.routed:
                 return False
             if straight_mi < 0.05:
@@ -946,7 +1188,7 @@ def _enrich_elevations_ors(
                     try:
                         cpath.parent.mkdir(parents=True, exist_ok=True)
                         cpath.write_text(json.dumps(eles), encoding="utf-8")
-                    except Exception:
+                    except OSError:
                         pass
 
         if eles and len(eles) == len(batch_idx):
@@ -976,7 +1218,8 @@ def _fill_linear_missing_elevations(pts: list[TrackPointRec]) -> None:
             continue
         e0 = pts[i0].ele_m
         e1 = pts[i1].ele_m
-        assert e0 is not None and e1 is not None
+        if e0 is None or e1 is None:
+            continue
         cum = [0.0]
         for k in range(i0, i1):
             cum.append(cum[-1] + haversine_m(pts[k].lat, pts[k].lon, pts[k + 1].lat, pts[k + 1].lon))
@@ -1215,7 +1458,7 @@ def inspect_existing_gpx_for_date(
                             break
                     if matches_date:
                         break
-            except Exception:
+            except (OSError, ValueError):
                 continue
 
         if matches_date:
@@ -1588,7 +1831,13 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
         else:
             pre_filter = None
 
-        timeline_res = load_google_timeline(timeline_path, cfg, target_dates=pre_filter)
+        timeline_res = load_google_timeline(
+            timeline_path,
+            local_tz=cfg.trip.tz,
+            target_dates=pre_filter,
+            include_raw_signals=pg.timeline_include_raw_signals,
+            max_accuracy_m=pg.timeline_max_accuracy_m,
+        )
         fmt_str = ", ".join(timeline_res.formats_detected) or "unknown"
         drop_note = (
             f"; filtered {timeline_res.raw_dropped_accuracy + timeline_res.raw_dropped_source} coarse/cell raw fix(es)"

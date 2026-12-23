@@ -1,21 +1,18 @@
 """
-cairn-log :: Core Biometrics & Movement Telemetry Engine
-========================================================
+cairn-log :: Core Biometrics, CGM & Movement Telemetry Engine
+=============================================================
 
-Pure standard-library Fenix-9-shaped biometrics analysis engine:
-  - Two-tier loading: trip-local CSV slices (``trips/<slug>/biometrics/``) ->
-    unified SQLite database (``shared/telemetry.sqlite``, read-only)
-  - Source-priority interval resolution (higher-priority watch wins; lower-priority
-    phone automatically fills gaps)
-  - Exact step-interval pro-rating onto arbitrary UTC windows (1-min, hourly,
-    GPX rolling bins, story units)
+Pure standard-library biometrics and continuous glucose (CGM) analysis engine:
+  - Two-tier loading: trip-local CSV slices (``trips/<slug>/biometrics/``) take
+    precedence over ``shared/telemetry.sqlite`` (read-only).
+  - Per-metric device priority resolution and exact step-interval pro-rating
+    across arbitrary UTC grids (1-min, hourly, GPX rolling bins, story units).
   - GPX-coupled trail analytics: active vs. rest cadence classification,
-    vehicle vs. foot screening (speed + steps/mile), off-track camp steps,
-    and grade-band effective stride (smoothed GPX 3D distance / steps)
-  - Idempotent SHA-256 ingestion (Google Fit Takeout today; Fenix 9 in 2027),
-    self-contained CSV archive slices, and on-demand wide Fenix-native CSV export.
-
-Designed to stay completely silent when no biometrics exist.
+    vehicle vs. foot screening, camp/off-track step counts, grade-band
+    effective stride, and daily/hourly CGM summaries.
+  - Idempotent SHA-256 ingestion (Google Fit ``.zip``, LibreView CGM ``.csv``,
+    and Garmin Fenix ``.fit``/``.zip``), NAS CSV slice archival, and aligned
+    wide CSV projection.
 """
 
 from __future__ import annotations
@@ -24,7 +21,7 @@ import csv
 import math
 import statistics
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -47,19 +44,17 @@ from cairn_log.adapters.libreview import (
     parse_libreview_window_bound,
 )
 from cairn_log.config import CairnConfig, resolve_timezone
-from cairn_log.core.geo import haversine_m, m_to_mi
+from cairn_log.core.geo import FT_PER_M, FT_PER_MI, haversine_m, m_to_mi
 from cairn_log.core.gpx_io import load_gpx_dir_resolved
 from cairn_log.core.tz_history import extract_timeline_tz_windows, load_shared_timezone_windows
 from cairn_log.core.telemetry_db import (
     BioSampleRow,
     BioSleepRow,
     BioStepRow,
-    DeviceRecord,
     IngestLogRecord,
     TelemetryDB,
     compute_file_sha256,
     dt_to_utc_ms,
-    utc_ms_to_dt,
     utc_ms_to_iso,
 )
 
@@ -94,7 +89,6 @@ GRADE_BANDS: tuple[tuple[str, str, float, float], ...] = (
     ("steep_up", "Steep Up (>+10%)", 10.0, 1e9),
 )
 
-M_TO_FT = 3.280839895013123
 
 
 # =============================================================================
@@ -995,7 +989,7 @@ def _extract_track_points_ms(track: dict[str, Any]) -> list[tuple[int, float, fl
         ele_ft = p.get("smooth_ele_ft")
         if ele_ft is None:
             ele_ft = p.get("ele_ft")
-        ele_m = (float(ele_ft) / M_TO_FT) if ele_ft is not None else None
+        ele_m = (float(ele_ft) / FT_PER_M) if ele_ft is not None else None
         pts_out.append((ts_ms, float(lat), float(lon), ele_m))
     pts_out.sort(key=lambda x: x[0])
     return pts_out
@@ -1184,7 +1178,7 @@ def analyze_trip_biometrics(
 
         gpx_3d_m = sum(k[1] for k in bin_kin)
         eff_stride_m = (gpx_3d_m / trail_tot) if (trail_tot >= 50 and gpx_3d_m > 10.0) else None
-        eff_stride_ft = (eff_stride_m * M_TO_FT) if eff_stride_m is not None else None
+        eff_stride_ft = (eff_stride_m * FT_PER_M) if eff_stride_m is not None else None
 
         rough_bins: list[tuple[int, int]] = []
         cur = t_start_ms
@@ -1231,7 +1225,7 @@ def analyze_trip_biometrics(
                     steps=acc[2],
                     active_min=acc[3],
                     effective_stride_m=s_m,
-                    effective_stride_ft=s_m * M_TO_FT,
+                    effective_stride_ft=s_m * FT_PER_M,
                     avg_cadence_spm=acc[2] / acc[3] if acc[3] > 0 else None,
                 )
             )
@@ -1509,6 +1503,7 @@ def export_wide_trip_csv(
                 cad = st_val / step_min if step_min > 0 else 0.0
 
                 def _m(name: str) -> str:
+                    """Format the mean of binned sample values for ``name``."""
                     vals = sample_bins.get((idx, name))
                     return f"{statistics.fmean(vals):.2f}" if vals else ""
 
@@ -1615,7 +1610,7 @@ def format_manifest_biometrics_section(
             mi_span = abs(float(u.get("mile_end", 0.0)) - float(u.get("mile_start", 0.0)))
             stride_bit = ""
             if mi_span >= 0.15 and u_steps >= 80:
-                eff_ft = (mi_span * 5280.0) / u_steps
+                eff_ft = (mi_span * FT_PER_MI) / u_steps
                 stride_bit = f", ~{eff_ft:.2f} ft/step"
             unit_cues.setdefault(u["unit_id"], []).append(
                 f"{u_steps:,} steps ({cad:.0f} spm{stride_bit})"

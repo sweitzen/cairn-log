@@ -388,6 +388,7 @@ def scan_media_files(
     matched_patterns: set[str] = set()
 
     def _record_file(file_path: Path, source_dir: Path) -> None:
+        """Record a non-excluded media file or track its exclusion match."""
         low_name = file_path.name.lower()
         if low_name in IGNORED_OS_FILES:
             return
@@ -427,6 +428,7 @@ def scan_media_files(
             result.other_exts_by_dir[dir_key][ext_lbl] += 1
 
     def _scan_dir(spec: SourceDirSpec) -> None:
+        """Scan a single configured directory (and optionally subdirectories) for media."""
         if not spec.recursive:
             for entry in sorted(spec.path.iterdir()):
                 if entry.is_file():

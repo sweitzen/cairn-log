@@ -2,14 +2,15 @@
 cairn-log :: Core Weather & Microclimate Telemetry Engine
 =========================================================
 
-Pure standard-library ingestion, timezone conversion, multi-day indoor
-calibration, Magnus-Tetens psychrometrics, deep-sleep inside/outside tent
-placement classification, SQLite telemetry storage (``shared/telemetry.sqlite``),
-and tall UTC CSV NAS slice archival.
-
-Designed to stay completely silent when no weather telemetry is present,
-preserve full backwards compatibility with legacy ``thermo_hygro_*.csv`` slices,
-and gracefully degrade when only a single sensor is available.
+Pure standard-library thermo-hygrometer ingestion and psychrometric analysis:
+  - Three-tier loading: trip-local CSV slices (``trips/<slug>/weather/``),
+    unified ``shared/telemetry.sqlite`` (``weather_samples``), or shared CSVs.
+  - Multi-day indoor auto-calibration, Magnus-Tetens dew point and absolute
+    humidity (``Delta AH``) inside-tent vs. outside placement classification,
+    and solar pack-lid / camp handling spike detection.
+  - Idempotent SHA-256 ZIP/CSV ingestion, tall UTC CSV NAS slice archival, and
+    Markdown formatters for ``weather_log.md``, ``manifest.md``, and
+    ``trip_summary_input.md``.
 """
 
 from __future__ import annotations
@@ -425,7 +426,7 @@ def resolve_sensor_files(cfg: CairnConfig) -> list[ResolvedSensorSource]:
 
     resolved_by_id: dict[str, ResolvedSensorSource] = {}
 
-    # Tier 1b: trip-local legacy per-sensor CSVs (backwards compatibility)
+    # Tier 1b: trip-local per-sensor CSVs
     for sensor in cfg.weather.sensors:
         local_p = cfg.paths.weather_dir / sensor.file
         if local_p.is_file():
@@ -452,7 +453,7 @@ def resolve_sensor_files(cfg: CairnConfig) -> list[ResolvedSensorSource]:
                             format="sqlite",
                         )
 
-    # Tier 3: legacy shared per-sensor CSVs (backwards compatibility)
+    # Tier 3: shared per-sensor CSVs
     for sensor in cfg.weather.sensors:
         sid = sensor.id.lower()
         if sid not in resolved_by_id:
@@ -1007,6 +1008,7 @@ def _compute_calibration_baseline(
         pre_end = trip_start - timedelta(days=2)
 
         def _find_quiet_hours(win_start: datetime, win_end: datetime) -> list[tuple[WeatherSample, WeatherSample]]:
+            """Collect paired sensor samples from quiet, low-drift indoor hours."""
             by_hour: dict[datetime, list[tuple[WeatherSample, WeatherSample]]] = {}
             for sa, sb in paired:
                 if win_start <= sa.ts_local <= win_end:

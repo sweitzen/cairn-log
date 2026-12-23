@@ -9,7 +9,7 @@
 # Python / IDE / build artifacts
 /.idea/
 /.venv/
-/__pycache__/
+__pycache__/
 *.py[cod]
 *.egg-info/
 /build/

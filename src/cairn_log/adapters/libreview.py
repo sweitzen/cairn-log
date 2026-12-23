@@ -232,7 +232,8 @@ def _deinterleave_duplicate_hour(
                 best_cost = total
                 best_orient = pp
 
-    assert best_orient is not None
+    if best_orient is None:
+        raise RuntimeError("DP de-interleaver failed to find a valid orientation path.")
     t0 = [pairs[k][0] if best_orient[k] == 0 else pairs[k][1] for k in range(n)]
     t1 = [pairs[k][1] if best_orient[k] == 0 else pairs[k][0] for k in range(n)]
     return t0, t1
@@ -508,6 +509,7 @@ def parse_libreview_csv(
     cross_device_dups = 0
 
     def _put_sample(metric: str, ts_ms: int, value: float, quality: int) -> None:
+        """Insert or update a deduplicated ``BioSampleRow`` in ``dedup_samples``."""
         nonlocal cross_device_dups
         key = (metric, ts_ms, canonical_src)
         if key in dedup_samples:

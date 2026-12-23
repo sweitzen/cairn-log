@@ -1,6 +1,18 @@
 """
-cairn-log :: Annotated Topo Map Cards & onX Backcountry GPX Pipeline Stage
-==========================================================================
+cairn-log :: Annotated Topo Map Cards & onX GPX Pipeline Stage (`cairn maps`)
+=============================================================================
+
+Renders high-resolution topographic map cards and optional annotated onX GPX
+files for each trip day and story unit:
+  - ``DayXX_overview_map.jpg``: full-day basemap with labeled story-unit bands
+    and paired elevation profile.
+  - ``DayXX_YY_map.jpg``: zoomed unit map with highlighted track segment,
+    screen-space clustered photo/video badges, 3-level camera viewing-direction
+    wedges (EXIF bearing -> caption direction -> clean pin), USGS 3DEP vector
+    contours, GNIS landform labels, and paired elevation profile.
+  - Honors manual ``output/<date>/DayXX_YY/`` folders on disk by default.
+
+Runnable via ``cairn maps`` or ``python -m cairn_log.pipeline.maps``.
 """
 
 from __future__ import annotations
@@ -23,6 +35,9 @@ from cairn_log.core.descriptions import (
     parse_description_file,
 )
 from cairn_log.core.geo import (
+    FT_PER_M,
+    FT_PER_MI,
+    M_PER_MI,
     compute_framed_mercator_bounds,
     format_duration,
     lonlat_to_mercator,
@@ -224,7 +239,7 @@ def extract_exif_bearing(photo_path: Path) -> BearingSample | None:
             if not math.isfinite(deg):
                 return None
             return BearingSample(bearing_deg=deg % 360.0, sweep_deg=36.0, source="EXIF")
-    except Exception:
+    except (OSError, ValueError, TypeError, AttributeError):
         return None
 
 
@@ -254,6 +269,7 @@ def parse_caption_bearings(caption: str | None) -> list[BearingSample]:
             used_spans.append(m.span())
 
     def _overlaps(span: tuple[int, int]) -> bool:
+        """Return ``True`` if ``span`` overlaps any previously claimed regex match."""
         return any(not (span[1] <= s0 or span[0] >= s1) for s0, s1 in used_spans)
 
     # 2. Check explicit single viewing directions ("looking NNW", "facing east-southeast")
@@ -434,6 +450,7 @@ def merge_cluster_wedges(
             raw_intervals.append((0.0, c))
 
     def _merge_with_gap(intervals: list[tuple[float, float]], gap_tol: float) -> list[tuple[float, float]]:
+        """Merge sorted bearing intervals separated by at most ``gap_tol`` degrees."""
         if not intervals:
             return []
         srt = sorted(intervals, key=lambda t: t[0])
@@ -576,6 +593,7 @@ def sync_day_units_from_output_folders(
         return day_plan["units"], False, False
 
     def _sig(units: list[dict]) -> list[tuple[str, tuple[str, ...]]]:
+        """Compute a compact ``(unit_name, filenames)`` signature for split comparison."""
         return [
             (u["unit_id"].lower(), tuple(sorted(it["filename"].lower() for it in u["items"])))
             for u in units
@@ -680,7 +698,7 @@ def prepare_unit_for_mapping(
 # =============================================================================
 
 def _compute_smoothed_elevation_series(gpx: dict, window: int) -> tuple[list[float], list[float]]:
-    """Return parallel ``(miles, smooth_ele_ft)`` arrays matching ``export_units.py``."""
+    """Return parallel ``(miles, smooth_ele_ft)`` arrays for the day elevation profile."""
     pts = gpx["points"]
     raw_eles = [p["ele_ft"] for p in pts]
     half = max(1, window) // 2
@@ -711,20 +729,20 @@ def _draw_scale_bar_and_north_arrow(
 
     _, mid_lat = mercator_to_lonlat(0.5 * (xmin + xmax), 0.5 * (ymin + ymax))
     cos_lat = max(0.2, math.cos(math.radians(mid_lat)))
-    ground_width_mi = (span_x * cos_lat) / 1609.344
+    ground_width_mi = (span_x * cos_lat) / M_PER_MI
 
     # Pick a clean human-readable scale bar length (~18% of map width)
     target_mi = ground_width_mi * 0.18
     nice_mi = [0.05, 0.1, 0.2, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0]
     if target_mi < 0.15:
-        target_ft = target_mi * 5280.0
+        target_ft = target_mi * FT_PER_MI
         nice_ft = [100, 200, 250, 500, 750, 1000]
         bar_ft = min(nice_ft, key=lambda v: abs(v - target_ft))
-        bar_merc_m = (bar_ft / 3.28084) / cos_lat
+        bar_merc_m = (bar_ft / FT_PER_M) / cos_lat
         bar_label = f"{bar_ft:,} ft"
     else:
         bar_mi = min(nice_mi, key=lambda v: abs(v - target_mi))
-        bar_merc_m = (bar_mi * 1609.344) / cos_lat
+        bar_merc_m = (bar_mi * M_PER_MI) / cos_lat
         bar_label = f"{bar_mi:g} mi"
 
     # Scale bar in bottom-left corner with subtle translucent backing
@@ -1477,6 +1495,7 @@ def _segments_intersect(
 ) -> bool:
     """Return ``True`` if 2D line segments ``p1-p2`` and ``q1-q2`` strictly cross."""
     def _orient(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> float:
+        """Compute 2D cross-product orientation of three points."""
         return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 
     o1 = _orient(p1, p2, q1)
@@ -1531,6 +1550,7 @@ def _place_unit_pin_badges(
         sampled_track = track_pts_px
 
     def _px_to_merc(px: float, py: float) -> tuple[float, float]:
+        """Convert figure pixel coordinates into Web Mercator ``(x, y)`` meters."""
         mx = xmin + (px / panel_w_px) * span_x
         my = ymax - (py / panel_h_px) * span_y
         return mx, my

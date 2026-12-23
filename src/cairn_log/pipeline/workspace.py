@@ -2,11 +2,12 @@
 cairn-log :: Trip Workspace Lifecycle & Maintenance Commands
 ============================================================
 
-Implements the four Tier 3 workspace-management commands:
-  - ``init``        : Scaffold a self-contained trip directory under ``trips/<slug>/``
-  - ``status``      : Show per-day pipeline progress across GPX, units, descriptions, and maps
-  - ``sync-splits`` : Capture manual ``output/<date>/DayXX_YY/`` folder splits into ``trip.yml``
-  - ``clean-cache`` : Report or wipe disposable ``.cache/`` map tiles & ORS routes
+Implements the four workspace-management subcommands wired into ``cairn``:
+  - ``init``: scaffold a self-contained trip workspace under ``trips/<slug>/``
+  - ``status``: print per-trip inventory, telemetry coverage, and day progress
+  - ``sync-splits``: capture manual ``output/`` splits and culled exclusions
+    into ``trip.yml``
+  - ``clean-cache``: inspect or remove disposable ``.cache/`` tiles and routes
 """
 
 from __future__ import annotations
@@ -243,7 +244,7 @@ def run_status(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
                 d = parse_description_file(md)
                 dk = d.date or md.parent.name
                 desc_units_by_date.setdefault(dk, set()).add(d.unit.lower())
-            except Exception:
+            except (OSError, ValueError):
                 pass
     total_desc = sum(len(v) for v in desc_units_by_date.values())
     print(f"  Descriptions : {total_desc} unit file(s) in {cfg.paths.descriptions_dir}")
@@ -257,7 +258,7 @@ def run_status(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
             dk = ds.date or sm.parent.name
             if dk:
                 day_summary_dates.add(dk)
-        except Exception:
+        except (OSError, ValueError):
             pass
     trip_sum_path = find_trip_summary_file(cfg.paths.descriptions_dir)
     sum_parts: list[str] = []

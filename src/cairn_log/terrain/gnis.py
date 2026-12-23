@@ -1,6 +1,11 @@
 """
 cairn-log :: USGS GNIS Vector Geographic Feature Query & Caching
 ================================================================
+
+Queries the USGS Geographic Names Information System (GNIS) ArcGIS REST service
+for named landforms, canyons, peaks, springs, streams, and historic sites
+within a map bounding box, caches results locally under ``.cache/``, and ranks
+features by prominence for collision-avoiding label placement in ``cairn maps``.
 """
 
 from __future__ import annotations
@@ -119,7 +124,7 @@ def _query_cached_gnis_layer(
                 cache_path.write_text(json.dumps(data), encoding="utf-8")
             else:
                 return []
-        except Exception:
+        except (OSError, ValueError, json.JSONDecodeError):
             return []
 
     out: list[dict] = []
@@ -165,7 +170,7 @@ def fetch_gnis_features(
         for fut in as_completed(futs):
             try:
                 all_feats.extend(fut.result())
-            except Exception:
+            except (OSError, ValueError):
                 continue
 
     best_by_name: dict[str, dict] = {}

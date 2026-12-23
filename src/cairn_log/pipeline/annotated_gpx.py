@@ -1,6 +1,12 @@
 """
-cairn-log :: Annotated GPX Exporter (for onX Backcountry) & Source GPX Archiver
-===============================================================================
+cairn-log :: Annotated GPX Exporter & Source GPX Archiver
+=========================================================
+
+Generates per-day and trip-wide annotated GPX 1.1 files tailored for onX
+Backcountry—combining the full-day context track, per-story-unit sliced
+``<trk>`` segments (titled from ``descriptions/`` when present), and unit
+start/end or stationary camp ``<wpt>`` markers—plus optional source GPX
+archiving into ``_maps/``.
 """
 
 from __future__ import annotations

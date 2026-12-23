@@ -1,6 +1,11 @@
 """
-cairn-log :: USGS 3DEP 10m DEM Fetcher, Bilinear Sampler & Vector Contours
-==========================================================================
+cairn-log :: USGS 3DEP 10 m DEM Fetcher, Bilinear Sampler & Vector Contours
+===========================================================================
+
+Downloads and caches USGS 3DEP 10 m floating-point GeoTIFF elevation grids
+over Web Mercator bounding boxes, provides smooth bilinear ground-elevation
+sampling for ``cairn synth``, and renders adaptive-interval Matplotlib vector
+contours with collision-avoiding inline labels for ``cairn maps``.
 """
 
 from __future__ import annotations
@@ -14,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from PIL import Image
 
-from cairn_log.core.geo import FT_PER_M, lonlat_to_mercator, mercator_to_lonlat
+from cairn_log.core.geo import FT_PER_M, M_PER_MI, lonlat_to_mercator, mercator_to_lonlat
 from cairn_log.terrain.tiles import compute_density_aware_contour_opacity, download_bytes
 
 if TYPE_CHECKING:
@@ -118,7 +123,7 @@ def fetch_cached_dem_grid(
         try:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             cache_path.write_bytes(raw_bytes)
-        except Exception:
+        except OSError:
             pass
 
     try:
@@ -135,7 +140,7 @@ def fetch_cached_dem_grid(
         if not math.isfinite(relief) or relief < 5.0:
             return None
         return smooth_dem_grid(z_ft, passes=2)
-    except Exception:
+    except (OSError, ValueError, TypeError):
         return None
 
 
@@ -288,7 +293,7 @@ def draw_dem_contours(
 
     xmin, xmax, ymin, ymax = bounds
     _, mid_lat = mercator_to_lonlat(0.5 * (xmin + xmax), 0.5 * (ymin + ymax))
-    ground_width_mi = ((xmax - xmin) * max(0.2, math.cos(math.radians(mid_lat)))) / 1609.344
+    ground_width_mi = ((xmax - xmin) * max(0.2, math.cos(math.radians(mid_lat)))) / M_PER_MI
 
     z_min = float(np.nanmin(dem_ft))
     z_max = float(np.nanmax(dem_ft))
@@ -303,6 +308,7 @@ def draw_dem_contours(
     ys = np.linspace(ymax, ymin, h)
 
     def _levels_for_step(step: float) -> list[float]:
+        """Generate sorted contour elevation levels at ``step``-ft intervals."""
         lo = math.ceil(z_min / step) * step
         hi = math.floor(z_max / step) * step
         if hi < lo:
@@ -372,6 +378,7 @@ def draw_dem_contours(
     casing_alpha = mp.contour_casing_opacity * min(1.0, eff_index_alpha / 0.75) if mp.contour_casing else 0.0
 
     def _style_cs(cs_obj: Any, alpha_val: float, casing_lw: float) -> None:
+        """Apply uniform stroke styling and optional dark halo casing to a contour set."""
         if cs_obj is None:
             return
         if hasattr(cs_obj, "get_paths") and hasattr(cs_obj, "set_alpha"):

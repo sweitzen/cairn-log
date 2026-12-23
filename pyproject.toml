@@ -32,7 +32,6 @@ garmin = [
     "garmin-fit-sdk>=21.141.0",
 ]
 windows = [
-    "garmin-fit-sdk>=21.141.0",
     "tzdata>=2024.1",
 ]
 all = [
@@ -42,6 +41,7 @@ all = [
     "google-api-python-client>=2.100.0",
     "google-auth-httplib2>=0.2.0",
     "google-auth-oauthlib>=1.2.0",
+    "garmin-fit-sdk>=21.141.0",
     "tzdata>=2024.1",
 ]
 

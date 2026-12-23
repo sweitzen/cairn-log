@@ -1,6 +1,15 @@
 """
-cairn-log :: Story-Unit Validation Gate & Lossless ExifTool Media Tagger
-========================================================================
+cairn-log :: Story-Unit Validation Gate & ExifTool Tagger Stage (`cairn tag`)
+=============================================================================
+
+Performs strict pre-flight validation of ``DayXX_YY_descriptions.md`` files
+against exported ``output/<date>/DayXX_YY/`` folders (checking duplicate unit
+claims, excluded-file leaks, 1-to-1 filename alignment, and IPTC/Instagram
+length limits), then embeds UTF-8 XMP, IPTC, EXIF, and QuickTime metadata in a
+single batched ExifTool call per unit. Also supports optional ``DayXX_summary.md``
+embedding into ``DayXX_overview_map.jpg`` and read-back ``--verify``.
+
+Runnable via ``cairn tag`` or ``python -m cairn_log.pipeline.tagger``.
 """
 
 from __future__ import annotations
@@ -676,7 +685,8 @@ def apply_overview_map_metadata(
     cfg: CairnConfig | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Embed a validated ``DayXX_summary.md`` title, tags, and summary into ``DayXX_overview_map.jpg``."""
-    assert validation.map_path is not None
+    if validation.map_path is None:
+        raise RuntimeError("Overview map validation passed without a resolved map_path.")
     video_exts = cfg.media.video_exts if cfg else VIDEO_EXTS
     summary = validation.summary
     record = build_exiftool_record(
@@ -926,7 +936,8 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
             print("  [SKIP]  Validation failed — zero files modified in this unit.")
             continue
 
-        assert val.unit_dir is not None
+        if val.unit_dir is None:
+            raise RuntimeError(f"Validated unit {desc.unit} is missing unit_dir.")
         review_dest = get_review_destination(desc, val.unit_dir, review_subdir=review_subdir, cfg=cfg)
 
         if args.dry_run:
@@ -938,7 +949,8 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
             )
             continue
 
-        assert exiftool_bin is not None
+        if exiftool_bin is None:
+            raise RuntimeError("ExifTool binary was not resolved for live tagging.")
         proc = apply_unit_metadata(val, exiftool_bin, cfg=cfg)
         if proc.returncode != 0:
             units_failed += 1
@@ -1014,13 +1026,15 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
             )
             continue
 
-        assert ov_val.map_path is not None
+        if ov_val.map_path is None:
+            raise RuntimeError(f"Validated overview map {ov_val.summary.day_id} is missing map_path.")
         if args.dry_run:
             ov_ok += 1
             print(f"  [DRY-RUN OK] Ready to embed day summary into {ov_val.map_path.name}.")
             continue
 
-        assert exiftool_bin is not None
+        if exiftool_bin is None:
+            raise RuntimeError("ExifTool binary was not resolved for overview map tagging.")
         proc = apply_overview_map_metadata(ov_val, exiftool_bin, cfg=cfg)
         if proc.returncode != 0:
             units_failed += 1

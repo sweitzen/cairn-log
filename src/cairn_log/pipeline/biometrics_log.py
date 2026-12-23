@@ -1,14 +1,17 @@
 """
-cairn-log :: Biometrics & Movement Pipeline Stage (`cairn biometrics`)
-======================================================================
+cairn-log :: Biometrics, CGM & Movement Pipeline Stage (`cairn biometrics`)
+===========================================================================
 
-Provides:
-  - Idempotent ingestion (``--ingest``) of Google Fit Takeout ``.zip`` (and
-    future Garmin Fenix 9 ``.fit``) archives into ``shared/telemetry.sqlite``
-  - Standalone ``output/biometrics_log.md`` generation aligned to trip GPX tracks
-  - Optional Matplotlib ``output/biometrics_chart.png`` (hourly steps + trail/camp shading + optional HR)
-  - Self-contained NAS CSV slice archival (``--archive-slice``) into ``trips/<slug>/biometrics/``
-  - On-demand Fenix-native wide CSV projection (``--export-wide``) with optional UTC weather join
+CLI stage providing:
+  - Idempotent SHA-256 ingestion (``--ingest``) of Google Fit ``.zip``,
+    Abbott LibreView CGM ``.csv`` (with ``Timeline.json`` / ``--tz-window``
+    timezone resolution), and Garmin Fenix ``.fit``/``.zip`` files into
+    ``shared/telemetry.sqlite``.
+  - Standalone ``output/biometrics_log.md`` generation aligned to trip GPX tracks.
+  - Optional Matplotlib ``output/biometrics_chart.png`` (hourly steps with
+    automatic HR and CGM panels when present).
+  - Self-contained NAS CSV slice archival (``--archive-slice``), Garmin GPX 1.1
+    export (``--export-gpx``), and aligned wide CSV export (``--export-wide``).
 """
 
 from __future__ import annotations

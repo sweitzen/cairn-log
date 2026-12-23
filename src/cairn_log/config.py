@@ -924,6 +924,7 @@ def _resolve_effective_timeline_path(
 def config_to_serializable_dict(cfg: CairnConfig) -> dict[str, Any]:
     """Convert a resolved ``CairnConfig`` into a clean, secret-free YAML-ready dictionary."""
     def _p(path_val: Path | None) -> str | None:
+        """Serialize an optional ``Path`` into a POSIX-normalized string."""
         return path_val.as_posix() if path_val is not None else None
 
     return {
@@ -1180,56 +1181,9 @@ def save_resolved_config(cfg: CairnConfig, command_name: str | None = None) -> P
     return out_path
 
 
-def load_config(
-    config_path: Path | str | None = None,
-    trip: str | Path | None = None,
-    allow_auto_trip: bool = True,
-) -> CairnConfig:
-    """Load, layer (global ``config.yml`` + per-trip ``trip.yml``), and validate ``CairnConfig``."""
-    resolved_global: Path | None = None
-    if config_path is not None:
-        candidate = Path(config_path)
-        if not candidate.is_file():
-            raise FileNotFoundError(f"Configuration file not found: {candidate.resolve()}")
-        resolved_global = candidate
-    else:
-        repo_root_cfg = Path(__file__).resolve().parents[2] / DEFAULT_CONFIG_PATH.name
-        for cand in (DEFAULT_CONFIG_PATH, repo_root_cfg):
-            if cand.is_file():
-                resolved_global = cand
-                break
 
-    global_overrides: dict[str, Any] = {}
-    if resolved_global is not None:
-        loaded = load_yaml_file(resolved_global)
-        if loaded is not None:
-            if not isinstance(loaded, dict):
-                raise ValueError(f"{resolved_global}: Root YAML structure must be a mapping.")
-            global_overrides = loaded
-
-    merged = _deep_merge_config(DEFAULT_CONFIG, global_overrides)
-    trips_dir = Path(str(merged["paths"]["trips_dir"]))
-
-    effective_auto_trip = allow_auto_trip and (config_path is None)
-    trip_root, auto_selected = resolve_trip_workspace(
-        trip_spec=trip,
-        trips_dir=trips_dir,
-        allow_auto_select=effective_auto_trip,
-    )
-
-    trip_config_path: Path | None = None
-    trip_overrides: dict[str, Any] = {}
-    if trip_root is not None:
-        trip_config_path = _find_trip_config_file(trip_root)
-        if trip_config_path is not None:
-            loaded_trip = load_yaml_file(trip_config_path)
-            if loaded_trip is not None:
-                if not isinstance(loaded_trip, dict):
-                    raise ValueError(f"{trip_config_path}: Root YAML structure must be a mapping.")
-                trip_overrides = loaded_trip
-                merged = _deep_merge_config(merged, trip_overrides)
-
-    t_sec = merged["trip"]
+def _parse_trip_config(t_sec: dict[str, Any]) -> TripConfig:
+    """Parse and validate the ``trip`` configuration section."""
     fb_offset = float(t_sec["timezone_fallback_offset_hours"])
     tz_name, tz_obj, tz_label = resolve_timezone(
         t_sec["timezone"],
@@ -1251,8 +1205,16 @@ def load_config(
         default_days=default_days,
         timezone_fallback_offset_hours=fb_offset,
     )
+    return trip_cfg
 
-    p_sec = merged["paths"]
+
+def _parse_paths_config(
+    p_sec: dict[str, Any],
+    trips_dir: Path,
+    trip_root: Path | None,
+    trip_overrides: dict[str, Any],
+) -> PathsConfig:
+    """Parse and resolve global, shared, and trip-scoped filesystem paths."""
     trip_path_overrides = trip_overrides.get("paths") if isinstance(trip_overrides.get("paths"), dict) else {}
     shared_tl_path = _optional_path(p_sec.get("shared_timeline_json"))
     shared_tz_win_path = Path(str(p_sec.get("shared_timezone_windows") or "shared/timezone_windows.yml"))
@@ -1330,15 +1292,21 @@ def load_config(
         ors_api_key_path=_optional_path(p_sec.get("ors_api_key_path")),
         exiftool_path=_optional_path(p_sec.get("exiftool_path")),
     )
+    return paths_cfg
 
-    m_sec = merged["media"]
+
+def _parse_media_config(m_sec: dict[str, Any]) -> MediaConfig:
+    """Parse supported media extensions and exclusion patterns."""
     media_cfg = MediaConfig(
         image_exts=_normalize_exts(m_sec["image_exts"], "media.image_exts"),
         video_exts=_normalize_exts(m_sec["video_exts"], "media.video_exts"),
         exclude_files=_normalize_exclude_files(m_sec.get("exclude_files")),
     )
+    return media_cfg
 
-    gpx_sec = merged.get("gpx") if isinstance(merged.get("gpx"), dict) else {}
+
+def _parse_gpx_config(gpx_sec: dict[str, Any]) -> GpxConfig:
+    """Parse multi-source GPX priority order and gap-splicing settings."""
     raw_gpx_prio = gpx_sec.get("source_priority") or DEFAULT_CONFIG["gpx"]["source_priority"]
     gpx_prio = tuple(str(x).strip().lower() for x in raw_gpx_prio if str(x).strip()) if isinstance(raw_gpx_prio, list) else ()
     gpx_cfg = GpxConfig(
@@ -1346,8 +1314,11 @@ def load_config(
         splice_gaps=bool(gpx_sec.get("splice_gaps", True)),
         gap_splice_min=max(0.5, float(gpx_sec.get("gap_splice_min", 5.0))),
     )
+    return gpx_cfg
 
-    tel_sec = merged["telemetry"]
+
+def _parse_telemetry_config(tel_sec: dict[str, Any]) -> TelemetryConfig:
+    """Parse trail elevation smoothing and pace/grade telemetry thresholds."""
     ele_win = int(tel_sec["ele_smooth_window"])
     if ele_win < 1:
         raise ValueError("telemetry.ele_smooth_window must be >= 1.")
@@ -1360,8 +1331,11 @@ def load_config(
         min_grade_step_ft=float(tel_sec["min_grade_step_ft"]),
         max_abs_grade_pct=float(tel_sec["max_abs_grade_pct"]),
     )
+    return telemetry_cfg
 
-    u_sec = merged["story_units"]
+
+def _parse_story_units_config(u_sec: dict[str, Any]) -> StoryUnitsConfig:
+    """Parse dynamic-programming story-unit partitioning and manual splits."""
     max_items = int(u_sec["max_items_per_unit"])
     min_unit = int(u_sec["min_unit_size"])
     lg_min_unit = int(u_sec["large_gap_min_unit_size"])
@@ -1380,8 +1354,11 @@ def load_config(
         large_gap_bonus=float(u_sec["large_gap_bonus"]),
         manual_splits=_normalize_manual_splits(u_sec.get("manual_splits")),
     )
+    return units_cfg
 
-    cs_sec = merged["contact_sheet"]
+
+def _parse_contact_sheet_config(cs_sec: dict[str, Any]) -> ContactSheetConfig:
+    """Parse contact-sheet layout and JPEG quality settings."""
     cols = int(cs_sec["cols"])
     jpeg_q = int(cs_sec["jpeg_quality"])
     if cols < 1:
@@ -1395,8 +1372,11 @@ def load_config(
         cell_img_h=int(cs_sec["cell_img_h"]),
         jpeg_quality=jpeg_q,
     )
+    return sheet_cfg
 
-    mp_sec = merged["maps"]
+
+def _parse_maps_config(mp_sec: dict[str, Any]) -> MapsConfig:
+    """Parse topo map card basemap, contour, pin, and styling settings."""
     map_w = int(mp_sec["width_px"])
     map_h = int(mp_sec["height_px"])
     map_dpi = int(mp_sec["dpi"])
@@ -1469,8 +1449,11 @@ def load_config(
         pin_video_color=str(mp_sec["pin_video_color"]).strip(),
         wedge_color=str(mp_sec["wedge_color"]).strip(),
     )
+    return maps_cfg
 
-    ag_sec = merged["annotated_gpx"]
+
+def _parse_annotated_gpx_config(ag_sec: dict[str, Any]) -> AnnotatedGpxConfig:
+    """Parse annotated GPX export options."""
     annotated_gpx_cfg = AnnotatedGpxConfig(
         enabled=bool(ag_sec["enabled"]),
         include_full_day_track=bool(ag_sec["include_full_day_track"]),
@@ -1478,8 +1461,11 @@ def load_config(
         include_unit_waypoints=bool(ag_sec["include_unit_waypoints"]),
         combine_trip_file=bool(ag_sec["combine_trip_file"]),
     )
+    return annotated_gpx_cfg
 
-    pg_sec = merged["photo_gpx"]
+
+def _parse_photo_gpx_config(pg_sec: dict[str, Any], gpx_dir: Path) -> PhotoGpxConfig:
+    """Parse photo-to-GPX synthesis, ORS routing, and Timeline fusion settings."""
     pg_mode = str(pg_sec["mode"]).strip().lower()
     pg_profile = str(pg_sec["profile"]).strip().lower()
     pg_ele = str(pg_sec["elevation_source"]).strip().lower()
@@ -1522,7 +1508,7 @@ def load_config(
 
     raw_pg_out = _optional_path(pg_sec.get("output_dir"))
     if raw_pg_out is None:
-        pg_out_dir = paths_cfg.gpx_dir
+        pg_out_dir = gpx_dir
     elif trip_root is not None and not raw_pg_out.is_absolute():
         pg_out_dir = trip_root / raw_pg_out
     else:
@@ -1551,14 +1537,20 @@ def load_config(
         timeline_allow_photo_free_days=bool(pg_sec["timeline_allow_photo_free_days"]),
         timeline_clip_to_photos_min=pg_tl_clip,
     )
+    return photo_gpx_cfg
 
-    gd_sec = merged["google_drive"]
+
+def _parse_google_drive_config(gd_sec: dict[str, Any]) -> GoogleDriveConfig:
+    """Parse Google Drive/Sheets upload defaults."""
     drive_cfg = GoogleDriveConfig(
         default_sheet_title=_optional_str(gd_sec.get("default_sheet_title")),
         default_drive_folder=_optional_str(gd_sec.get("default_drive_folder")),
     )
+    return drive_cfg
 
-    tag_sec = merged["tagging"]
+
+def _parse_tagging_config(tag_sec: dict[str, Any]) -> TaggingConfig:
+    """Parse ExifTool media-tagging limits and overview-map options."""
     tagging_cfg = TaggingConfig(
         sync_to_review=bool(tag_sec["sync_to_review"]),
         tag_overview_maps=bool(tag_sec["tag_overview_maps"]),
@@ -1566,15 +1558,21 @@ def load_config(
         iptc_max_bytes=int(tag_sec["iptc_max_bytes"]),
         instagram_story_max_chars=int(tag_sec["instagram_story_max_chars"]),
     )
+    return tagging_cfg
 
-    aln_sec = merged["alignment"]
+
+def _parse_alignment_config(aln_sec: dict[str, Any]) -> AlignmentConfig:
+    """Parse EXIF vs. GPX alignment diagnostic thresholds."""
     alignment_cfg = AlignmentConfig(
         outlier_threshold_ft=float(aln_sec["outlier_threshold_ft"]),
         gpx_gap_warn_min=float(aln_sec["gpx_gap_warn_min"]),
         max_outliers_per_track=int(aln_sec["max_outliers_per_track"]),
     )
+    return alignment_cfg
 
-    tdb_sec = merged.get("telemetry_db") if isinstance(merged.get("telemetry_db"), dict) else {}
+
+def _parse_telemetry_db_config(tdb_sec: dict[str, Any]) -> TelemetryDbConfig:
+    """Parse unified SQLite telemetry database journal and slice settings."""
     tdb_jmode = str(tdb_sec.get("journal_mode") or "WAL").strip().upper()
     if tdb_jmode not in {"WAL", "DELETE"}:
         raise ValueError(f"telemetry_db.journal_mode must be WAL or DELETE (got {tdb_jmode!r}).")
@@ -1585,8 +1583,11 @@ def load_config(
         journal_mode=tdb_jmode,
         archive_slice_format=tdb_slice_fmt,
     )
+    return telemetry_db_cfg
 
-    w_sec = merged["weather"]
+
+def _parse_weather_config(w_sec: dict[str, Any]) -> WeatherConfig:
+    """Parse thermo-hygrometer weather sensors, calibration, and classification settings."""
     w_exp_fb = float(w_sec.get("export_timezone_fallback_offset_hours", -6.0))
     w_exp_name, w_exp_tz, _ = resolve_timezone(
         w_sec.get("export_timezone", "America/Chicago"),
@@ -1670,8 +1671,11 @@ def load_config(
         excel_hourly=bool(w_sec.get("excel_hourly", False)),
         nights=nights_map,
     )
+    return weather_cfg
 
-    b_sec = merged.get("biometrics") if isinstance(merged.get("biometrics"), dict) else {}
+
+def _parse_biometrics_config(b_sec: dict[str, Any]) -> BiometricsConfig:
+    """Parse biometrics source priority, Google Fit, LibreView CGM, and trail analysis settings."""
     b_gf = b_sec.get("google_fit") if isinstance(b_sec.get("google_fit"), dict) else {}
     b_lr = b_sec.get("libreview") if isinstance(b_sec.get("libreview"), dict) else {}
     b_an = b_sec.get("analysis") if isinstance(b_sec.get("analysis"), dict) else {}
@@ -1733,6 +1737,77 @@ def load_config(
         excel_summary=bool(b_sec.get("excel_summary", True)),
         excel_hourly=bool(b_sec.get("excel_hourly", False)),
     )
+    return biometrics_cfg
+
+
+def load_config(
+    config_path: Path | str | None = None,
+    trip: str | Path | None = None,
+    allow_auto_trip: bool = True,
+) -> CairnConfig:
+    """Load, layer (global ``config.yml`` + per-trip ``trip.yml``), and validate ``CairnConfig``."""
+    resolved_global: Path | None = None
+    if config_path is not None:
+        candidate = Path(config_path)
+        if not candidate.is_file():
+            raise FileNotFoundError(f"Configuration file not found: {candidate.resolve()}")
+        resolved_global = candidate
+    else:
+        repo_root_cfg = Path(__file__).resolve().parents[2] / DEFAULT_CONFIG_PATH.name
+        for cand in (DEFAULT_CONFIG_PATH, repo_root_cfg):
+            if cand.is_file():
+                resolved_global = cand
+                break
+
+    global_overrides: dict[str, Any] = {}
+    if resolved_global is not None:
+        loaded = load_yaml_file(resolved_global)
+        if loaded is not None:
+            if not isinstance(loaded, dict):
+                raise ValueError(f"{resolved_global}: Root YAML structure must be a mapping.")
+            global_overrides = loaded
+
+    merged = _deep_merge_config(DEFAULT_CONFIG, global_overrides)
+    trips_dir = Path(str(merged["paths"]["trips_dir"]))
+
+    effective_auto_trip = allow_auto_trip and (config_path is None)
+    trip_root, auto_selected = resolve_trip_workspace(
+        trip_spec=trip,
+        trips_dir=trips_dir,
+        allow_auto_select=effective_auto_trip,
+    )
+
+    trip_config_path: Path | None = None
+    trip_overrides: dict[str, Any] = {}
+    if trip_root is not None:
+        trip_config_path = _find_trip_config_file(trip_root)
+        if trip_config_path is not None:
+            loaded_trip = load_yaml_file(trip_config_path)
+            if loaded_trip is not None:
+                if not isinstance(loaded_trip, dict):
+                    raise ValueError(f"{trip_config_path}: Root YAML structure must be a mapping.")
+                trip_overrides = loaded_trip
+                merged = _deep_merge_config(merged, trip_overrides)
+
+    trip_cfg = _parse_trip_config(merged["trip"])
+    paths_cfg = _parse_paths_config(merged["paths"], trips_dir, trip_root, trip_overrides)
+    media_cfg = _parse_media_config(merged["media"])
+    gpx_sec = merged.get("gpx") if isinstance(merged.get("gpx"), dict) else {}
+    gpx_cfg = _parse_gpx_config(gpx_sec)
+    telemetry_cfg = _parse_telemetry_config(merged["telemetry"])
+    units_cfg = _parse_story_units_config(merged["story_units"])
+    sheet_cfg = _parse_contact_sheet_config(merged["contact_sheet"])
+    maps_cfg = _parse_maps_config(merged["maps"])
+    annotated_gpx_cfg = _parse_annotated_gpx_config(merged["annotated_gpx"])
+    photo_gpx_cfg = _parse_photo_gpx_config(merged["photo_gpx"], paths_cfg.gpx_dir)
+    drive_cfg = _parse_google_drive_config(merged["google_drive"])
+    tagging_cfg = _parse_tagging_config(merged["tagging"])
+    alignment_cfg = _parse_alignment_config(merged["alignment"])
+    tdb_sec = merged.get("telemetry_db") if isinstance(merged.get("telemetry_db"), dict) else {}
+    telemetry_db_cfg = _parse_telemetry_db_config(tdb_sec)
+    weather_cfg = _parse_weather_config(merged["weather"])
+    b_sec = merged.get("biometrics") if isinstance(merged.get("biometrics"), dict) else {}
+    biometrics_cfg = _parse_biometrics_config(b_sec)
 
     return CairnConfig(
         source_path=resolved_global,

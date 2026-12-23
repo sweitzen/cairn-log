@@ -1,6 +1,16 @@
 """
-cairn-log :: Story-Unit Exporter, Contact Sheet Renderer & Manifest Generator
-=============================================================================
+cairn-log :: Story-Unit Exporter, Contact Sheets & Manifest Stage (`cairn units`)
+=================================================================================
+
+Non-destructively partitions each day's photos and videos into cohesive
+``<= 24``-item story units (via global dynamic programming or deterministic
+``story_units.manual_splits`` overrides), copies kept media into
+``output/<date>/DayXX_YY/``, renders optional numbered contact sheets, and
+writes a telemetry-rich ``output/<date>/_review/manifest.md`` incorporating
+GPX stats, nearest waypoints, optional ``field_notes.md``, weather, and
+biometrics/CGM blocks.
+
+Runnable via ``cairn units`` or ``python -m cairn_log.pipeline.story_units``.
 """
 
 from __future__ import annotations
@@ -24,10 +34,9 @@ from cairn_log.core.field_notes import (
 )
 from cairn_log.core.geo import format_duration, haversine_m, m_to_mi
 from cairn_log.core.gpx_io import (
-    interpolate_gpx,
     format_gpx_provenance,
+    interpolate_gpx,
     load_gpx_dir_resolved,
-    load_gpx_file,
     load_optional_waypoints,
     nearest_waypoint,
 )

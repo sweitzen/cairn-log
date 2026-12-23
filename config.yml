@@ -376,7 +376,7 @@ biometrics:
     vehicle_max_steps_per_mile: 400.0
     roughness_window_min: 3.0            # Rolling bin size (minutes) for grade-normalized stride
     archive_buffer_days: 1               # Include ±N buffer days around trip in --archive-slice
-    pack_weight_lbs: null                # Optional per-trip fallback in trip.yml (until fuel_log.yml / Fenix 9)
+    pack_weight_lbs: null                # Optional per-trip static pack-weight override in trip.yml
 
   # Downstream pipeline integration toggles (silently no-op when no biometrics exist)
   manifest_injection: true               # Inject `## Biometrics & Movement` into each day's manifest.md

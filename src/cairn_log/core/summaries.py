@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from cairn_log.core.descriptions import (
+    SECTION_HEADING_RE as SECTION_H2_RE,
     StoryUnitDescription,
     discover_description_files,
     parse_description_file,
@@ -41,7 +42,6 @@ if TYPE_CHECKING:
 TRIP_SUMMARY_FILENAME = "trip_summary.md"
 DAY_SUMMARY_RE = re.compile(r"^Day(\d+)_summary\.md$", re.IGNORECASE)
 DAY_ID_RE = re.compile(r"^Day(\d+)$", re.IGNORECASE)
-SECTION_H2_RE = re.compile(r"^##\s+(.+?)\s*$")
 
 
 @dataclass

@@ -84,6 +84,7 @@ def parse_mp4_mvhd_utc(path: Path) -> datetime | None:
             file_size = path.stat().st_size
 
             def read_boxes(start: int, end: int) -> datetime | None:
+                """Walk MP4/MOV container boxes recursively to extract ``mvhd`` creation time."""
                 pos = start
                 while pos + 8 <= end:
                     f.seek(pos)
@@ -126,7 +127,7 @@ def parse_mp4_mvhd_utc(path: Path) -> datetime | None:
                 return None
 
             return read_boxes(0, file_size)
-    except Exception:
+    except (OSError, struct.error, OverflowError, ValueError):
         return None
 
 

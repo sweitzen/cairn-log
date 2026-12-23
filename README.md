@@ -44,8 +44,11 @@ pip install -e .
 # 2. Verify CLI & list every workflow stage
 python cairn.py --help
 
+# (Optional on Windows) Enable DST-observing IANA timezones (e.g., America/Denver, America/Chicago)
+pip install tzdata
+
 # 3. Scaffold a self-contained trip workspace
-python cairn.py init 2026-11-21_chiricahua --tz America/Phoenix --tz-label MST --photos "C:\Pictures\2026-11-21"
+python cairn.py init 2026-11-21-chiricahua-np --tz America/Phoenix --tz-label MST --photos "C:\Pictures\2026-11-21"
 
 # 4. Run the pipeline (auto-selects when `trips/` has one trip; pass `--trip` when multiple exist)
 python cairn.py synth --all --mode routed --clip-to-photos   # Optional: only when no recorded GPX exists
@@ -73,25 +76,25 @@ cairn-log/
 ├── requirements.txt
 ├── src/cairn_log/                   # Clean layered package (adapters/, core/, terrain/, pipeline/, cli.py)
 ├── credentials/                     # Gitignored: Google OAuth JSON, token.json, ors_api_key.txt
-├── shared/                          # Gitignored: multi-year telemetry.sqlite, Timeline.json & raw ZIP drops (optional)
+├── shared/                          # Gitignored: telemetry.sqlite, Timeline.json, timezone_windows.yml & raw exports (optional)
 ├── .cache/                          # Gitignored: disposable map tiles, 3DEP DEMs & ORS route cache
 └── trips/                           # Gitignored: self-contained trip workspaces
-    └── 2026-11-21_chiricahua/
-        ├── trip.yml                 # Only this trip's overrides (timezone, manual_splits, clip window)
+    └── 2026-11-21-chiricahua-np/
+        ├── trip.yml                 # Only this trip's overrides (timezone, manual_splits, exclude_files, clip window)
         ├── sources.yml              # Read-only pointers to your external master photo folders
         ├── waypoints.csv            # Optional named route landmarks
         ├── field_notes.md           # Optional timestamped/GPS/frame-anchored trail notes log
         ├── weather/                 # Optional trip-local tall UTC CSV slice (`cairn weather --archive-slice`)
-        ├── biometrics/              # Optional trip-local biometrics CSV slice (`cairn biometrics --archive-slice`)
+        ├── biometrics/              # Optional trip-local biometrics/CGM CSV slices (`cairn biometrics --archive-slice`)
         ├── gpx/                     # Recorded (.gpx) or synthesized (photo-*.gpx) tracks
         ├── descriptions/            # Master unit files + optional trip_summary.md & DayXX_summary.md
         └── output/                  # 100% disposable & regenerable outputs for this trip
             ├── _resolved_config.yml # Auto-saved exact effective config snapshot for future rebuilds
-            ├── gpx_tracks.xlsx      # Includes optional Weather_Summary / Weather_Hourly tabs
+            ├── gpx_tracks.xlsx      # GPX tabs + optional Weather_Summary/Hourly & Biometrics_Summary/Hourly (with CGM)
             ├── weather_log.md       # Optional standalone weather log (`cairn weather`)
             ├── weather_chart.png    # Optional Temp/RH microclimate chart (`cairn weather --chart`)
-            ├── biometrics_log.md    # Optional movement, rest & stride log (`cairn biometrics`)
-            ├── biometrics_chart.png # Optional hourly steps/HR chart (`cairn biometrics --chart`)
+            ├── biometrics_log.md    # Optional movement, rest, stride & CGM log (`cairn biometrics`)
+            ├── biometrics_chart.png # Optional hourly steps, HR & CGM chart (`cairn biometrics --chart`)
             ├── trip_annotated.gpx
             ├── _bundles/            # Cross-day LLM review bundles (`cairn bundle` / `unbundle`)
             └── 2026-11-21/
@@ -104,12 +107,12 @@ cairn-log/
 ### Archiving & Re-Running Archived Trips Directly on a NAS
 
 * **Zero-trace archival:** When a trip is finished, move `trips/<slug>/` straight to your NAS drive. Every input GPX, master description, Excel workbook, tagged media copy, map card, and `_resolved_config.yml` snapshot moves with it—with zero needless file duplication between inputs and `output/`—leaving nothing trip-specific inside `cairn-log/`.
-* **Direct NAS path support:** `--trip` accepts **either** a trip slug inside `trips/` (`--trip 2026-11-21_chiricahua`) **or** any full filesystem/NAS path—so you can re-render maps or re-tag an archived trip without moving it back:
+* **Direct NAS path support:** `--trip` accepts **either** a trip slug inside `trips/` (`--trip 2026-11-21-chiricahua-np`) **or** any full filesystem/NAS path—so you can re-render maps or re-tag an archived trip without moving it back:
   ```bash
-  python cairn.py --trip "Z:\Archives\2026-11-21_chiricahua" maps --all --offline
+  python cairn.py --trip "Z:\Archives\2026-11-21-chiricahua-np" maps --all --offline
   ```
-* **Auto-selection & legacy fallback:** When `trips/` contains exactly one folder, `cairn` selects it automatically (no `--trip` needed). If `trips/` is empty or absent, `cairn` falls back seamlessly to the legacy `data/` + `output/` paths in `config.yml`.
-* **Automatic `_resolved_config.yml` snapshot:** Every writing command (`synth`, `excel`, `units`, `tag`, `maps`) saves a secret-free snapshot of the exact effective configuration into `<trip>/output/_resolved_config.yml` so archived trips remain reproducible even if you change global styling or DP knobs in `config.yml` years later.
+* **Auto-selection & single-trip fallback:** When `trips/` contains exactly one folder, `cairn` selects it automatically (no `--trip` needed). If `trips/` is empty or absent, `cairn` falls back seamlessly to the single-trip `data/` + `output/` paths in `config.yml`.
+* **Automatic `_resolved_config.yml` snapshot:** Every writing command (`synth`, `excel`, `weather`, `biometrics`, `units`, `tag`, `maps`) saves a secret-free snapshot of the exact effective configuration into `<trip>/output/_resolved_config.yml` so archived trips remain reproducible even if global styling or thresholds change later.
 
 ---
 
@@ -119,19 +122,19 @@ cairn-log/
 
 | Command | Purpose | Common Examples |
 | :--- | :--- | :--- |
-| **`init`** | Scaffold a new trip workspace under `trips/<slug>/` (add `--with-notes` for starter `field_notes.md`) | `python cairn.py init 2026-11-21_chiricahua --tz America/Phoenix --tz-label MST` |
-| **`status`** | Show per-day pipeline progress & file inventory | `python cairn.py status` |
-| **`synth`** | Synthesize daily GPX 1.1 tracks from geotagged photos + optional Google Timeline (`api.heigit.org` ORS v2 + USGS 3DEP DEM) | `python cairn.py synth --all --mode routed --clip-to-photos 15 --title "chiricahua"` |
+| **`init`** | Scaffold a new trip workspace under `trips/<slug>/` (`--with-notes`, `--sheet-title`, `--force`) | `python cairn.py init 2026-11-21-chiricahua-np --tz America/Phoenix --tz-label MST` |
+| **`status`** | Show per-day pipeline progress, telemetry coverage & file inventory | `python cairn.py status` |
+| **`synth`** | Synthesize daily GPX 1.1 tracks from geotagged photos + optional Google Timeline (`--mode`, `--profile`, `--elevation`, `--clip-to-photos`, `--time-window`) | `python cairn.py synth --all --mode routed --clip-to-photos 15 --title "chiricahua"` |
 | **`check`** | Read-only EXIF vs. GPX timestamp, timezone & spatial alignment diagnostic | `python cairn.py check` |
-| **`excel`** | Convert GPX tracks to multi-tab `output/gpx_tracks.xlsx` (plus auto `Weather_Summary` / opt-in `--weather-hourly`) & optional Google Sheet | `python cairn.py excel --local-only` / `python cairn.py excel --weather-hourly` |
-| **`weather`** | Ingest Govee ZIP/CSV exports into `shared/telemetry.sqlite` (`--ingest` / `--merge-zips`) & analyze microclimate (`weather_log.md`, `--chart`, `--archive-slice`) | `python cairn.py weather --ingest` / `python cairn.py weather --chart --archive-slice` |
-| **`biometrics`** | Ingest Google Fit `.zip`, LibreView CGM `.csv`, and Fenix `.fit` into `shared/telemetry.sqlite` (`--ingest`) & analyze steps, active/rest, stride, vehicle flags & CGM (`biometrics_log.md`, `--chart`, `--archive-slice`, `--export-wide`) | `python cairn.py biometrics --ingest` / `python cairn.py biometrics --chart --archive-slice` |
-| **`units`** | Partition media into ≤ 24-item story units (`DayXX_YY/`), `manifest.md` & optional contact sheets | `python cairn.py units --all` / `python cairn.py units --day 1 --sheets` |
+| **`excel`** | Build multi-tab `output/gpx_tracks.xlsx` (GPX + auto `Weather_Summary` & `Biometrics_Summary`, opt-in `--weather-hourly` / `--biometrics-hourly`, `--no-weather`, `--no-biometrics`) & optional Google Sheet (`--sheet-title`, `--drive-folder`, `--upload-only`) | `python cairn.py excel --local-only --weather-hourly --biometrics-hourly` |
+| **`weather`** | Ingest Govee ZIP/CSV exports into `shared/telemetry.sqlite` (`--ingest`, `--source`, `--device`, `--force`) & analyze microclimate (`weather_log.md`, `--chart`, `--archive-slice`) | `python cairn.py weather --ingest` / `python cairn.py weather --chart --archive-slice` |
+| **`biometrics`** | Ingest Google Fit `.zip`, LibreView CGM `.csv`, and Garmin `.fit` into `shared/telemetry.sqlite` (`--ingest`, `--source`, `--tz-window`, `--no-timeline-tz`, `--force`) & analyze movement, stride, vehicle flags & CGM (`--chart`, `--archive-slice`, `--export-gpx`, `--export-wide`) | `python cairn.py biometrics --ingest` / `python cairn.py biometrics --chart --archive-slice` |
+| **`units`** | Partition media into ≤ 24-item story units (`DayXX_YY/`), `manifest.md` & optional contact sheets (`--no-copy`, `--sheets`, `--no-weather`, `--no-biometrics`, `--include-private-notes`) | `python cairn.py units --all --no-copy` / `python cairn.py units --day 1 --sheets` |
 | **`sync-splits`** | Capture manual `output/<date>/DayXX_YY/` splits (`story_units.manual_splits`) and/or culled photos (`media.exclude_files`) into `trip.yml` | `python cairn.py sync-splits --with-excludes` / `python cairn.py sync-splits --excludes-only --dry-run` |
 | **`bundle`** | Combine unit descriptions (`DayXX_all.md`), build compact summary input (`--for-summary`), or bundle summaries (`--summaries`) | `python cairn.py bundle` / `python cairn.py bundle --for-summary` |
 | **`unbundle`** | Split edited `DayXX_all.md` or `trip_summaries.md` (`--summaries`) back into `descriptions/` | `python cairn.py unbundle --dry-run` / `python cairn.py unbundle --summaries` |
-| **`tag`** | Validate descriptions & embed UTF-8 EXIF/IPTC/XMP/QuickTime tags (plus optional `DayXX_overview_map.jpg` summaries) | `python cairn.py tag --all --verify` / `python cairn.py tag --overview-maps-only --verify` |
-| **`maps`** | Render `Esri.TopoHybrid` / `USGS.Hybrid` map cards (3DEP vector contours + GNIS names + 3-tier camera view wedges) & export optional onX GPX | `python cairn.py maps --all --gpx --combine-gpx` / `python cairn.py maps --day 1 --offline` |
+| **`tag`** | Validate descriptions & embed UTF-8 EXIF/IPTC/XMP/QuickTime tags (`--unit`, `--strict`, `--verify`, `--tag-overview-maps`, `--overview-maps-only`) | `python cairn.py tag --all --verify` / `python cairn.py tag --overview-maps-only --verify` |
+| **`maps`** | Render topo map cards (`--basemap`, `--contours`, `--unit`, `--maps-only`, `--gpx-only`, `--offline`) & export annotated onX GPX (`--gpx`, `--combine-gpx`) | `python cairn.py maps --all --gpx --combine-gpx` / `python cairn.py maps --day 1 --offline` |
 | **`clean-cache`** | Report or wipe disposable `.cache/` map tiles & OpenRouteService routes | `python cairn.py clean-cache` / `python cairn.py clean-cache --yes` |
 
 ---
@@ -144,11 +147,12 @@ cairn-log/
 src/cairn_log/
 ├── cli.py                  # Unified `cairn` command parser & dispatcher
 ├── config.py               # Global config.yml + per-trip trip.yml layering, --trip resolver & _resolved_config.yml
-├── adapters/               # Pure vendor parsers (never touch SQLite or pipeline/)
+├── adapters/               # Pure vendor parsers (decoupled from config, sqlite3 & pipeline/)
 │   ├── govee.py            # Govee ZIP/CSV & tall UTC slice parser with DST fall-back fold tracking
 │   ├── google_fit.py       # Google Fit Takeout ZIP parser (steps + optional historical HR & sleep)
+│   ├── google_timeline.py  # Google Maps Timeline JSON parser (Android/iOS/Takeout) into UTC dataclasses
 │   ├── libreview.py        # Abbott FreeStyle Libre / LibreView CGM CSV parser (2-track DP de-interleaving & TZ windows)
-│   └── garmin_fit.py       # Garmin Fenix 9 binary .FIT parser (lazy `garmin-fit-sdk`) & GPX 1.1 exporter
+│   └── garmin_fit.py       # Garmin Fenix binary .FIT parser (lazy `garmin-fit-sdk`) & GPX 1.1 exporter
 ├── core/                   # Pure shared foundations (used by all stages)
 │   ├── geo.py              # Haversine, unit conversions, Web Mercator math, framed bounds, durations
 │   ├── yaml_io.py          # Single shared YAML loader/dumper (PyYAML + compact fallback)
@@ -158,26 +162,25 @@ src/cairn_log/
 │   ├── descriptions.py     # Decoupled DayXX_YY_descriptions.md parser, filter & bundle/unbundle
 │   ├── field_notes.py      # Optional field_notes.md parser, privacy filter & GPX/unit matcher
 │   ├── telemetry_db.py     # Unified SQLite DB (`shared/telemetry.sqlite`): schema v1 DDL, migrations, ingest_log
-│   ├── weather.py          # Multi-device weather engine (trip CSV -> SQLite -> legacy CSV), calibration & classifier
-│   ├── tz_history.py       # Auto-inferred travel timezone history from shared/Timeline.json & shared/timezone_windows.yml
-│   ├── biometrics.py       # Fenix-9-shaped biometrics engine: priority resolution, pro-rating, GPX stride/rest/vehicle
+│   ├── weather.py          # Multi-device weather engine (trip slice -> SQLite -> shared CSV), calibration & classifier
+│   ├── tz_history.py       # Travel timezone window resolver from shared/Timeline.json & shared/timezone_windows.yml
+│   ├── biometrics.py       # Biometrics & CGM engine: priority resolution, pro-rating, GPX stride/rest/vehicle/CGM
 │   └── summaries.py        # DayXX_summary.md & trip_summary.md parser + compact --for-summary bundler
 ├── terrain/                # Shared geospatial web services & disk caches
 │   ├── tiles.py            # Basemap presets (Esri.TopoHybrid, USGS.Hybrid, USTopo, OpenTopoMap) & XYZ stitcher
-│   ├── dem.py              # USGS 3DEP 10m F32 DEM fetcher, bilinear sampler, vector contours & dynamic labels
+│   ├── dem.py              # USGS 3DEP 10 m F32 DEM fetcher, bilinear sampler, vector contours & dynamic labels
 │   └── gnis.py             # USGS GNIS vector geographic feature query & JSON caching
-└── pipeline/               # Focused runnable modules (also runnable via `python -m cairn_log.pipeline.<mod>`)
-    ├── workspace.py        # init, status, sync-splits, clean-cache
-    ├── timeline.py         # Google Maps Timeline JSON parser (Android/iOS/Takeout) & photo-fusion guards
-    ├── synthesize_gpx.py   # Reverse photo + Timeline -> GPX synthesizer (breadcrumb & api.heigit.org ORS v2)
+└── pipeline/               # Workflow stages (`python -m cairn_log.pipeline.<stage>`) + workspace & GPX helpers
+    ├── workspace.py        # init, status, sync-splits, clean-cache subcommands
+    ├── synthesize_gpx.py   # Photo + Timeline fusion -> GPX synthesizer (breadcrumb & api.heigit.org ORS v2)
     ├── alignment.py        # Multi-day EXIF vs. GPX alignment diagnostic
-    ├── gpx_excel.py        # Flat Row-1-header Excel workbook (GPX + Weather tabs) & Google Sheets sync
+    ├── gpx_excel.py        # Flat Row-1-header Excel workbook (GPX + Weather + Biometrics/CGM tabs) & Google Sheets sync
     ├── weather_log.py      # `cairn weather` CLI, SQLite ingestion, two-panel Matplotlib chart & NAS slice archiver
-    ├── biometrics_log.py   # `cairn biometrics` CLI, SQLite ingestion, hourly chart, NAS slice & wide CSV export
+    ├── biometrics_log.py   # `cairn biometrics` CLI, SQLite ingestion, hourly steps/HR/CGM chart, NAS slice & wide CSV
     ├── story_units.py      # DP & manual story-unit partitioning, contact sheets & manifest.md
     ├── tagger.py           # Pre-flight filename validation & batched ExifTool metadata writer
-    ├── annotated_gpx.py    # onX Backcountry annotated GPX & source GPX archiver
-    └── maps.py             # 3-tier camera bearings, screen-space pin clustering & Matplotlib map cards
+    ├── annotated_gpx.py    # onX Backcountry annotated GPX & source GPX exporter (used by `cairn maps`)
+    └── maps.py             # 3-level camera bearings, screen-space pin clustering & Matplotlib map cards
 ```
 
 ---
@@ -194,8 +197,10 @@ src/cairn_log/
 1. Sign up free at [https://account.heigit.org/](https://account.heigit.org/) (2,000 routes/day, no credit card).
 2. Save your Basic API key on a single line in `credentials/ors_api_key.txt` (gitignored), or set `OPENROUTESERVICE_API_KEY`.
 
-### 3. Google Timeline JSON (Optional — For `cairn synth`)
-On Android: **Settings → Location → Location services → Timeline → Export Timeline data**. Save `Timeline.json` once at `shared/Timeline.json` (gitignored) so every trip can fuse it automatically (or pass `--timeline <path>` / `--no-timeline`). Use `--clip-to-photos [MIN]` or `--time-window HH:MM-HH:MM` to trim long travel days down to your park visit.
+### 3. Google Timeline JSON (Optional — For `cairn synth` & `cairn biometrics`)
+On Android: **Settings → Location → Location services → Timeline → Export Timeline data**. Save `Timeline.json` once at `shared/Timeline.json` (gitignored) so:
+* **`cairn synth`** automatically fuses breadcrumbs, visits, and activity profiles with your geotagged photos (pass `--timeline <path>` or `--no-timeline`, and use `--clip-to-photos [MIN]` or `--time-window HH:MM-HH:MM` to trim long travel days to your park visit).
+* **`cairn biometrics --ingest`** automatically infers away-from-home travel timezone windows for floating-local LibreView CGM timestamps (filtering out routine home DST transitions and snapping boundaries to the CSV's clock flips).
 
 ### 4. Govee Thermo-Hygrometer Telemetry (Optional — `cairn weather`, `units`, `excel`, `bundle`)
 Drop exported Govee `.zip` archives (`thermo_hygro_a.zip`, `thermo_hygro_b.zip`, or any additional `thermo_hygro_*.zip`) into `shared/` and run `python cairn.py weather --ingest` (alias `--merge-zips`; add `--import-csv` to migrate existing legacy `shared/thermo_hygro_*.csv` files once). All readings are converted to UTC epoch milliseconds and stored in the tall `weather_samples` table inside `shared/telemetry.sqlite` with SHA-256 `ingest_log` deduplication.
@@ -209,7 +214,7 @@ Drop a Google Takeout Fit `.zip`, an Abbott LibreView glucose `.csv`, or Garmin 
 * **FreeStyle Libre / LibreView CGM (`.csv`):** Exports passive 5-min/15-min readings (`Record Type 0`) as `glucose_mg_dl` (`quality=0`) and optional manual scans (`Record Type 1`) as `glucose_scan_mg_dl` (`quality=1`) into `bio_samples` (auto-converting `mmol/L` to `mg/dL`, skipping empty `Record Type 6` rows, collapsing cross-serial phone-upgrade duplicates into `libreview_cgm`, and untangling interleaved DST fall-back / westbound travel hours via exact 2-track dynamic programming). Because LibreView records floating local wall-clock time, `cairn biometrics --ingest` automatically infers away-from-home travel timezone windows from `shared/Timeline.json` (ignoring normal home DST transitions and snapping entry/exit bounds to the exact minute of the CSV's clock flip); for pre-Timeline trips or manual overrides, drop a gitignored `shared/timezone_windows.yml` in `shared/`, set `biometrics.libreview.timezone_windows` in `trip.yml`, or pass repeatable `--tz-window "YYYY-MM-DD HH:MM..YYYY-MM-DD HH:MM=IANA_TZ"` flags (use `--no-timeline-tz` to disable auto-inference).
 * When present, `cairn biometrics --chart --archive-slice` writes `output/biometrics_log.md` (daily trail vs. camp steps, active/rest split, vehicle screening, grade-band effective stride, and CGM summary table), renders `output/biometrics_chart.png` (automatically adding HR and/or CGM panels when present), and archives human-readable UTC CSV slices into `trips/<slug>/biometrics/`.
 * Pass `--export-wide out.csv --freq 1min --with-weather` to project an on-demand Fenix-native wide CSV (`glucose_mg_dl` included) aligned with `weather_samples`.
-* **Garmin Fenix 9 (`.FIT`) ready:** Drop `.fit` files into `shared/garmin/` (or a Garmin export `.zip` in `shared/`) and install the optional pure-Python SDK (`pip install garmin-fit-sdk` or `pip install -e ".[garmin]"`). `cairn biometrics --ingest` populates all six Fenix tables (`bio_steps`, `bio_samples`, `bio_sleep`, `bio_activities`, `bio_activity_records`, `bio_daily`) with automatic sentinel sanitization, and `cairn biometrics --export-gpx` extracts multi-band GNSS + barometric elevation into `trips/<slug>/gpx/fenix-*.gpx`.
+* **Garmin Fenix (`.FIT`):** Drop `.fit` files into `shared/garmin/` (or a Garmin export `.zip` in `shared/`) and install the optional pure-Python SDK (`pip install garmin-fit-sdk` or `pip install -e ".[garmin]"`). `cairn biometrics --ingest` populates all six biometrics tables (`bio_steps`, `bio_samples`, `bio_sleep`, `bio_activities`, `bio_activity_records`, `bio_daily`) with automatic sentinel sanitization, and `cairn biometrics --export-gpx` extracts multi-band GNSS + barometric elevation into `trips/<slug>/gpx/fenix-*.gpx`.
 * **Multi-Source GPX Priority & Gap Splicing:** When multiple `.gpx` tracks exist for the same day (e.g., `fenix-*.gpx` alongside `onx-*.gpx` or `gpslogger-*.gpx`), `core/gpx_io.py` automatically resolves them using `gpx.source_priority` (`garmin_fenix` → `onx` → `gps_logger` → `timeline` → `routed`) and splices in fallback segments across primary dropouts > `gpx.gap_splice_min` minutes—surfacing provenance in `cairn check`, `cairn status`, `manifest.md`, and `gpx_tracks.xlsx`.
 * `cairn units`, `cairn excel`, `cairn bundle --for-summary`, and `cairn status` automatically include biometrics when present and skip silently when absent (or with `--no-biometrics`).
 
@@ -223,7 +228,26 @@ Drop a Google Takeout Fit `.zip`, an Abbott LibreView glucose `.csv`, or Garmin 
 
 ## Key Configuration Highlights (`config.yml` & `trip.yml`)
 
-* **`config.yml` (tracked in Git):** Global styling, basemap presets (`Esri.TopoHybrid`), 3DEP vector contour settings, DP story-unit defaults, contact sheet dimensions, ExifTool/credential paths, and metadata length limits.
+`config.yml` (tracked in Git) organizes global defaults into 16 typed sections, any of which can be overridden per trip in `trips/<slug>/trip.yml` (gitignored):
+
+| Section | Purpose |
+| :--- | :--- |
+| **`trip`** | Default local display timezone, fallback offset, explicit `timezone_label`, and `default_days` |
+| **`paths`** | `trips_dir`, `shared/` assets (`Timeline.json`, `timezone_windows.yml`, `telemetry.sqlite`), single-trip fallbacks, credentials, and ExifTool path |
+| **`media`** | Supported image/video extensions and global/per-trip `exclude_files` patterns |
+| **`gpx`** | Multi-source GPX `source_priority` (`garmin_fenix` → `onx` → `gps_logger` → `timeline` → `routed` → `breadcrumb`) and gap-splicing threshold |
+| **`telemetry`** | Centered elevation smoothing window, hysteresis deadband, moving-speed threshold, and grade clamps |
+| **`story_units`** | Dynamic-programming partitioning weights, 24-item cap, large-gap overrides, and `manual_splits` |
+| **`contact_sheet`** | Grid columns, thumbnail dimensions, JPEG quality, and default toggle |
+| **`maps`** | Basemap preset (`Esri.TopoHybrid`), USGS 3DEP vector contours, GNIS labels, pin clustering, and palette |
+| **`annotated_gpx`** | onX Backcountry full-day/unit track & waypoint export options |
+| **`photo_gpx`** | Photo/Timeline GPX synthesis mode (`breadcrumb` / `routed`), ORS routing guards, and Timeline clip padding |
+| **`google_drive`** | Default Google Sheet title and Drive folder for `cairn excel` |
+| **`tagging`** | Metadata length limits (`google_photos_warn_chars`, `iptc_max_bytes`, `instagram_story_max_chars`) and overview-map tagging |
+| **`alignment`** | Spatial outlier and GPX gap warning thresholds for `cairn check` |
+| **`telemetry_db`** | SQLite `journal_mode` (`WAL` or `DELETE` for cloud-synced/SMB folders) and CSV slice archival format |
+| **`weather`** | Govee `export_timezone`, sensor labels, indoor auto-calibration, psychrometric tent classifier, and pipeline toggles |
+| **`biometrics`** | Per-metric `source_priority`, Google Fit filters, LibreView CGM timezone precedence, trail/vehicle/stride analysis, and pipeline toggles |
 * **`trips/<slug>/trip.yml` (gitignored):** Put only per-trip overrides here—`trip.timezone`, `trip.timezone_label`, `media.exclude_files`, `story_units.manual_splits`, `photo_gpx.timeline_clip_to_photos_min`, or `google_drive.default_sheet_title`.
 * **Excluding culled, burst, or private photos (`media.exclude_files`):** List exact filenames or glob patterns (flat list or grouped by date) in `trip.yml` to skip them across `check`, `synth`, `units`, `maps`, and `status` as though they were not in your raw folders (your original files are never touched). You can also auto-capture files you already deleted from `output/<date>/DayXX_YY/` via `python cairn.py sync-splits --excludes-only`:
   ```yaml
@@ -621,6 +645,22 @@ Output all files inside one **downloadable `trip_summaries.md` file**, wrapping 
 `<!-- BEGIN FILE: <path> -->` and `<!-- END FILE: <path> -->` markers listed at the bottom of
 `trip_summary_input.md` (i.e., `trip_summary.md` and `<YYYY-MM-DD>/DayXX_summary.md`).
 ````
+
+---
+
+## Running Tests
+
+Run the full verification suite (architecture/AST hygiene, SQLite & vendor adapters, and end-to-end CLI pipelines) from the repository root:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+| Test Module | Coverage |
+| :--- | :--- |
+| **`tests/test_architecture.py`** | AST enforcement of module/class/function docstrings, zero production `assert`s, zero unused imports, strict package layer isolation, and helper invariants |
+| **`tests/test_adapters.py`** | `TelemetryDB` schema/CRUD & cascade safety, multi-source GPX priority & gap splicing, `adapters/google_timeline.py`, `adapters/garmin_fit.py`, `adapters/libreview.py`, and `core/tz_history.py` boundary snapping |
+| **`tests/test_pipeline.py`** | End-to-end CLI runs across multi-trip workspaces, NAS archival, `media.exclude_files`, `field_notes.md`, day/trip summaries, weather microclimate, and biometrics/CGM workflows |
 
 ---
 

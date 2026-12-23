@@ -41,7 +41,7 @@ if TYPE_CHECKING:
     from cairn_log.config import CairnConfig
 
 
-SECTION_H2_RE = re.compile(r"^##\s+(.+?)\s*$")
+from cairn_log.core.descriptions import SECTION_HEADING_RE as SECTION_H2_RE
 BULLET_RE = re.compile(r"^\s*[-*]\s+(.*)$")
 PREFIX_BRACKET_RE = re.compile(r"^\[([^\]]+)\]\s*(.*)$")
 

@@ -841,11 +841,25 @@ class TelemetryDB:
         with conn:
             conn.executemany(
                 """
-                INSERT OR REPLACE INTO bio_activities (
+                INSERT INTO bio_activities (
                     activity_id, source, start_ms, end_ms, sport, sub_sport,
                     pack_weight_kg, active_kcal, avg_hr_bpm, max_hr_bpm,
                     avg_cadence_spm, ascent_m, descent_m, gpx_exported
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(activity_id) DO UPDATE SET
+                    source          = excluded.source,
+                    start_ms        = excluded.start_ms,
+                    end_ms          = excluded.end_ms,
+                    sport           = excluded.sport,
+                    sub_sport       = excluded.sub_sport,
+                    pack_weight_kg  = excluded.pack_weight_kg,
+                    active_kcal     = excluded.active_kcal,
+                    avg_hr_bpm      = excluded.avg_hr_bpm,
+                    max_hr_bpm      = excluded.max_hr_bpm,
+                    avg_cadence_spm = excluded.avg_cadence_spm,
+                    ascent_m        = excluded.ascent_m,
+                    descent_m       = excluded.descent_m,
+                    gpx_exported    = COALESCE(excluded.gpx_exported, bio_activities.gpx_exported)
                 """,
                 params,
             )
@@ -902,6 +916,7 @@ class TelemetryDB:
         summary: dict[str, list[int | None]] = {}
 
         def _upd(src: str, idx: int, cnt: int, mn: int | None, mx: int | None) -> None:
+            """Merge row count and timestamp bounds for ``src`` into ``summary``."""
             rec = summary.setdefault(src, [0, 0, 0, None, None])
             rec[idx] = int(cnt)
             if mn is not None and (rec[3] is None or mn < rec[3]):

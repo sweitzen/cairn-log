@@ -1,20 +1,16 @@
 """
-cairn-log :: Automatic Travel Timezone History Resolver
-=======================================================
+cairn-log :: Travel Timezone History Resolver
+=============================================
 
-Pure standard-library helpers that derive historical travel timezone windows
+Pure standard-library helpers that derive away-from-home travel timezone windows
 from:
-  1. Android on-device Google Maps ``shared/Timeline.json`` exports
-     (``semanticSegments`` carrying ``startTimeTimezoneUtcOffsetMinutes`` and
-     ``endTimeTimezoneUtcOffsetMinutes``), automatically filtering out normal
-     home DST changes (e.g., CDT <-> CST) so only genuine away-from-home
-     timezone spans are emitted.
-  2. An optional gitignored ``shared/timezone_windows.yml`` registry for
-     pre-Timeline trips or manual travel overrides (keeping personal travel
-     dates completely out of Git-tracked ``config.yml``).
+  1. Android Google Maps ``shared/Timeline.json`` exports (``semanticSegments``
+     carrying ``startTimeTimezoneUtcOffsetMinutes`` / ``endTimeTimezoneUtcOffsetMinutes``),
+     filtering out routine home DST transitions.
+  2. Optional gitignored ``shared/timezone_windows.yml`` registries for manual
+     or pre-Timeline travel overrides.
 
-Reusable by LibreView CGM ingestion and any future floating-local-time log
-parser without importing ``pipeline/`` or ``sqlite3``.
+Decoupled from ``sqlite3`` and ``pipeline/``.
 """
 
 from __future__ import annotations
@@ -24,27 +20,10 @@ from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
 
+from cairn_log.adapters.google_timeline import parse_timeline_timestamp
 from cairn_log.adapters.libreview import LibreViewTzWindow, parse_libreview_window_bound
 from cairn_log.config import resolve_timezone
 from cairn_log.core.yaml_io import load_yaml_file
-
-
-def _parse_iso_to_utc(raw: Any) -> datetime | None:
-    """Parse an ISO-8601 timestamp string (with ``Z`` or ``±HH:MM``) into UTC."""
-    if not isinstance(raw, str):
-        return None
-    s = raw.strip()
-    if not s:
-        return None
-    if s.endswith(("Z", "z")):
-        s = s[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(s)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
 
 
 def _format_offset_label(offset_min: int) -> str:
@@ -103,11 +82,11 @@ def extract_timeline_tz_windows(
         if s_off is None and e_off is None:
             continue
         if isinstance(s_off, (int, float)) and not isinstance(s_off, bool):
-            t_s = _parse_iso_to_utc(seg.get("startTime"))
+            t_s = parse_timeline_timestamp(seg.get("startTime"))
             if t_s is not None:
                 anchors.append((t_s, int(round(s_off))))
         if isinstance(e_off, (int, float)) and not isinstance(e_off, bool):
-            t_e = _parse_iso_to_utc(seg.get("endTime"))
+            t_e = parse_timeline_timestamp(seg.get("endTime"))
             if t_e is not None:
                 anchors.append((t_e, int(round(e_off))))
 

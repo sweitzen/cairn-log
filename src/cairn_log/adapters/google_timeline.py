@@ -1,61 +1,26 @@
 """
-cairn-log :: Google Maps Timeline JSON Parser & Photo-Fusion Helpers
-====================================================================
+cairn-log :: Google Maps Timeline JSON Vendor Adapter
+=====================================================
 
-Purpose
--------
-Parses exported Google Maps Timeline JSON files locally (strictly read-only,
-zero external dependencies beyond Python stdlib) and prepares timestamped
-visits, route breadcrumbs, travel-mode activities, and filtered raw GPS
-signals for fusion with geotagged photos inside ``photos_to_gpx.py``.
+Pure standard-library parser for Google Maps Timeline exports:
+  - Android on-device ``Timeline.json`` (``semanticSegments`` + ``rawSignals``)
+  - iPhone on-device ``location-history.json`` (root list of segments)
+  - Google Takeout ``Records.json`` (E7 integer coordinates)
+  - Google Takeout monthly ``Semantic Location History`` JSONs
 
-Supported Google Timeline Export Formats (Auto-Detected)
---------------------------------------------------------
-1. **Android On-Device Export (``Timeline.json``):**
-   Root JSON object containing ``semanticSegments`` (``visit``, ``activity``,
-   ``timelinePath``) and optional ``rawSignals`` (``position`` fixes with
-   ``LatLng``, ``accuracyMeters``, ``altitudeMeters``, ``source``, ``timestamp``).
-2. **iPhone On-Device Export (``location-history.json``):**
-   Root JSON list of segment objects containing ``visit``, ``activity``, and
-   ``timelinePath`` with ``"geo:lat,lon"`` coordinates and minute offsets
-   (``durationMinutesOffsetFromStartTime``).
-3. **Legacy Google Takeout ``Records.json``:**
-   Root JSON object with ``locations`` array using E7 integer coordinates
-   (``latitudeE7`` / ``longitudeE7``) and ``timestamp`` / ``timestampMs``.
-4. **Legacy Google Takeout Monthly ``Semantic Location History``:**
-   Root JSON object with ``timelineObjects`` containing ``placeVisit`` and
-   ``activitySegment`` entries (including ``waypointPath`` and
-   ``simplifiedRawPath``). Also supports pointing at a folder of monthly JSONs.
-
-Fusion Safeguards
------------------
-- **Target-date filtering:** Multi-year Timeline exports (often 20–100+ MB) are
-  filtered strictly to the selected local trip dates (``cfg.trip.timezone``).
-- **Accuracy & cell-tower filtering:** Discards coarse ``rawSignals`` /
-  ``Records.json`` fixes exceeding ``photo_gpx.timeline_max_accuracy_m``
-  (default ``100 m``) and unrated ``CELL`` pings.
-- **Photo-EXIF priority:** Suppresses Timeline breadcrumbs falling within
-  ``±photo_gpx.timeline_photo_priority_sec`` of any photo capture so high-precision
-  photo EXIF anchors always win locally without zig-zagging.
-- **Broad National-Park visit guard:** Skips injecting a ``visit`` centroid when
-  photos or moving ``timelinePath`` points during that same visit window roam
-  more than 500 ft away (preventing a broad park/visitor-center visit pin from
-  dragging a backcountry hike back to the trailhead mid-day).
+Normalizes visits, path breadcrumbs, travel-mode activities, and filtered raw
+GPS fixes into per-day UTC dataclasses. Strictly decoupled from ``config``,
+``sqlite3``, and ``pipeline/``.
 """
-
-from __future__ import annotations
 
 import json
 import math
 import re
-from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
 
-from cairn_log.config import CairnConfig
-from cairn_log.core.geo import haversine_m, m_to_mi
 
 
 # =============================================================================
@@ -96,11 +61,6 @@ FLYING_ACTIVITY_TYPES: frozenset[str] = frozenset({
     "FLYING",
     "IN_AIRPLANE",
 })
-
-# Max roaming radius (meters) before a Google Timeline "visit" is considered a
-# misclassified hike/roam (e.g., an entire National Park logged as one visit)
-MAX_STATIONARY_VISIT_ROAM_M = 152.4  # 500 ft
-
 
 # =============================================================================
 # Data Models
@@ -328,11 +288,13 @@ def _parse_semantic_segments_list(
 ) -> None:
     """Parse modern Android ``semanticSegments`` or iOS root segment arrays."""
     def _day_bucket(d_str: str) -> TimelineDayData:
+        """Return or initialize the ``TimelineDayData`` bucket for ``d_str``."""
         if d_str not in days_by_date:
             days_by_date[d_str] = TimelineDayData(date_str=d_str)
         return days_by_date[d_str]
 
     def _want_date(d_str: str) -> bool:
+        """Return ``True`` if ``d_str`` passes the optional ``target_dates`` filter."""
         return target_dates is None or d_str in target_dates
 
     for seg in segments:
@@ -599,11 +561,13 @@ def _parse_legacy_semantic_objects(
 ) -> None:
     """Parse legacy Google Takeout monthly ``Semantic Location History`` JSONs."""
     def _day_bucket(d_str: str) -> TimelineDayData:
+        """Return or initialize the ``TimelineDayData`` bucket for ``d_str``."""
         if d_str not in days_by_date:
             days_by_date[d_str] = TimelineDayData(date_str=d_str)
         return days_by_date[d_str]
 
     def _want_date(d_str: str) -> bool:
+        """Return ``True`` if ``d_str`` passes the optional ``target_dates`` filter."""
         return target_dates is None or d_str in target_dates
 
     for obj in timeline_objects:
@@ -720,20 +684,25 @@ def _parse_legacy_semantic_objects(
 
 def load_google_timeline(
     timeline_path: Path,
-    cfg: CairnConfig,
+    local_tz: tzinfo,
     target_dates: set[str] | None = None,
+    include_raw_signals: bool = True,
+    max_accuracy_m: float = 100.0,
 ) -> TimelineLoadResult:
     """Load one Google Timeline JSON file (or directory of JSON files) filtered to ``target_dates``.
 
     Auto-detects Android ``Timeline.json``, iPhone ``location-history.json``,
-    legacy ``Records.json``, and legacy monthly ``Semantic Location History``
-    files cleanly.
+    Google Takeout ``Records.json``, and monthly ``Semantic Location History``
+    exports cleanly.
 
     Args:
         timeline_path: Path to a JSON file or directory containing Timeline JSON files.
-        cfg: Loaded ``CairnConfig`` providing ``trip.tz`` and ``photo_gpx.timeline_*`` settings.
-        target_dates: Optional set of ``YYYY-MM-DD`` local dates to keep (reduces
-            memory and speeds up multi-year exports). Pass ``None`` to load all dates.
+        local_tz: Local timezone used to bucket parsed timestamps by calendar date.
+        target_dates: Optional set of ``YYYY-MM-DD`` local dates to keep. Pass
+            ``None`` to load all dates.
+        include_raw_signals: Whether to ingest Android ``rawSignals`` sensor fixes.
+        max_accuracy_m: Maximum horizontal accuracy radius (meters) retained for
+            raw sensor fixes.
 
     Returns:
         ``TimelineLoadResult`` containing per-day points, visits, and activities.
@@ -748,8 +717,6 @@ def load_google_timeline(
     else:
         json_files = [timeline_path]
 
-    pg = cfg.photo_gpx
-    local_tz = cfg.trip.tz
     days_by_date: dict[str, TimelineDayData] = {}
     formats_seen: list[str] = []
     dropped_acc = 0
@@ -778,12 +745,12 @@ def load_google_timeline(
                 formats_seen.append("android_timeline")
             if isinstance(data.get("semanticSegments"), list):
                 _parse_semantic_segments_list(data["semanticSegments"], local_tz, target_dates, days_by_date)
-            if pg.timeline_include_raw_signals and isinstance(data.get("rawSignals"), list):
+            if include_raw_signals and isinstance(data.get("rawSignals"), list):
                 da, ds = _parse_raw_signals_list(
                     data["rawSignals"],
                     local_tz,
                     target_dates,
-                    pg.timeline_max_accuracy_m,
+                    max_accuracy_m,
                     days_by_date,
                 )
                 dropped_acc += da
@@ -797,7 +764,7 @@ def load_google_timeline(
                 data["locations"],
                 local_tz,
                 target_dates,
-                pg.timeline_max_accuracy_m,
+                max_accuracy_m,
                 days_by_date,
             )
             dropped_acc += da
@@ -842,304 +809,3 @@ def load_google_timeline(
     )
 
 
-# =============================================================================
-# Photo + Timeline Fusion & Activity-Mode Inference Helpers
-# =============================================================================
-
-def _filter_timeline_point_teleports(
-    pts: list[TimelinePoint],
-    max_speed_mph: float,
-) -> tuple[list[TimelinePoint], int]:
-    """Drop isolated single-point Timeline spikes jumping faster than ``max_speed_mph``."""
-    if len(pts) < 3 or max_speed_mph <= 0:
-        return list(pts), 0
-
-    kept: list[TimelinePoint] = [pts[0]]
-    dropped = 0
-
-    for i in range(1, len(pts) - 1):
-        prev_p = kept[-1]
-        cur_p = pts[i]
-        next_p = pts[i + 1]
-
-        d_in_mi = m_to_mi(haversine_m(prev_p.lat, prev_p.lon, cur_p.lat, cur_p.lon))
-        d_out_mi = m_to_mi(haversine_m(cur_p.lat, cur_p.lon, next_p.lat, next_p.lon))
-        d_byp_mi = m_to_mi(haversine_m(prev_p.lat, prev_p.lon, next_p.lat, next_p.lon))
-
-        dt_in_hr = max(1.0, cur_p.ts - prev_p.ts) / 3600.0
-        dt_out_hr = max(1.0, next_p.ts - cur_p.ts) / 3600.0
-        dt_byp_hr = max(1.0, next_p.ts - prev_p.ts) / 3600.0
-
-        v_in = d_in_mi / dt_in_hr
-        v_out = d_out_mi / dt_out_hr
-        v_byp = d_byp_mi / dt_byp_hr
-
-        both_fast = (v_in > max_speed_mph) and (v_out > max_speed_mph)
-        triangle_spike = (
-            max(v_in, v_out) > max_speed_mph
-            and (d_in_mi + d_out_mi) >= max(1.0, d_byp_mi * 4.0)
-        )
-        plausible_bypass = (v_byp <= max_speed_mph * 0.5) or (d_byp_mi <= 0.25)
-
-        if d_in_mi >= 0.25 and d_out_mi >= 0.25 and plausible_bypass and (both_fast or triangle_spike):
-            dropped += 1
-        else:
-            kept.append(cur_p)
-
-    kept.append(pts[-1])
-    return kept, dropped
-
-
-TIME_WINDOW_RE = re.compile(
-    r"^\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(?:-|–|to)\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*$",
-    re.IGNORECASE,
-)
-
-
-def parse_local_time_window(
-    spec: str,
-    date_str: str,
-    local_tz: tzinfo,
-) -> tuple[datetime, datetime]:
-    """Parse a local time window string like ``'08:30-16:30'`` into ``(start_utc, end_utc)``."""
-    m = TIME_WINDOW_RE.match(spec or "")
-    if not m:
-        raise ValueError(
-            f"Invalid --time-window value '{spec}'. Expected 'HH:MM-HH:MM' (e.g., '08:30-16:30')."
-        )
-    h1, m1, s1, h2, m2, s2 = (int(x) if x is not None else 0 for x in m.groups())
-    base_day = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=local_tz)
-
-    if not (0 <= h1 <= 23 and 0 <= m1 <= 59 and 0 <= s1 <= 59):
-        raise ValueError(f"Invalid start time in --time-window '{spec}'.")
-    t0_loc = base_day.replace(hour=h1, minute=m1, second=s1)
-
-    if h2 == 24 and m2 == 0 and s2 == 0:
-        t1_loc = base_day + timedelta(days=1) - timedelta(seconds=1)
-    elif 0 <= h2 <= 23 and 0 <= m2 <= 59 and 0 <= s2 <= 59:
-        t1_loc = base_day.replace(hour=h2, minute=m2, second=s2)
-    else:
-        raise ValueError(f"Invalid end time in --time-window '{spec}'.")
-
-    if t1_loc <= t0_loc:
-        raise ValueError(f"--time-window end must be after start: '{spec}'.")
-    return t0_loc.astimezone(timezone.utc), t1_loc.astimezone(timezone.utc)
-
-
-def filter_timeline_activities_to_window(
-    activities: list[TimelineActivity] | None,
-    window_utc: tuple[datetime, datetime] | None,
-) -> list[TimelineActivity]:
-    """Return activities overlapping ``window_utc`` (clamped to the window bounds)."""
-    if not activities:
-        return []
-    if window_utc is None:
-        return list(activities)
-    w0, w1 = window_utc
-    kept: list[TimelineActivity] = []
-    for act in activities:
-        if act.end_utc < w0 or act.start_utc > w1:
-            continue
-        kept.append(
-            TimelineActivity(
-                start_utc=max(act.start_utc, w0),
-                end_utc=min(act.end_utc, w1),
-                activity_type=act.activity_type,
-                mapped_profile=act.mapped_profile,
-                start_lat=act.start_lat,
-                start_lon=act.start_lon,
-                end_lat=act.end_lat,
-                end_lon=act.end_lon,
-                distance_m=act.distance_m,
-                probability=act.probability,
-            )
-        )
-    return kept
-
-
-def select_timeline_points_for_fusion(
-    clean_photos: list[dict],
-    day_timeline: TimelineDayData | None,
-    cfg: CairnConfig,
-    window_utc: tuple[datetime, datetime] | None = None,
-) -> tuple[list[TimelinePoint], dict[str, int]]:
-    """Select clean Timeline points and genuine visit edges to fuse with ``clean_photos``.
-
-    Applies four safeguards so Timeline enriches unphotographed stretches without
-    degrading high-accuracy photo EXIF anchors:
-      1. **Broad-visit guard:** Skips injecting a ``visit`` centroid if photos or
-         ``timelinePath`` / ``rawSignals`` points during that visit window roam
-         more than 500 ft (152 m) away (e.g., an entire National Park logged as
-         one visit while you hiked miles away).
-      2. **Redundant endpoint thinning:** Skips ``activity_endpoint`` anchors when
-         a denser ``timeline_path`` or ``raw_signal`` point already sits within
-         60 s of that timestamp.
-      3. **Photo-EXIF priority suppression:** Drops any Timeline point within
-         ``±photo_gpx.timeline_photo_priority_sec`` of a geotagged photo.
-      4. **Timeline teleport filter:** Drops isolated single-point spikes exceeding
-         ``photo_gpx.teleport_speed_mph``.
-
-    Returns:
-        Tuple ``(selected_points, stats_dict)``.
-    """
-    stats = {
-        "raw_candidates": 0,
-        "kept_points": 0,
-        "clipped_points": 0,
-        "clipped_visits": 0,
-        "suppressed_near_photo": 0,
-        "visits_added": 0,
-        "visits_skipped_roaming": 0,
-        "teleports_dropped": 0,
-    }
-    if day_timeline is None:
-        return [], stats
-
-    pg = cfg.photo_gpx
-    prio_sec = max(0.0, pg.timeline_photo_priority_sec)
-    photo_ts = [p["ts"] for p in clean_photos]
-
-    def _near_any_photo(ts_val: float) -> bool:
-        if not photo_ts or prio_sec <= 0.0:
-            return False
-        for pts_val in photo_ts:
-            if abs(ts_val - pts_val) <= prio_sec:
-                return True
-        return False
-
-    # Separate primary breadcrumbs from secondary activity endpoints
-    all_primary_pts = [p for p in day_timeline.points if p.source != "activity_endpoint"]
-    all_endpoint_pts = [p for p in day_timeline.points if p.source == "activity_endpoint"]
-
-    if window_utc is not None:
-        w0_ts, w1_ts = window_utc[0].timestamp(), window_utc[1].timestamp()
-        primary_pts = [p for p in all_primary_pts if w0_ts <= p.ts <= w1_ts]
-        endpoint_pts = [p for p in all_endpoint_pts if w0_ts <= p.ts <= w1_ts]
-        stats["clipped_points"] = (len(all_primary_pts) - len(primary_pts)) + (len(all_endpoint_pts) - len(endpoint_pts))
-    else:
-        primary_pts = all_primary_pts
-        endpoint_pts = all_endpoint_pts
-
-    primary_ts = [p.ts for p in primary_pts]
-
-    candidates: list[TimelinePoint] = list(primary_pts)
-    for ep in endpoint_pts:
-        if not any(abs(ep.ts - t0) <= 60.0 for t0 in primary_ts):
-            candidates.append(ep)
-
-    # Evaluate stationary visits with the broad-roam (National Park) guard
-    for v in day_timeline.visits:
-        v_t0 = v.start_utc.timestamp()
-        v_t1 = v.end_utc.timestamp()
-
-        # Check if photos or moving path points during the visit roamed > 500 ft away
-        roamed_far = False
-        for p in clean_photos:
-            if v_t0 <= p["ts"] <= v_t1:
-                if haversine_m(v.lat, v.lon, p["exif_lat"], p["exif_lon"]) > MAX_STATIONARY_VISIT_ROAM_M:
-                    roamed_far = True
-                    break
-        if not roamed_far:
-            for tp in all_primary_pts:
-                if v_t0 <= tp.ts <= v_t1:
-                    if haversine_m(v.lat, v.lon, tp.lat, tp.lon) > MAX_STATIONARY_VISIT_ROAM_M:
-                        roamed_far = True
-                        break
-
-        if roamed_far:
-            stats["visits_skipped_roaming"] += 1
-            continue
-
-        # Genuine stationary stay: clamp edges to local date (and optional clip window)
-        day_start_loc = datetime.strptime(day_timeline.date_str, "%Y-%m-%d").replace(tzinfo=cfg.trip.tz)
-        day_end_loc = day_start_loc + timedelta(days=1) - timedelta(seconds=1)
-        eff_lo = day_start_loc.astimezone(timezone.utc)
-        eff_hi = day_end_loc.astimezone(timezone.utc)
-        if window_utc is not None:
-            if v.end_utc < window_utc[0] or v.start_utc > window_utc[1]:
-                stats["clipped_visits"] += 1
-                continue
-            eff_lo = max(eff_lo, window_utc[0])
-            eff_hi = min(eff_hi, window_utc[1])
-
-        clamped_start = max(v.start_utc, eff_lo)
-        clamped_end = min(v.end_utc, eff_hi)
-        if clamped_end < clamped_start:
-            stats["clipped_visits"] += 1
-            continue
-
-        lbl = v.name or v.semantic_type or "visit"
-        candidates.append(
-            TimelinePoint(
-                lat=v.lat,
-                lon=v.lon,
-                time_utc=clamped_start,
-                source="visit_start",
-                label=lbl,
-            )
-        )
-        if (clamped_end - clamped_start).total_seconds() >= pg.min_dwell_sec:
-            candidates.append(
-                TimelinePoint(
-                    lat=v.lat,
-                    lon=v.lon,
-                    time_utc=clamped_end,
-                    source="visit_end",
-                    label=lbl,
-                )
-            )
-        stats["visits_added"] += 1
-
-    candidates.sort(key=lambda p: (p.ts, p.source))
-    stats["raw_candidates"] = len(candidates)
-
-    # Filter isolated Timeline GPS spikes before suppressing near photos
-    clean_tl, dropped_tp = _filter_timeline_point_teleports(candidates, pg.teleport_speed_mph)
-    stats["teleports_dropped"] = dropped_tp
-
-    # Apply photo-EXIF priority suppression & deduplicate identical timestamps
-    kept: list[TimelinePoint] = []
-    for tp in clean_tl:
-        if _near_any_photo(tp.ts):
-            stats["suppressed_near_photo"] += 1
-            continue
-        if kept and abs(tp.ts - kept[-1].ts) < 5.0 and haversine_m(tp.lat, tp.lon, kept[-1].lat, kept[-1].lon) < 10.0:
-            continue
-        kept.append(tp)
-
-    stats["kept_points"] = len(kept)
-    return kept, stats
-
-
-def infer_leg_profile_from_timeline(
-    t_start_utc: datetime,
-    t_end_utc: datetime,
-    activities: list[TimelineActivity] | None,
-) -> str | None:
-    """Return dominant Timeline routing hint (``'foot-hiking'``, ``'driving-car'``, ``'flying'``) for a leg.
-
-    Computes temporal overlap between ``[t_start_utc, t_end_utc]`` and all
-    ``TimelineActivity`` entries carrying a mapped profile. Returns the winning
-    profile when it accounts for >= 35% of the leg duration, else ``None``.
-    """
-    if not activities:
-        return None
-    leg_t0 = t_start_utc.timestamp()
-    leg_t1 = t_end_utc.timestamp()
-    leg_dur = max(1.0, leg_t1 - leg_t0)
-
-    overlap_by_prof: dict[str, float] = defaultdict(float)
-    for act in activities:
-        if act.mapped_profile is None:
-            continue
-        ov = min(leg_t1, act.end_utc.timestamp()) - max(leg_t0, act.start_utc.timestamp())
-        if ov > 0.0:
-            overlap_by_prof[act.mapped_profile] += ov
-
-    if not overlap_by_prof:
-        return None
-
-    best_prof, best_ov = max(overlap_by_prof.items(), key=lambda kv: kv[1])
-    if best_ov >= max(1.0, leg_dur * 0.35):
-        return best_prof
-    return None

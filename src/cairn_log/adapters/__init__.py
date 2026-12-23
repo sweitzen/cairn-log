@@ -1,11 +1,11 @@
 """
-cairn-log :: Vendor Telemetry Adapters
-======================================
+cairn-log :: Vendor Telemetry & Location Adapters
+=================================================
 
 Pure vendor-specific parsers that normalize raw device exports (Govee CSV/ZIPs,
-Google Fit Takeout archives, Garmin Fenix .FIT files, and Abbott LibreView CGM
-CSVs) into canonical UTC telemetry rows without touching SQLite or pipeline
-modules directly.
+Google Fit Takeout archives, Google Maps Timeline JSON, Garmin Fenix ``.FIT``
+files, and Abbott LibreView CGM CSVs) into canonical UTC records without
+touching ``config``, ``sqlite3``, or ``pipeline/`` modules directly.
 """
 
 from __future__ import annotations
@@ -26,6 +26,17 @@ from cairn_log.adapters.google_fit import (
     make_google_fit_device_record,
     normalize_google_fit_source,
     parse_google_fit_takeout_zip,
+)
+from cairn_log.adapters.google_timeline import (
+    TimelineActivity,
+    TimelineDayData,
+    TimelineLoadResult,
+    TimelinePoint,
+    TimelineVisit,
+    load_google_timeline,
+    map_activity_type_to_profile,
+    parse_timeline_latlon,
+    parse_timeline_timestamp,
 )
 from cairn_log.adapters.govee import (
     GoveeParseResult,
@@ -54,6 +65,11 @@ __all__ = [
     "GoveeParseResult",
     "LibreViewParseResult",
     "LibreViewTzWindow",
+    "TimelineActivity",
+    "TimelineDayData",
+    "TimelineLoadResult",
+    "TimelinePoint",
+    "TimelineVisit",
     "export_garmin_track_to_gpx",
     "identify_govee_columns",
     "infer_device_id_from_filename",
@@ -61,8 +77,10 @@ __all__ = [
     "is_garmin_fit_zip",
     "is_google_fit_takeout_zip",
     "is_libreview_glucose_csv",
+    "load_google_timeline",
     "make_google_fit_device_record",
     "make_libreview_device_record",
+    "map_activity_type_to_profile",
     "normalize_google_fit_source",
     "parse_garmin_fit_file",
     "parse_garmin_fit_messages",
@@ -73,5 +91,7 @@ __all__ = [
     "parse_libreview_csv",
     "parse_libreview_timestamp",
     "parse_libreview_window_bound",
+    "parse_timeline_latlon",
+    "parse_timeline_timestamp",
     "parse_timestamp_to_utc_ms",
 ]

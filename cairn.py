@@ -2,20 +2,19 @@
 cairn-log :: Root CLI Entry Point
 =================================
 
-Thin launcher that exposes the full ``cairn-log`` pipeline directly after
-``git clone`` + ``pip install -r requirements.txt`` with zero package-install
-friction::
+Thin launcher that prepends ``src/`` to ``sys.path`` and dispatches directly to
+``cairn_log.cli:main`` so the CLI runs immediately after ``git clone`` without
+requiring a package install::
 
     python cairn.py --help
-    python cairn.py init 2026-11-21_chiricahua --tz America/Phoenix --tz-label MST
+    python cairn.py init 2026-11-21-chiricahua-np --tz America/Phoenix --tz-label MST
     python cairn.py synth --all --mode routed --clip-to-photos
     python cairn.py check
     python cairn.py units --all
     python cairn.py tag --day 1 --verify
     python cairn.py maps --all --gpx
 
-If you install editable via ``pip install -e .``, the shorter ``cairn <cmd>``
-console command runs the exact same entry point.
+Editable installs (``pip install -e .``) expose the same entry point as ``cairn``.
 """
 
 from __future__ import annotations

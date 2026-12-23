@@ -2,9 +2,10 @@
 cairn-log :: Story-Unit Description Parser, Discovery & Daily Bundle/Unbundle
 =============================================================================
 
-Decoupled from ExifTool so ``maps``, ``tag``, ``bundle``, ``unbundle``, and
-future publishing tools can read and round-trip ``DayXX_YY_descriptions.md``
-files cleanly.
+Parses, validates, discovers, bundles, and unbundles ``DayXX_YY_descriptions.md``
+Markdown files (YAML frontmatter, ``## Story`` prose, and filename-keyed
+``## Media`` captions). Strictly decoupled from ExifTool so ``maps``, ``tag``,
+``bundle``, ``unbundle``, and downstream exporters share one schema parser.
 """
 
 from __future__ import annotations

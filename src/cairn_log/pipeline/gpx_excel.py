@@ -1,117 +1,17 @@
 """
-cairn-log :: GPX-to-Excel & Google Sheets Converter
-===================================================
+cairn-log :: GPX-to-Excel & Google Sheets Pipeline Stage (`cairn excel`)
+========================================================================
 
-Purpose
--------
-Converts all GPX track files in ``paths.gpx_dir`` into a single, clean Microsoft
-Excel workbook (``paths.output_xlsx``) with one worksheet per GPX file, plus an
-optional cross-day ``Summary`` tab and a consolidated ``Waypoints`` tab (when
-embedded GPX waypoints are present)—and uploads/converts that workbook directly
-into a native **Google Sheet** in your Google Drive account.
+Converts resolved daily GPX tracks into a flat, Row-1-header Microsoft Excel
+workbook (``output/gpx_tracks.xlsx``) and optionally uploads/updates it in place
+as a native Google Sheet via Google Drive API v3 (OAuth 2.0 ``drive.file``):
+  - ``Summary`` tab with trip-wide distance, elevation, pace, and provenance rows.
+  - Per-day ``DXX_<date>_<route>`` tabs with smoothed elevation, 2D/3D mileage,
+    grade %, moving vs. stopped classification, and cumulative climb/descent.
+  - Optional ``Waypoints``, ``Weather_Summary`` / ``Weather_Hourly``, and
+    ``Biometrics_Summary`` / ``Biometrics_Hourly`` (including CGM metrics) tabs.
 
-Raw GPX XML files are verbose and difficult for LLMs and notebook tools (such as
-Gemini sources) to parse accurately at scale. Converting each track into a flat,
-Row-1-header worksheet and pushing it to Google Sheets makes every coordinate,
-timestamp, mileage marker, and smoothed elevation metric immediately readable by
-Gemini, Google Sheets, Excel, and pandas.
-
-Configuration
--------------
-Reads paths, trip timezone, elevation smoothing, moving/rest thresholds, grade
-filters, and Google Drive defaults from ``config.yml`` via ``config.py``
-(overridable via ``--config`` and CLI flags).
-
-Design Notes for AI & Google Sheets Compatibility
--------------------------------------------------
-- **Flat tabular sheets:** Every worksheet puts column headers strictly in
-  Row 1 with data starting in Row 2 (no merged title banners above Row 1) so
-  Google Sheets, pandas, and AI source parsers ingest every sheet cleanly.
-- **Pre-computed values (no uncached formulas):** ``openpyxl`` does not evaluate
-  Excel formulas on save, leaving formula cells with empty cached values until
-  re-saved in Excel. Writing pre-computed numeric values guarantees that AI
-  parsers and Google Sheets read every metric immediately without blank cells.
-- **In-place Google Sheet updates:** On subsequent runs, the script finds the
-  previously uploaded Google Sheet by title (or ``--sheet-id``) and updates its
-  contents in place via Google Drive API v3—preserving the same Sheet URL so
-  bookmarks and Gemini notebook sources never break.
-- **Least-privilege OAuth scope:** Requests only ``drive.file``, restricting
-  API access strictly to files and folders created by this script.
-- **Metric parity:** 2D Haversine mileage, rolling elevation smoothing, and
-  hysteresis deadband climb/descent share the exact ``telemetry`` settings in
-  ``config.yml`` with ``export_units.py`` so stats agree across all artifacts.
-
-Directory Layout
-----------------
-Expected inputs::
-
-    cairn-log/
-    ├── config.yml
-    ├── config.py
-    ├── gpx_to_excel.py
-    ├── credentials/
-    │   ├── client_secret.json              # One-time OAuth Desktop JSON from Google Cloud
-    │   └── token.json                      # Auto-generated & refreshed after first sign-in
-    └── data/
-        └── gpx/
-            ├── onx-20261122-hermit-rest-th-to-santa-maria-spring.gpx
-            ├── onx-20261123-santa-maria-spring-to-hermit-creek-camp.gpx
-            └── ...
-
-Generated outputs::
-
-    output/
-    └── gpx_tracks.xlsx                     # Local Excel workbook
-    Google Drive -> <sheet_title>           # Native multi-tab Google Sheet
-
-Workbook Structure
-------------------
-1. ``Summary`` *(included by default; omit with ``--no-summary``)*:
-   One row per GPX file with day number, local date, sheet name, route title,
-   point/segment counts, local time window, total/moving/stopped durations,
-   rest percentage, 2D and 3D distances, elevation stats, smoothed climb/loss,
-   and overall/moving speeds.
-2. **One worksheet per GPX file** *(ordered chronologically by track start)*:
-   Named ``D01_2026-11-22_<RouteSlug>`` (sanitized and word-boundary truncated
-   within Excel's 31-character sheet-name limit, with automatic deduplication if
-   multiple GPX files share a date). Contains 21 per-trackpoint columns covering
-   timestamps (local & UTC), coordinates, raw/smoothed elevation, 2D/3D step and
-   cumulative distances, net elevation change, smoothed gain/loss, step speed,
-   grade %, and moving status.
-3. ``Waypoints`` *(auto-created only if at least one GPX contains ``<wpt>``)*:
-   Consolidated table of embedded GPX waypoints with source file, name,
-   coordinates, elevation, and description.
-
-Dependencies
-------------
-Install in your PyCharm virtual environment::
-
-    pip install -r requirements.txt
-
-(The ``google-*`` packages are only required when uploading; ``--local-only``
-works with just ``gpxpy``, ``openpyxl``, and ``PyYAML``.)
-
-Usage Examples
---------------
-Build ``output/gpx_tracks.xlsx`` AND upload/convert to Google Sheets::
-
-    python gpx_to_excel.py
-
-Give the Google Sheet a custom title and place it in a Drive folder::
-
-    python gpx_to_excel.py --sheet-title "Grand Canyon 2026 GPX Tracks" --drive-folder "cairn-log"
-
-Build the local Excel file only (skip Google Drive upload)::
-
-    python gpx_to_excel.py --local-only
-
-Upload an existing ``output/gpx_tracks.xlsx`` without rebuilding from GPX::
-
-    python gpx_to_excel.py --upload-only --sheet-title "Grand Canyon 2026 GPX Tracks"
-
-Force creating a brand-new Google Sheet instead of updating in place::
-
-    python gpx_to_excel.py --force-new
+Runnable via ``cairn excel`` or ``python -m cairn_log.pipeline.gpx_excel``.
 """
 
 from __future__ import annotations
@@ -119,7 +19,7 @@ from __future__ import annotations
 import argparse
 import math
 import re
-from datetime import datetime, timezone
+from datetime import timezone
 from pathlib import Path
 from typing import Any
 
@@ -132,7 +32,7 @@ from openpyxl.worksheet.worksheet import Worksheet
 from dataclasses import replace
 
 from cairn_log.config import CairnConfig, DEFAULT_CONFIG_PATH, load_config, save_resolved_config
-from cairn_log.core.geo import extract_date_str, format_hhmmss, haversine_m, m_to_ft, m_to_mi
+from cairn_log.core.geo import FT_PER_M, extract_date_str, format_hhmmss, haversine_m, m_to_ft, m_to_mi
 from cairn_log.core.gpx_io import format_gpx_provenance, load_gpx_dir_resolved, pretty_route_title
 from cairn_log.core.biometrics import TripBiometricsReport, analyze_trip_biometrics
 from cairn_log.core.weather import TripWeatherReport, analyze_trip_weather
@@ -341,7 +241,7 @@ def parse_gpx_track(gpx_path: Path, cfg: CairnConfig | None = None) -> dict:
             else None
         )
 
-        # Hysteresis deadband integration on smoothed elevation (parity with export_units.py)
+        # Hysteresis deadband integration on smoothed elevation
         s_ele = pt["smooth_ele_ft"]
         if s_ele is not None and anchor_ele is not None:
             diff_anchor = s_ele - anchor_ele
@@ -367,7 +267,7 @@ def parse_gpx_track(gpx_path: Path, cfg: CairnConfig | None = None) -> dict:
             # Use smoothed elevation delta for 3D distance & grade to avoid jitter inflation
             if pt["smooth_ele_ft"] is not None and prev["smooth_ele_ft"] is not None:
                 dele_ft = pt["smooth_ele_ft"] - prev["smooth_ele_ft"]
-                dele_m = dele_ft / 3.28084
+                dele_m = dele_ft / FT_PER_M
             else:
                 dele_ft = 0.0
                 dele_m = 0.0
@@ -1006,7 +906,7 @@ def _enrich_resolved_gpx_for_excel(resolved: dict, cfg: CairnConfig) -> dict:
     for p in raw_pts:
         dt_utc = p["time_utc"]
         ele_ft = p.get("ele_ft")
-        ele_m = (ele_ft / 3.280839895013123) if ele_ft is not None else None
+        ele_m = (ele_ft / FT_PER_M) if ele_ft is not None else None
         pts.append(
             {
                 "segment": 1,
@@ -1106,7 +1006,7 @@ def _enrich_resolved_gpx_for_excel(resolved: dict, cfg: CairnConfig) -> dict:
             "name": w["name"],
             "lat": w["lat"],
             "lon": w["lon"],
-            "ele_m": (w["ele_ft"] / 3.280839895013123) if w.get("ele_ft") is not None else None,
+            "ele_m": (w["ele_ft"] / FT_PER_M) if w.get("ele_ft") is not None else None,
             "ele_ft": w.get("ele_ft"),
             "description": "",
         }
