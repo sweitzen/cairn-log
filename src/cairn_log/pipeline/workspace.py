@@ -296,7 +296,12 @@ def run_status(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
             + tdb_stats.bio_daily_rows
         )
         if bio_total:
-            tdb_parts.append(f"biometrics: {tdb_stats.bio_source_count} src, {tdb_stats.bio_step_rows:,} step intervals")
+            b_bits = [f"{tdb_stats.bio_source_count} src"]
+            if tdb_stats.bio_step_rows:
+                b_bits.append(f"{tdb_stats.bio_step_rows:,} step intervals")
+            if tdb_stats.bio_sample_rows:
+                b_bits.append(f"{tdb_stats.bio_sample_rows:,} samples")
+            tdb_parts.append(f"biometrics: {', '.join(b_bits)}")
         detail_s = " | ".join(tdb_parts) if tdb_parts else "empty"
         print(
             f"  Telemetry DB : {tdb_stats.path} ({_format_bytes(tdb_stats.size_bytes)}, "
@@ -343,11 +348,16 @@ def run_status(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
         b_arts = [n for n, p in (("biometrics_log.md", b_log_p), ("biometrics_chart.png", b_chart_p)) if p.is_file()]
         b_art_s = f" | outputs: {', '.join(b_arts)}" if b_arts else ""
         if b_rep is not None:
-            days_cov = sum(1 for d in b_rep.days if d.day_total_steps > 0 or d.hr_sample_count > 0)
+            days_cov = sum(
+                1
+                for d in b_rep.days
+                if d.day_total_steps > 0 or d.hr_sample_count > 0 or d.glucose_sample_count > 0
+            )
+            cgm_s = f", {len(b_rep.resolved_glucose):,} CGM" if b_rep.resolved_glucose else ""
             print(
                 f"  Biometrics   : {days_cov}/{len(b_rep.days)} day(s) ({b_store.scope} | "
                 f"{', '.join(b_rep.sources_used)}; {b_rep.total_trip_steps:,} steps, "
-                f"{len(b_rep.resolved_hr):,} HR, {len(b_rep.resolved_sleep):,} sleep){b_art_s}"
+                f"{len(b_rep.resolved_hr):,} HR{cgm_s}, {len(b_rep.resolved_sleep):,} sleep){b_art_s}"
             )
         else:
             print(f"  Biometrics   : store ready ({b_store.scope}, 0 trip-window rows){b_art_s}")

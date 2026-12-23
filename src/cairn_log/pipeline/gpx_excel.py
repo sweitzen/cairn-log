@@ -912,6 +912,7 @@ def populate_biometrics_summary_sheet(
 ) -> None:
     """Write a flat Row-1-header ``Biometrics_Summary`` tab (one row per trip day)."""
     tz_suf = _header_tz_suffix(tz_label)
+    has_cgm = any(d.glucose_sample_count > 0 for d in report.days)
     headers = [
         "Day", "Date", "Route", "Primary_Source", f"Start_{tz_suf}", f"End_{tz_suf}",
         "Day_Total_Steps", "Trail_Steps", "Off_Trail_Steps", "GPX_Duration_min",
@@ -926,9 +927,15 @@ def populate_biometrics_summary_sheet(
         "0.0", "0.00", "0.000", "0.0",
         "0.0", "0.0", "0.00",
     ]
+    if has_cgm:
+        headers.extend([
+            "CGM_Avg_mg_dL", "CGM_Trail_Avg_mg_dL", "CGM_Min_mg_dL",
+            "CGM_Max_mg_dL", "CGM_TIR_pct", "CGM_Over_350_pts",
+        ])
+        col_formats.extend(["0.0", "0.0", "0", "0", "0.0%", "#,##0"])
     ws.append(headers)
     for d in report.days:
-        ws.append([
+        row_vals = [
             f"Day{d.day_num:02d}", d.date_str, d.route_title, d.primary_source or "",
             d.start_local.strftime("%Y-%m-%d %H:%M"), d.end_local.strftime("%Y-%m-%d %H:%M"),
             d.day_total_steps, d.trail_steps, d.off_trail_steps,
@@ -942,7 +949,17 @@ def populate_biometrics_summary_sheet(
             round(d.hr_avg_bpm, 1) if d.hr_avg_bpm is not None else None,
             round(d.hr_max_bpm, 1) if d.hr_max_bpm is not None else None,
             round(d.sleep_total_min / 60.0, 2) if d.sleep_total_min is not None else None,
-        ])
+        ]
+        if has_cgm:
+            row_vals.extend([
+                round(d.glucose_avg_mg_dl, 1) if d.glucose_avg_mg_dl is not None else None,
+                round(d.glucose_trail_avg_mg_dl, 1) if d.glucose_trail_avg_mg_dl is not None else None,
+                round(d.glucose_min_mg_dl, 0) if d.glucose_min_mg_dl is not None else None,
+                round(d.glucose_max_mg_dl, 0) if d.glucose_max_mg_dl is not None else None,
+                round(d.glucose_tir_pct, 4) if d.glucose_tir_pct is not None else None,
+                d.glucose_over_350_count if d.glucose_sample_count > 0 else None,
+            ])
+        ws.append(row_vals)
     style_and_finalize_sheet(ws, col_formats, max_width=32)
 
 
@@ -953,17 +970,30 @@ def populate_biometrics_hourly_sheet(
 ) -> None:
     """Write an optional flat ``Biometrics_Hourly`` tab covering all trail and camp hours."""
     tz_suf = _header_tz_suffix(tz_label)
-    headers = [f"Hour_{tz_suf}", "Phase", "Steps", "Avg_Cadence_spm", "HR_Avg_bpm", "HR_Max_bpm", "Source"]
-    col_formats: list[str | None] = [None, None, "#,##0", "0.0", "0.0", "0.0", None]
+    has_cgm = any(row.glucose_avg_mg_dl is not None for row in report.hourly_rows)
+    headers = [f"Hour_{tz_suf}", "Phase", "Steps", "Avg_Cadence_spm", "HR_Avg_bpm", "HR_Max_bpm"]
+    col_formats: list[str | None] = [None, None, "#,##0", "0.0", "0.0", "0.0"]
+    if has_cgm:
+        headers.extend(["CGM_Avg_mg_dL", "CGM_Min_mg_dL", "CGM_Max_mg_dL"])
+        col_formats.extend(["0.0", "0", "0"])
+    headers.append("Source")
+    col_formats.append(None)
     ws.append(headers)
     for row in report.hourly_rows:
-        ws.append([
+        vals = [
             row.hour_local.strftime("%Y-%m-%d %H:%M"), row.phase, row.steps,
             round(row.cadence_spm, 1),
             round(row.hr_avg_bpm, 1) if row.hr_avg_bpm is not None else None,
             round(row.hr_max_bpm, 1) if row.hr_max_bpm is not None else None,
-            row.source or "",
-        ])
+        ]
+        if has_cgm:
+            vals.extend([
+                round(row.glucose_avg_mg_dl, 1) if row.glucose_avg_mg_dl is not None else None,
+                round(row.glucose_min_mg_dl, 0) if row.glucose_min_mg_dl is not None else None,
+                round(row.glucose_max_mg_dl, 0) if row.glucose_max_mg_dl is not None else None,
+            ])
+        vals.append(row.source or "")
+        ws.append(vals)
     style_and_finalize_sheet(ws, col_formats, max_width=28)
 
 

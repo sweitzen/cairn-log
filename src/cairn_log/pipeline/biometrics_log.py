@@ -25,8 +25,10 @@ from cairn_log.core.biometrics import (
     export_garmin_gpx_for_trip,
     export_wide_trip_csv,
     ingest_biometrics_sources,
+    parse_tz_window_cli_spec,
     render_biometrics_log_markdown,
 )
+from cairn_log.core.telemetry_db import utc_ms_to_dt
 
 
 def render_biometrics_chart(
@@ -49,8 +51,9 @@ def render_biometrics_chart(
 
     tz_lbl = report.tz_label
     has_hr = any(r.hr_avg_bpm is not None for r in report.hourly_rows)
-    n_panels = 2 if has_hr else 1
-    fig_h = 7.6 if has_hr else 4.8
+    has_cgm = bool(report.resolved_glucose)
+    n_panels = 1 + (1 if has_hr else 0) + (1 if has_cgm else 0)
+    fig_h = {1: 4.8, 2: 7.6, 3: 10.2}[n_panels]
 
     fig, axes = plt.subplots(
         n_panels,
@@ -59,7 +62,7 @@ def render_biometrics_chart(
         dpi=dpi,
         sharex=True,
         facecolor="#11151C",
-        gridspec_kw={"hspace": 0.14} if has_hr else None,
+        gridspec_kw={"hspace": 0.15} if n_panels > 1 else None,
     )
     ax_list = [axes] if n_panels == 1 else list(axes)
     ax_steps = ax_list[0]
@@ -100,8 +103,10 @@ def render_biometrics_chart(
     y_hi = max(ys) if ys else 1000
     ax_steps.set_ylim(0, max(500.0, y_hi * 1.24))
 
+    next_ax_idx = 1
     if has_hr:
-        ax_hr = ax_list[1]
+        ax_hr = ax_list[next_ax_idx]
+        next_ax_idx += 1
         hr_xs = [r.hour_local.replace(tzinfo=None) for r in report.hourly_rows if r.hr_avg_bpm is not None]
         hr_avg = [r.hr_avg_bpm for r in report.hourly_rows if r.hr_avg_bpm is not None]
         hr_max = [r.hr_max_bpm for r in report.hourly_rows if r.hr_avg_bpm is not None]
@@ -109,6 +114,22 @@ def render_biometrics_chart(
         ax_hr.plot(hr_xs, hr_max, color="#EF4444", linewidth=1.0, linestyle=":", alpha=0.8, label="Hourly Max HR", zorder=4)
         ax_hr.set_ylabel("Heart Rate (bpm)", color="#F8FAFC", fontsize=9.8, fontweight="bold")
         ax_hr.legend(loc="upper right", frameon=False, labelcolor="#F8FAFC", fontsize=8.5)
+
+    if has_cgm:
+        ax_cgm = ax_list[next_ax_idx]
+        trip_tz = report.trip_start.tzinfo
+        cgm_xs = [utc_ms_to_dt(g.ts_ms, trip_tz).replace(tzinfo=None) for g in report.resolved_glucose]
+        cgm_ys = [g.value for g in report.resolved_glucose]
+        ax_cgm.axhspan(70.0, 180.0, color="#22C55E", alpha=0.14, zorder=2, label="Target (70–180)")
+        ax_cgm.axhline(350.0, color="#F59E0B", linestyle="--", linewidth=0.95, alpha=0.85, zorder=3, label="350 mg/dL")
+        ax_cgm.plot(cgm_xs, cgm_ys, color="#38BDF8", linewidth=1.25, label="CGM Glucose", zorder=5)
+        over_xs = [x for x, y in zip(cgm_xs, cgm_ys) if y > 350.0]
+        over_ys = [y for y in cgm_ys if y > 350.0]
+        if over_xs:
+            ax_cgm.scatter(over_xs, over_ys, color="#EF4444", s=10, zorder=6, label=">350 mg/dL")
+        ax_cgm.set_ylabel("Glucose (mg/dL)", color="#F8FAFC", fontsize=9.8, fontweight="bold")
+        ax_cgm.set_ylim(40.0, max(220.0, max(cgm_ys) * 1.08))
+        ax_cgm.legend(loc="upper right", ncol=4, frameon=False, labelcolor="#F8FAFC", fontsize=8.2)
 
     ax_bot = ax_list[-1]
     ax_bot.set_xlabel(
@@ -147,7 +168,7 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--ingest",
         action="store_true",
-        help="Ingest Google Fit Takeout .zip (and future Garmin .fit) files into shared/telemetry.sqlite.",
+        help="Ingest Google Fit .zip, LibreView CGM .csv, and Garmin .fit/.zip files into shared/telemetry.sqlite.",
     )
     parser.add_argument(
         "--source",
@@ -156,7 +177,18 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
         type=Path,
         nargs="+",
         default=None,
-        help="Explicit archive path(s) to ingest when using --ingest.",
+        help="Explicit file/archive path(s) to ingest when using --ingest.",
+    )
+    parser.add_argument(
+        "--tz-window",
+        dest="tz_windows",
+        action="append",
+        default=None,
+        metavar="START..END=TZ",
+        help=(
+            "Repeatable travel timezone window override for LibreView CSV wall-clock timestamps "
+            "(e.g., --tz-window '2026-11-21 06:55..2026-11-30 11:45=America/Phoenix')."
+        ),
     )
     parser.add_argument(
         "--force",
@@ -250,14 +282,19 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
     print("=" * 96)
 
     if getattr(args, "ingest", False):
+        raw_tz_specs = getattr(args, "tz_windows", None) or []
+        cli_tz_windows = [parse_tz_window_cli_spec(s) for s in raw_tz_specs]
         ingested = ingest_biometrics_sources(
             cfg,
             source_paths=getattr(args, "source_paths", None),
             force=bool(getattr(args, "force", False)),
             dry_run=args.dry_run,
+            tz_windows=cli_tz_windows or None,
         )
         if not ingested:
-            print(f"No matching Google Fit Takeout .zip archives found in {cfg.paths.shared_biometrics_dir}.")
+            print(
+                f"No matching Google Fit .zip, LibreView .csv, or Garmin .fit files found in {cfg.paths.shared_biometrics_dir}."
+            )
         else:
             for r in ingested:
                 span = f"{r.first_timestamp} -> {r.last_timestamp}" if r.first_timestamp else "empty"
@@ -306,10 +343,15 @@ def run(args: argparse.Namespace, cfg: CairnConfig | None = None) -> int:
     for d in report.days:
         cad_s = f"{d.avg_active_cadence_spm:.0f} spm" if d.avg_active_cadence_spm is not None else "n/a"
         str_s = f"{d.effective_stride_ft:.2f} ft/step" if d.effective_stride_ft is not None else "n/a"
+        cgm_bit = (
+            f" | CGM {d.glucose_avg_mg_dl:.0f} ({d.glucose_min_mg_dl:.0f}-{d.glucose_max_mg_dl:.0f})"
+            if d.glucose_avg_mg_dl is not None
+            else ""
+        )
         print(
             f"  Day {d.day_num:02d} ({d.date_str}): {d.day_total_steps:>6,} steps "
             f"({d.trail_steps:>6,} trail / {d.off_trail_steps:>5,} camp) | "
-            f"act {d.step_active_min:>4.0f}m / rest {d.step_rest_min:>4.0f}m | {cad_s:<7} | {str_s}"
+            f"act {d.step_active_min:>4.0f}m / rest {d.step_rest_min:>4.0f}m | {cad_s:<7} | {str_s}{cgm_bit}"
         )
 
     md_out = getattr(args, "output", None) or (cfg.paths.output_dir / "biometrics_log.md")

@@ -333,12 +333,25 @@ biometrics:
     - "samsung_SM-N960U"
     - "ifit"
     - "omron_connect"
+    - "libreview_cgm"
 
   # Google Fit Takeout adapter filters (only Fenix-9-compatible streams are imported)
   google_fit:
     include_historical_hr: true          # Import 2022–2024 Fitbit/iFit HR into bio_samples
     include_historical_sleep: true       # Import 2023 Fitbit sleep segments into bio_sleep
     drop_zero_step_intervals: true       # Strip 0-step sensor heartbeats on ingest
+
+  # Abbott FreeStyle Libre / LibreView CGM CSV adapter (`cairn biometrics --ingest`)
+  libreview:
+    home_timezone: "America/Chicago"     # Default local wall-clock timezone for LibreView Device Timestamp
+    home_timezone_fallback_offset_hours: -6
+    include_scans: true                  # Store Record Type 1 manual scans as `glucose_scan_mg_dl`
+    source_id: "libreview_cgm"           # Canonical device_id collapsing cross-serial phone upgrades
+    timezone_windows: []                 # Optional travel overrides (or pass --tz-window on --ingest)
+    # Example travel wall-clock override:
+    # - start: "2026-11-21 06:55"
+    #   end: "2026-11-30 11:45"
+    #   timezone: "America/Phoenix" 
 
   # Trail movement, rest, vehicle, and terrain-roughness analysis parameters
   analysis:

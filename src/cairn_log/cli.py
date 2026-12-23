@@ -99,7 +99,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  3. cairn check                 Verify EXIF timestamp/GPS alignment against GPX tracks\n"
             "  4. cairn excel                 Convert GPX tracks to Excel & optional Google Sheet\n"
             "     cairn weather               (Optional) Ingest Govee ZIPs into SQLite & analyze microclimate\n"
-            "     cairn biometrics            (Optional) Ingest Google Fit / Fenix biometrics & analyze movement\n"
+            "     cairn biometrics            (Optional) Ingest Google Fit, LibreView CGM & Fenix biometrics\n"
             "  5. cairn units --all           Partition into story units, manifest.md & contact sheets\n"
             "  6. cairn sync-splits           (Optional) Lock manual output/ folder splits into trip.yml\n"
             "  7. cairn tag --all --verify    Validate descriptions & embed ExifTool metadata\n"
@@ -167,7 +167,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bio = sub.add_parser(
         "biometrics",
         parents=[global_parent],
-        help="Ingest Google Fit / Fenix biometrics into SQLite & analyze steps, cadence, rest & stride.",
+        help="Ingest Google Fit, LibreView CGM & Fenix biometrics into SQLite & analyze movement/CGM.",
     )
     biometrics_log.add_cli_arguments(p_bio)
     p_bio.set_defaults(handler=biometrics_log.run)

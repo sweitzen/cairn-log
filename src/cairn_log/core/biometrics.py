@@ -40,7 +40,13 @@ from cairn_log.adapters.google_fit import (
     is_google_fit_takeout_zip,
     parse_google_fit_takeout_zip,
 )
-from cairn_log.config import CairnConfig
+from cairn_log.adapters.libreview import (
+    LibreViewTzWindow,
+    is_libreview_glucose_csv,
+    parse_libreview_csv,
+    parse_libreview_window_bound,
+)
+from cairn_log.config import CairnConfig, resolve_timezone
 from cairn_log.core.geo import haversine_m, m_to_mi
 from cairn_log.core.gpx_io import load_gpx_dir_resolved
 from cairn_log.core.telemetry_db import (
@@ -74,6 +80,7 @@ WIDE_FENIX_COLUMNS = (
     "resp_brpm",
     "spo2_pct",
     "hrv_ms",
+    "glucose_mg_dl",
     "sleep_stage",
     "source",
 )
@@ -172,6 +179,13 @@ class DayBiometrics:
     hr_avg_bpm: float | None = None
     hr_max_bpm: float | None = None
     sleep_total_min: float | None = None
+    glucose_sample_count: int = 0
+    glucose_avg_mg_dl: float | None = None
+    glucose_min_mg_dl: float | None = None
+    glucose_max_mg_dl: float | None = None
+    glucose_tir_pct: float | None = None
+    glucose_trail_avg_mg_dl: float | None = None
+    glucose_over_350_count: int = 0
     grade_bands: tuple[GradeBandStride, ...] = ()
 
 
@@ -186,6 +200,9 @@ class HourlyBiometricsRow:
     hr_avg_bpm: float | None
     hr_max_bpm: float | None
     source: str | None
+    glucose_avg_mg_dl: float | None = None
+    glucose_min_mg_dl: float | None = None
+    glucose_max_mg_dl: float | None = None
 
 
 @dataclass(frozen=True)
@@ -206,6 +223,7 @@ class TripBiometricsReport:
     resolved_steps: tuple[BioStepRow, ...] = field(default_factory=tuple)
     resolved_hr: tuple[BioSampleRow, ...] = field(default_factory=tuple)
     resolved_sleep: tuple[BioSleepRow, ...] = field(default_factory=tuple)
+    resolved_glucose: tuple[BioSampleRow, ...] = field(default_factory=tuple)
 
     def day_by_date(self, date_str: str) -> DayBiometrics | None:
         """Look up a ``DayBiometrics`` entry by ISO date string."""
@@ -635,16 +653,53 @@ def sum_steps_in_window(steps_rows: Sequence[BioStepRow], win_start_ms: int, win
 
 
 # =============================================================================
-# Ingestion into SQLite (Google Fit Takeout Today; Fenix 9 Ready)
+# Ingestion into SQLite (Google Fit, LibreView CGM, and Fenix 9 .FIT)
 # =============================================================================
+
+def parse_tz_window_cli_spec(spec: str) -> LibreViewTzWindow:
+    """Parse a CLI ``--tz-window`` token of the form ``START..END=TIMEZONE``."""
+    raw = spec.strip()
+    if "=" not in raw or ".." not in raw:
+        raise ValueError(
+            f"Invalid --tz-window {spec!r}; expected 'START..END=TIMEZONE' "
+            "(e.g., '2026-11-21 06:55..2026-11-30 11:45=America/Phoenix')."
+        )
+    span_part, tz_part = raw.rsplit("=", 1)
+    start_s, end_s = span_part.split("..", 1)
+    start_dt = parse_libreview_window_bound(start_s, is_end=False)
+    end_dt = parse_libreview_window_bound(end_s, is_end=True)
+    if end_dt < start_dt:
+        raise ValueError(f"Invalid --tz-window {spec!r}: end timestamp precedes start timestamp.")
+    tz_name, tz_obj, _lbl = resolve_timezone(tz_part.strip())
+    return LibreViewTzWindow(start_naive=start_dt, end_naive=end_dt, tz=tz_obj, tz_name=tz_name)
+
+
+def _resolve_libreview_tz_windows(
+    cfg: CairnConfig,
+    extra_tz_windows: Sequence[LibreViewTzWindow] | None = None,
+) -> list[LibreViewTzWindow]:
+    """Combine CLI ``--tz-window`` overrides (highest priority) with ``biometrics.libreview.timezone_windows``."""
+    resolved: list[LibreViewTzWindow] = list(extra_tz_windows or ())
+    for w in cfg.biometrics.libreview_timezone_windows:
+        resolved.append(
+            LibreViewTzWindow(
+                start_naive=parse_libreview_window_bound(w.start, is_end=False),
+                end_naive=parse_libreview_window_bound(w.end, is_end=True),
+                tz=w.tz,
+                tz_name=w.timezone_name,
+            )
+        )
+    return resolved
+
 
 def ingest_biometrics_file_to_db(
     cfg: CairnConfig,
     source_path: Path,
     force: bool = False,
     dry_run: bool = False,
+    tz_windows: Sequence[LibreViewTzWindow] | None = None,
 ) -> BiometricsIngestResult:
-    """Ingest one biometric archive (e.g., Google Fit Takeout ``.zip``) into ``shared/telemetry.sqlite``."""
+    """Ingest one biometric export (Google Fit ``.zip``, LibreView ``.csv``, or Fenix ``.fit``/``.zip``)."""
     if not source_path.is_file():
         raise FileNotFoundError(f"Biometrics source file not found: {source_path.resolve()}")
 
@@ -689,10 +744,20 @@ def ingest_biometrics_file_to_db(
         garmin_parsed = parse_garmin_fit_zip(source_path)
         parsed = garmin_parsed
         adapter_name = "garmin_fit_zip"
+    elif is_libreview_glucose_csv(source_path):
+        eff_windows = _resolve_libreview_tz_windows(cfg, extra_tz_windows=tz_windows)
+        parsed = parse_libreview_csv(
+            source_path,
+            home_tz=cfg.biometrics.libreview_home_tz,
+            timezone_windows=eff_windows,
+            include_scans=cfg.biometrics.libreview_include_scans,
+            source_id=cfg.biometrics.libreview_source_id,
+        )
+        adapter_name = "libreview_csv"
     else:
         raise ValueError(
-            f"Unsupported biometrics archive {source_path.name} "
-            "(expected a Google Fit Takeout .zip or Garmin Fenix .fit/.zip file)."
+            f"Unsupported biometrics file {source_path.name} "
+            "(expected a Google Fit Takeout .zip, Abbott LibreView glucose .csv, or Garmin Fenix .fit/.zip file)."
         )
 
     first_iso = utc_ms_to_iso(parsed.min_ts_ms, omit_zero_ms=True) if parsed.min_ts_ms is not None else None
@@ -771,15 +836,19 @@ def ingest_biometrics_sources(
     source_paths: list[Path] | None = None,
     force: bool = False,
     dry_run: bool = False,
+    tz_windows: Sequence[LibreViewTzWindow] | None = None,
 ) -> list[BiometricsIngestResult]:
-    """Ingest explicit ``--source`` archives or auto-discovered Google Fit Takeout ZIPs in ``shared/``."""
+    """Ingest explicit ``--source`` files or auto-discovered Google Fit, LibreView CGM, and Garmin exports."""
     results: list[BiometricsIngestResult] = []
     if source_paths:
         for sp in source_paths:
-            results.append(ingest_biometrics_file_to_db(cfg, sp, force=force, dry_run=dry_run))
+            results.append(
+                ingest_biometrics_file_to_db(cfg, sp, force=force, dry_run=dry_run, tz_windows=tz_windows)
+            )
         return results
 
     seen: set[Path] = set()
+    slice_names = {STEPS_SLICE_FILENAME, SAMPLES_SLICE_FILENAME, SLEEP_SLICE_FILENAME}
     search_dirs = [cfg.paths.shared_biometrics_dir]
     if cfg.paths.biometrics_dir != cfg.paths.shared_biometrics_dir:
         search_dirs.append(cfg.paths.biometrics_dir)
@@ -792,13 +861,31 @@ def ingest_biometrics_sources(
                 continue
             if is_google_fit_takeout_zip(zp) or is_garmin_fit_zip(zp):
                 seen.add(zp.resolve())
-                results.append(ingest_biometrics_file_to_db(cfg, zp, force=force, dry_run=dry_run))
-        for fp in sorted(list(s_dir.glob("*.fit")) + list((s_dir / "garmin").rglob("*.fit") if (s_dir / "garmin").is_dir() else [])):
+                results.append(
+                    ingest_biometrics_file_to_db(cfg, zp, force=force, dry_run=dry_run, tz_windows=tz_windows)
+                )
+        for fp in sorted(
+            list(s_dir.glob("*.fit"))
+            + (list((s_dir / "garmin").rglob("*.fit")) if (s_dir / "garmin").is_dir() else [])
+        ):
             if fp.resolve() in seen:
                 continue
             if is_garmin_fit_file(fp):
                 seen.add(fp.resolve())
-                results.append(ingest_biometrics_file_to_db(cfg, fp, force=force, dry_run=dry_run))
+                results.append(
+                    ingest_biometrics_file_to_db(cfg, fp, force=force, dry_run=dry_run, tz_windows=tz_windows)
+                )
+        for cp in sorted(
+            list(s_dir.glob("*.csv"))
+            + (list((s_dir / "libreview").rglob("*.csv")) if (s_dir / "libreview").is_dir() else [])
+        ):
+            if cp.name in slice_names or cp.resolve() in seen:
+                continue
+            if is_libreview_glucose_csv(cp):
+                seen.add(cp.resolve())
+                results.append(
+                    ingest_biometrics_file_to_db(cfg, cp, force=force, dry_run=dry_run, tz_windows=tz_windows)
+                )
     return results
 
 
@@ -964,12 +1051,14 @@ def analyze_trip_biometrics(
     sleep_res = resolve_sleep_by_priority(raw_sleep, prio)
 
     hr_res = [s for s in samples_res if s.metric == "hr_bpm"]
+    glucose_res = [s for s in samples_res if s.metric == "glucose_mg_dl"]
 
     cal_start_ms = dt_to_utc_ms(datetime.combine(trip_start.date(), datetime.min.time(), tzinfo=trip_tz))
     cal_end_ms = dt_to_utc_ms(datetime.combine(trip_end.date() + timedelta(days=1), datetime.min.time(), tzinfo=trip_tz))
     in_trip_steps = [r for r in steps_res if r.end_ms >= cal_start_ms and r.start_ms <= cal_end_ms]
     in_trip_hr = [r for r in hr_res if cal_start_ms <= r.ts_ms <= cal_end_ms]
-    if not in_trip_steps and not in_trip_hr:
+    in_trip_glucose = [r for r in glucose_res if cal_start_ms <= r.ts_ms <= cal_end_ms]
+    if not in_trip_steps and not in_trip_hr and not in_trip_glucose:
         return None
 
     b_cfg = cfg.biometrics
@@ -1106,6 +1195,26 @@ def analyze_trip_biometrics(
         hr_avg = statistics.fmean(day_hr) if day_hr else None
         hr_max = max(day_hr) if day_hr else None
 
+        day_gluc_rows = [g for g in glucose_res if d_cal_s_ms <= g.ts_ms < d_cal_e_ms]
+        day_gluc_vals = [g.value for g in day_gluc_rows]
+        trail_gluc_vals = [g.value for g in day_gluc_rows if t_start_ms <= g.ts_ms <= t_end_ms]
+        if day_gluc_rows:
+            gluc_srcs = {g.source for g in day_gluc_rows}
+            all_sources_used.update(gluc_srcs)
+            day_srcs = sorted(set(day_srcs) | gluc_srcs)
+            if primary_src is None:
+                primary_src = sorted(day_srcs, key=lambda s: _source_rank(s, prio))[0]
+        gluc_avg = statistics.fmean(day_gluc_vals) if day_gluc_vals else None
+        gluc_min = min(day_gluc_vals) if day_gluc_vals else None
+        gluc_max = max(day_gluc_vals) if day_gluc_vals else None
+        gluc_tir = (
+            sum(1 for v in day_gluc_vals if 70.0 <= v <= 180.0) / len(day_gluc_vals)
+            if day_gluc_vals
+            else None
+        )
+        gluc_trail_avg = statistics.fmean(trail_gluc_vals) if trail_gluc_vals else None
+        gluc_over_350 = sum(1 for v in day_gluc_vals if v > 350.0)
+
         sl_win_s = dt_to_utc_ms(day_cal_start - timedelta(hours=6))
         sl_win_e = dt_to_utc_ms(day_cal_start + timedelta(hours=12))
         sleep_min_tot = 0.0
@@ -1142,6 +1251,13 @@ def analyze_trip_biometrics(
                 hr_avg_bpm=hr_avg,
                 hr_max_bpm=hr_max,
                 sleep_total_min=sleep_min_tot if sleep_min_tot > 0 else None,
+                glucose_sample_count=len(day_gluc_vals),
+                glucose_avg_mg_dl=gluc_avg,
+                glucose_min_mg_dl=gluc_min,
+                glucose_max_mg_dl=gluc_max,
+                glucose_tir_pct=gluc_tir,
+                glucose_trail_avg_mg_dl=gluc_trail_avg,
+                glucose_over_350_count=gluc_over_350,
                 grade_bands=tuple(grade_bands),
             )
         )
@@ -1164,6 +1280,7 @@ def analyze_trip_biometrics(
     for h_dt, (hs, he), h_st in zip(hour_dts, hour_bins, hour_steps):
         is_trail = any(min(he, te) > max(hs, ts) for ts, te in track_spans)
         h_hr = [r.value for r in hr_res if hs <= r.ts_ms < he]
+        h_gluc = [r.value for r in glucose_res if hs <= r.ts_ms < he]
         h_srcs = [r.source for r in steps_res if r.end_ms > hs and r.start_ms < he]
         h_src = sorted(set(h_srcs), key=lambda s: _source_rank(s, prio))[0] if h_srcs else None
         st_int = int(round(h_st))
@@ -1176,6 +1293,9 @@ def analyze_trip_biometrics(
                 hr_avg_bpm=statistics.fmean(h_hr) if h_hr else None,
                 hr_max_bpm=max(h_hr) if h_hr else None,
                 source=h_src,
+                glucose_avg_mg_dl=statistics.fmean(h_gluc) if h_gluc else None,
+                glucose_min_mg_dl=min(h_gluc) if h_gluc else None,
+                glucose_max_mg_dl=max(h_gluc) if h_gluc else None,
             )
         )
 
@@ -1195,6 +1315,7 @@ def analyze_trip_biometrics(
         resolved_steps=tuple(in_trip_steps),
         resolved_hr=tuple(in_trip_hr),
         resolved_sleep=tuple(sleep_res),
+        resolved_glucose=tuple(in_trip_glucose),
     )
 
 
@@ -1356,6 +1477,7 @@ def export_wide_trip_csv(
                     _m("resp_brpm"),
                     _m("spo2_pct"),
                     _m("hrv_ms"),
+                    _m("glucose_mg_dl"),
                     sleep_by_bin.get(idx, ""),
                     primary_src if st_val > 0 else "",
                 ]
@@ -1416,6 +1538,18 @@ def format_manifest_biometrics_section(
         )
     if d_bio.sleep_total_min is not None:
         lines.append(f"- **Prior-Night Sleep:** **{d_bio.sleep_total_min / 60.0:.1f} hr**")
+    if d_bio.glucose_sample_count > 0 and d_bio.glucose_avg_mg_dl is not None:
+        trail_bit = (
+            f" (trail avg **{d_bio.glucose_trail_avg_mg_dl:.0f}**)"
+            if d_bio.glucose_trail_avg_mg_dl is not None
+            else ""
+        )
+        tir_bit = f" | TIR 70–180 **{d_bio.glucose_tir_pct * 100.0:.0f}%**" if d_bio.glucose_tir_pct is not None else ""
+        over_bit = f" | `>350`: {d_bio.glucose_over_350_count} pts" if d_bio.glucose_over_350_count > 0 else ""
+        lines.append(
+            f"- **Blood Glucose (CGM):** avg **{d_bio.glucose_avg_mg_dl:.0f} mg/dL**{trail_bit}, "
+            f"range **{d_bio.glucose_min_mg_dl:.0f}–{d_bio.glucose_max_mg_dl:.0f} mg/dL**{tir_bit}{over_bit}"
+        )
 
     unit_cues: dict[str, list[str]] = {}
     if units and report.resolved_steps:
@@ -1447,6 +1581,7 @@ def format_manifest_biometrics_section(
 
 def format_summary_input_biometrics_section(report: TripBiometricsReport) -> list[str]:
     """Build a compact trip biometrics table for ``output/_bundles/trip_summary_input.md``."""
+    has_cgm = any(d.glucose_sample_count > 0 for d in report.days)
     lines: list[str] = [
         "## Biometrics & Movement Summary",
         (
@@ -1454,18 +1589,44 @@ def format_summary_input_biometrics_section(report: TripBiometricsReport) -> lis
             f"**{report.total_trip_steps:,}** steps (**{report.total_trail_steps:,}** on-trail / "
             f"**{report.total_off_trail_steps:,}** camp & off-track)"
         ),
-        "",
-        "| Day | Date | Total Steps | Trail Steps | Camp/Off | Active / Rest | Avg Cadence | Eff. Stride |",
-        "| :--- | :--- | ---: | ---: | ---: | :---: | ---: | ---: |",
     ]
+    if has_cgm and report.resolved_glucose:
+        g_vals = [g.value for g in report.resolved_glucose]
+        g_tir = sum(1 for v in g_vals if 70.0 <= v <= 180.0) / len(g_vals) * 100.0
+        lines.append(
+            f"- **CGM Summary (`n = {len(g_vals):,}`):** mean **{statistics.fmean(g_vals):.0f} mg/dL**, "
+            f"range **{min(g_vals):.0f}–{max(g_vals):.0f} mg/dL**, TIR 70–180 **{g_tir:.1f}%**"
+        )
+    lines.append("")
+    if has_cgm:
+        lines.extend([
+            "| Day | Date | Total Steps | Trail Steps | Camp/Off | Active / Rest | Avg Cadence | Eff. Stride | CGM Avg (Range) |",
+            "| :--- | :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: |",
+        ])
+    else:
+        lines.extend([
+            "| Day | Date | Total Steps | Trail Steps | Camp/Off | Active / Rest | Avg Cadence | Eff. Stride |",
+            "| :--- | :--- | ---: | ---: | ---: | :---: | ---: | ---: |",
+        ])
     for d in report.days:
         rest_s = f"{d.step_active_min:.0f}m / {d.step_rest_min:.0f}m"
         cad_s = f"{d.avg_active_cadence_spm:.0f} spm" if d.avg_active_cadence_spm is not None else "-"
         str_s = f"{d.effective_stride_ft:.2f} ft" if d.effective_stride_ft is not None else "-"
-        lines.append(
-            f"| **Day{d.day_num:02d}** | {d.date_str} | {d.day_total_steps:,} | "
-            f"{d.trail_steps:,} | {d.off_trail_steps:,} | {rest_s} | {cad_s} | {str_s} |"
-        )
+        if has_cgm:
+            cgm_s = (
+                f"{d.glucose_avg_mg_dl:.0f} ({d.glucose_min_mg_dl:.0f}–{d.glucose_max_mg_dl:.0f})"
+                if d.glucose_avg_mg_dl is not None
+                else "-"
+            )
+            lines.append(
+                f"| **Day{d.day_num:02d}** | {d.date_str} | {d.day_total_steps:,} | "
+                f"{d.trail_steps:,} | {d.off_trail_steps:,} | {rest_s} | {cad_s} | {str_s} | {cgm_s} |"
+            )
+        else:
+            lines.append(
+                f"| **Day{d.day_num:02d}** | {d.date_str} | {d.day_total_steps:,} | "
+                f"{d.trail_steps:,} | {d.off_trail_steps:,} | {rest_s} | {cad_s} | {str_s} |"
+            )
     return lines
 
 
@@ -1482,6 +1643,7 @@ def render_biometrics_log_markdown(report: TripBiometricsReport) -> str:
         "",
         f"- **Total Steps:** **{report.total_trip_steps:,}** (**{report.total_trail_steps:,}** on-trail, **{report.total_off_trail_steps:,}** camp/off-track)",
         f"- **Heart Rate Samples in Trip Span:** {len(report.resolved_hr):,}",
+        f"- **CGM Glucose Samples in Trip Span:** {len(report.resolved_glucose):,}",
         f"- **Sleep Segments Loaded:** {len(report.resolved_sleep):,}",
         "",
         "| Day | Date | Route | Total Steps | Trail | Camp/Off | Active | Rest (%) | Avg Cadence | Eff. Stride | Vehicle |",
@@ -1501,6 +1663,27 @@ def render_biometrics_log_markdown(report: TripBiometricsReport) -> str:
             f"{d.trail_steps:,} | {d.off_trail_steps:,} | {d.step_active_min:.0f}m | "
             f"{d.step_rest_min:.0f}m ({rest_pct_s}) | {cad_s} | {str_s} | {veh_s} |"
         )
+
+    has_cgm = any(d.glucose_sample_count > 0 for d in report.days)
+    if has_cgm:
+        lines.extend([
+            "",
+            "## Continuous Glucose (CGM) Summary",
+            "",
+            "| Day | Date | Readings | Mean (mg/dL) | Trail Mean | Min | Max | TIR 70–180 | >350 pts |",
+            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for d in report.days:
+            if d.glucose_sample_count <= 0:
+                lines.append(f"| **Day{d.day_num:02d}** | {d.date_str} | 0 | - | - | - | - | - | - |")
+                continue
+            tr_s = f"{d.glucose_trail_avg_mg_dl:.1f}" if d.glucose_trail_avg_mg_dl is not None else "-"
+            tir_s = f"{d.glucose_tir_pct * 100.0:.1f}%" if d.glucose_tir_pct is not None else "-"
+            lines.append(
+                f"| **Day{d.day_num:02d}** | {d.date_str} | {d.glucose_sample_count:,} | "
+                f"{d.glucose_avg_mg_dl:.1f} | {tr_s} | {d.glucose_min_mg_dl:.0f} | "
+                f"{d.glucose_max_mg_dl:.0f} | {tir_s} | {d.glucose_over_350_count:,} |"
+            )
 
     has_bands = any(d.grade_bands for d in report.days)
     if has_bands:

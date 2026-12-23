@@ -240,11 +240,19 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "samsung_SM-N960U",
             "ifit",
             "omron_connect",
+            "libreview_cgm",
         ],
         "google_fit": {
             "include_historical_hr": True,
             "include_historical_sleep": True,
             "drop_zero_step_intervals": True,
+        },
+        "libreview": {
+            "home_timezone": "America/Chicago",
+            "home_timezone_fallback_offset_hours": -6.0,
+            "include_scans": True,
+            "source_id": "libreview_cgm",
+            "timezone_windows": [],
         },
         "analysis": {
             "active_window_min": 2.0,
@@ -544,6 +552,17 @@ class WeatherConfig:
 
 
 @dataclass(frozen=True)
+class LibreViewTimezoneWindowConfig:
+    """Wall-clock travel window overriding ``biometrics.libreview.home_timezone``."""
+
+    start: str
+    end: str
+    timezone_name: str
+    tz: tzinfo
+    fallback_offset_hours: float = -7.0
+
+
+@dataclass(frozen=True)
 class BiometricsConfig:
     """Fenix-9-shaped biometrics ingestion, priority resolution, trail analysis, and pipeline hooks."""
 
@@ -552,6 +571,12 @@ class BiometricsConfig:
     google_fit_include_hr: bool
     google_fit_include_sleep: bool
     google_fit_drop_zero_steps: bool
+    libreview_home_timezone: str
+    libreview_home_timezone_fallback_offset_hours: float
+    libreview_home_tz: tzinfo
+    libreview_include_scans: bool
+    libreview_source_id: str
+    libreview_timezone_windows: tuple[LibreViewTimezoneWindowConfig, ...]
     active_window_min: float
     active_min_cadence_spm: float
     vehicle_min_speed_mph: float
@@ -1102,6 +1127,16 @@ def config_to_serializable_dict(cfg: CairnConfig) -> dict[str, Any]:
                 "include_historical_sleep": cfg.biometrics.google_fit_include_sleep,
                 "drop_zero_step_intervals": cfg.biometrics.google_fit_drop_zero_steps,
             },
+            "libreview": {
+                "home_timezone": cfg.biometrics.libreview_home_timezone,
+                "home_timezone_fallback_offset_hours": cfg.biometrics.libreview_home_timezone_fallback_offset_hours,
+                "include_scans": cfg.biometrics.libreview_include_scans,
+                "source_id": cfg.biometrics.libreview_source_id,
+                "timezone_windows": [
+                    {"start": w.start, "end": w.end, "timezone": w.timezone_name}
+                    for w in cfg.biometrics.libreview_timezone_windows
+                ],
+            },
             "analysis": {
                 "active_window_min": cfg.biometrics.active_window_min,
                 "active_min_cadence_spm": cfg.biometrics.active_min_cadence_spm,
@@ -1630,11 +1665,40 @@ def load_config(
 
     b_sec = merged.get("biometrics") if isinstance(merged.get("biometrics"), dict) else {}
     b_gf = b_sec.get("google_fit") if isinstance(b_sec.get("google_fit"), dict) else {}
+    b_lr = b_sec.get("libreview") if isinstance(b_sec.get("libreview"), dict) else {}
     b_an = b_sec.get("analysis") if isinstance(b_sec.get("analysis"), dict) else {}
     raw_prio = b_sec.get("source_priority") or []
     src_prio = tuple(str(x).strip() for x in raw_prio if str(x).strip()) if isinstance(raw_prio, list) else ()
     raw_pack_lbs = b_an.get("pack_weight_lbs")
     pack_lbs = float(raw_pack_lbs) if raw_pack_lbs is not None else None
+
+    lr_home_fb = float(b_lr.get("home_timezone_fallback_offset_hours", -6.0))
+    lr_home_name, lr_home_tz, _lr_home_lbl = resolve_timezone(
+        b_lr.get("home_timezone", "America/Chicago"),
+        fallback_offset_hours=lr_home_fb,
+    )
+    lr_windows: list[LibreViewTimezoneWindowConfig] = []
+    raw_lr_wins = b_lr.get("timezone_windows") or []
+    if isinstance(raw_lr_wins, list):
+        for w_item in raw_lr_wins:
+            if not isinstance(w_item, dict):
+                continue
+            w_start = str(w_item.get("start") or "").strip()
+            w_end = str(w_item.get("end") or "").strip()
+            w_tz_raw = w_item.get("timezone")
+            if not w_start or not w_end or w_tz_raw is None:
+                continue
+            w_fb = float(w_item.get("fallback_offset_hours", -7.0))
+            w_tz_name, w_tz_obj, _w_lbl = resolve_timezone(w_tz_raw, fallback_offset_hours=w_fb)
+            lr_windows.append(
+                LibreViewTimezoneWindowConfig(
+                    start=w_start,
+                    end=w_end,
+                    timezone_name=w_tz_name,
+                    tz=w_tz_obj,
+                    fallback_offset_hours=w_fb,
+                )
+            )
 
     biometrics_cfg = BiometricsConfig(
         enabled=bool(b_sec.get("enabled", True)),
@@ -1642,6 +1706,12 @@ def load_config(
         google_fit_include_hr=bool(b_gf.get("include_historical_hr", True)),
         google_fit_include_sleep=bool(b_gf.get("include_historical_sleep", True)),
         google_fit_drop_zero_steps=bool(b_gf.get("drop_zero_step_intervals", True)),
+        libreview_home_timezone=lr_home_name,
+        libreview_home_timezone_fallback_offset_hours=lr_home_fb,
+        libreview_home_tz=lr_home_tz,
+        libreview_include_scans=bool(b_lr.get("include_scans", True)),
+        libreview_source_id=str(b_lr.get("source_id") or "libreview_cgm").strip() or "libreview_cgm",
+        libreview_timezone_windows=tuple(lr_windows),
         active_window_min=max(0.5, float(b_an.get("active_window_min", 2.0))),
         active_min_cadence_spm=max(1.0, float(b_an.get("active_min_cadence_spm", 15.0))),
         vehicle_min_speed_mph=max(1.0, float(b_an.get("vehicle_min_speed_mph", 8.0))),
