@@ -6,10 +6,10 @@
 (function (global) {
   "use strict";
 
-  let TILE_SIZE = 256;
-  let MAX_LAT = 85.05112878;
-  let EARTH_R = 6378137.0;
-  let SVG_NS = "http://www.w3.org/2000/svg";
+  const TILE_SIZE = 256;
+  const MAX_LAT = 85.05112878;
+  const EARTH_R = 6378137.0;
+  const SVG_NS = "http://www.w3.org/2000/svg";
 
   /** Clamp numeric value `v` to the closed interval `[lo, hi]`. */
   function clamp(v, lo, hi) {
@@ -945,7 +945,7 @@
         attrib = layer.options.attribution;
       }
     });
-    if (attrib) this.setAttribution(attrib);
+    this.setAttribution(attrib);
     this._updateScaleBar();
   };
 

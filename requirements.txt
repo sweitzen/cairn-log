@@ -24,8 +24,7 @@ google-auth-oauthlib>=1.2.0
 
 # --- Media metadata tagging (`cairn tag`) ---
 # Requires the standalone ExifTool binary (https://exiftool.org/) on PATH
-# (macOS: `brew install exiftool`, Linux: `apt install libimage-exiftool-perl`,
-# Optional system binary for `cairn tag`: ExifTool (https://exiftool.org, brew install exiftool, or apt install libimage-exiftool-perl)
+# (macOS: `brew install exiftool`, Debian/Ubuntu: `apt install libimage-exiftool-perl`).
 
 # --- Optional Garmin .FIT binary adapter (`cairn ingest`) ---
 # garmin-fit-sdk>=21.141.0   # Optional pure-Python SDK; only needed for binary .fit files

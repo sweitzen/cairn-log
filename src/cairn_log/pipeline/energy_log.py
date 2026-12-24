@@ -26,6 +26,7 @@ from cairn_log.core.energy_scenarios import (
     run_scenario_comparison,
 )
 from cairn_log.core.gpx_io import load_gpx_dir_resolved
+from cairn_log.core.trip_plan import select_date_strings
 from cairn_log.renderers.charts import (
     render_energy_chart,
     render_parameter_sweep_chart,
@@ -93,7 +94,7 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
         "--param",
         required=True,
         metavar="PARAM=START:STOP:STEP",
-        help="Parameter sweep specification (pack_weight_lb, pack_delta_lb, body_weight_lb, terrain_factor, intake_scale, water_carry_l).",
+        help="Parameter sweep specification (base_weight_lb/pack_weight_lb, pack_delta_lb, body_weight_lb, terrain_factor, intake_scale, initial_water_l/water_carry_l, food_container_lb).",
     )
     sw.add_argument("--fuel-log", type=Path, default=None, help="Override fuel_log.yml path.")
     sw.add_argument("--tef", action=argparse.BooleanOptionalAction, default=None, help="Include or omit TEF.")
@@ -186,6 +187,9 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
         return _run_sweep(args, active_cfg)
 
     tracks = load_gpx_dir_resolved(active_cfg.paths.gpx_dir, active_cfg)
+    if tracks and active_cfg.trip.default_days:
+        keep_dates = set(select_date_strings(sorted({str(t["date_local"]) for t in tracks}), None, False, active_cfg))
+        tracks = [t for t in tracks if str(t["date_local"]) in keep_dates]
     bio_rep = analyze_trip_biometrics(active_cfg, gpx_tracks=tracks)
     report = analyze_trip_energy(active_cfg, gpx_tracks=tracks, bio_report=bio_rep, include_tef=args.tef)
     if report is None:

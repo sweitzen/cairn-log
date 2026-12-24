@@ -2,15 +2,15 @@
 cairn-log :: 3-Tier Configuration Loader & Portable Lockfile Serializer
 =======================================================================
 
-Resolves configuration across four precedence layers:
+Resolves configuration across five deterministic precedence layers:
   1. Built-in schema defaults (``DEFAULT_CONFIG``)
   2. Git-tracked project defaults (``config.yml``)
-  3. Gitignored workstation defaults (``shared/user.yml``) or portable archive
-     lockfile (``trips/<slug>/trip.lock.yml``)
-  4. Gitignored trip overrides (``trips/<slug>/trip.yml``)
+  3. Gitignored workstation defaults (``shared/user.yml``)
+  4. Portable archive lockfile (``trips/<slug>/trip.lock.yml``, excluding host paths)
+  5. Gitignored trip overrides (``trips/<slug>/trip.yml``)
 
-Enforces strict workspace isolation: trip-scoped commands require an active
-trip workspace under ``trips/<slug>/`` or an explicit ``--trip <path>``.
+Enforces strict workspace isolation and unknown-key validation across all 16
+configuration sections.
 """
 
 from __future__ import annotations
@@ -19,9 +19,11 @@ import copy
 from dataclasses import fields
 from datetime import datetime, timezone
 from pathlib import Path
+import re
 from typing import Any
 
 from cairn_log.config.schema import (
+    AnnotatedGpxConfig,
     BiometricsConfig,
     CairnConfig,
     ContactSheetConfig,
@@ -41,7 +43,6 @@ from cairn_log.config.schema import (
     TripConfig,
     WeatherConfig,
     WeatherSensorConfig,
-    AnnotatedGpxConfig,
     serialize_dataclass_to_dict,
 )
 from cairn_log.domain.constants import (
@@ -49,12 +50,16 @@ from cairn_log.domain.constants import (
     TRIP_CONFIG_FILENAMES,
     TRIP_LOCK_FILENAME,
     USER_CONFIG_FILENAMES,
+    normalize_journal_basemap,
+    normalize_static_basemap,
 )
+from cairn_log.domain.geo import extract_date_str
 from cairn_log.domain.time_windows import parse_tz_window_spec
 from cairn_log.domain.yaml_io import dump_yaml_text, load_yaml_file
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_CONFIG_PATH = REPO_ROOT / "config.yml"
+YEAR_MONTH_SLUG_RE = re.compile(r"(20\d{2})[-_](0[1-9]|1[0-2])")
 
 
 def deep_merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -152,6 +157,41 @@ def resolve_trip_workspace(
     return None, None, None
 
 
+def _coerce_bool(val: Any, label: str) -> bool:
+    """Strictly validate and coerce YAML boolean tokens without truthy-string pitfalls."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        if val in (0, 1):
+            return bool(val)
+        raise ValueError(f"Expected a boolean for '{label}', got {val!r}.")
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "yes", "on", "1"):
+            return True
+        if low in ("false", "no", "off", "0"):
+            return False
+        raise ValueError(f"Expected a boolean for '{label}', got {val!r}.")
+    raise ValueError(f"Expected a boolean for '{label}', got {type(val).__name__}.")
+
+
+def _validate_known_keys(cls: type, raw_sec: Any, section: str) -> dict[str, Any]:
+    """Verify ``raw_sec`` is a mapping containing only declared non-internal keys of ``cls``."""
+    if not isinstance(raw_sec, dict):
+        raise ValueError(f"Configuration section '{section}' must be a YAML mapping, got {type(raw_sec).__name__}.")
+    allowed = {
+        fld.metadata.get("yaml_key", fld.name)
+        for fld in fields(cls)
+        if not fld.metadata.get("internal")
+    }
+    unknown = sorted(set(raw_sec.keys()) - allowed)
+    if unknown:
+        raise ValueError(
+            f"Unknown configuration key(s) in '{section}': {unknown}; allowed keys: {sorted(allowed)}."
+        )
+    return raw_sec
+
+
 def _coerce_str_tuple(raw: Any, label: str) -> tuple[str, ...]:
     """Validate and convert a YAML sequence into a tuple of non-empty strings."""
     if raw is None:
@@ -216,7 +256,8 @@ def _resolve_paths(
     repo_root: Path,
     trip_root: Path | None,
 ) -> PathsConfig:
-    """Resolve repository-scoped and trip-scoped filesystem paths without ``data/`` fallbacks."""
+    """Resolve repository-scoped and trip-scoped filesystem paths onto ``PathsConfig``."""
+    _validate_known_keys(PathsConfig, raw_paths, "paths")
     base_for_trip = trip_root if trip_root is not None else repo_root
 
     def _res(raw_val: Any, base: Path) -> Path:
@@ -260,28 +301,62 @@ def _resolve_paths(
 
 
 def _coerce_simple_section(cls: type, raw_sec: dict[str, Any], section: str) -> Any:
-    """Coerce primitive booleans, numbers, strings, and tuples onto ``cls``."""
+    """Validate keys and coerce primitive booleans, numbers, strings, and tuples onto ``cls``."""
+    _validate_known_keys(cls, raw_sec, section)
     defaults = cls()
     kwargs: dict[str, Any] = {}
     for fld in fields(cls):
+        if fld.metadata.get("internal"):
+            continue
         yaml_k = fld.metadata.get("yaml_key", fld.name)
         val = raw_sec.get(yaml_k, getattr(defaults, fld.name))
         def_val = getattr(defaults, fld.name)
+        label = f"{section}.{yaml_k}"
         if val is None:
             kwargs[fld.name] = None
         elif isinstance(def_val, bool):
-            kwargs[fld.name] = bool(val)
+            kwargs[fld.name] = _coerce_bool(val, label)
         elif isinstance(def_val, int) and not isinstance(def_val, bool):
+            if isinstance(val, bool):
+                raise ValueError(f"Expected an integer for '{label}', got bool.")
             kwargs[fld.name] = int(val)
         elif isinstance(def_val, float):
+            if isinstance(val, bool):
+                raise ValueError(f"Expected a number for '{label}', got bool.")
             kwargs[fld.name] = float(val)
         elif isinstance(def_val, Path):
             kwargs[fld.name] = Path(str(val)).expanduser()
         elif isinstance(def_val, tuple):
-            kwargs[fld.name] = _coerce_str_tuple(val, f"{section}.{yaml_k}")
+            kwargs[fld.name] = _coerce_str_tuple(val, label)
         else:
             kwargs[fld.name] = str(val) if not isinstance(val, (dict, list)) else val
     return _validate_dataclass_fields(cls, kwargs, section)
+
+
+def _infer_trip_reference_date(
+    default_days: tuple[str, ...] | None,
+    trip_slug: str | None,
+    gpx_dir: Path | None,
+) -> str | None:
+    """Infer an ISO reference date for DST-aware ``TripConfig.tz_label`` resolution."""
+    if default_days:
+        for tok in default_days:
+            found = extract_date_str(tok)
+            if found:
+                return found
+    if trip_slug:
+        found_ymd = extract_date_str(trip_slug)
+        if found_ymd:
+            return found_ymd
+        m_ym = YEAR_MONTH_SLUG_RE.search(trip_slug)
+        if m_ym:
+            return f"{m_ym.group(1)}-{m_ym.group(2)}-15"
+    if gpx_dir is not None and gpx_dir.is_dir():
+        for gf in sorted(gpx_dir.glob("*.gpx")):
+            found_gpx = extract_date_str(gf.name)
+            if found_gpx:
+                return found_gpx
+    return None
 
 
 def load_config(
@@ -291,7 +366,7 @@ def load_config(
     allow_auto_trip: bool = True,
     require_trip: bool = False,
 ) -> CairnConfig:
-    """Load and validate 3-tier ``CairnConfig`` across project, user, and trip YAML files."""
+    """Load and validate ``CairnConfig`` across project, user, portable lockfile, and trip YAML files."""
     if config_path is not None:
         proj_cfg_path = Path(config_path).expanduser().resolve()
         if not proj_cfg_path.is_file():
@@ -315,6 +390,8 @@ def load_config(
         merged = deep_merge_dicts(merged, proj_raw)
         source_path = proj_cfg_path
 
+    if not isinstance(merged.get("paths"), dict):
+        raise ValueError("Configuration section 'paths' must be a YAML mapping.")
     raw_shared_dir = Path(str(merged["paths"]["shared_dir"])).expanduser()
     shared_dir = raw_shared_dir if raw_shared_dir.is_absolute() else (repo_root / raw_shared_dir)
     user_cfg_path = _find_first_existing(shared_dir, USER_CONFIG_FILENAMES)
@@ -324,6 +401,8 @@ def load_config(
             raise ValueError(f"Top-level YAML in {user_cfg_path} must be a mapping.")
         merged = deep_merge_dicts(merged, user_raw)
 
+    if not isinstance(merged.get("paths"), dict):
+        raise ValueError("Configuration section 'paths' must be a YAML mapping.")
     raw_trips_dir = Path(str(merged["paths"]["trips_dir"])).expanduser()
     trips_dir = raw_trips_dir if raw_trips_dir.is_absolute() else (repo_root / raw_trips_dir)
 
@@ -337,10 +416,17 @@ def load_config(
 
     if trip_root is not None:
         lock_path = trip_root / TRIP_LOCK_FILENAME
-        if user_cfg_path is None and lock_path.is_file():
+        if lock_path.is_file():
             lock_raw = load_yaml_file(lock_path)
             if isinstance(lock_raw, dict):
-                lock_clean = {k: v for k, v in lock_raw.items() if k in DEFAULT_CONFIG and k != "paths"}
+                lock_clean: dict[str, Any] = {}
+                for sec_k, sec_v in lock_raw.items():
+                    if sec_k in DEFAULT_CONFIG and sec_k != "paths" and isinstance(sec_v, dict):
+                        default_sec = DEFAULT_CONFIG[sec_k]
+                        if isinstance(default_sec, dict):
+                            lock_clean[sec_k] = {nk: nv for nk, nv in sec_v.items() if nk in default_sec}
+                        else:
+                            lock_clean[sec_k] = sec_v
                 merged = deep_merge_dicts(merged, lock_clean)
         if trip_cfg_path is not None:
             trip_raw = load_yaml_file(trip_cfg_path)
@@ -354,16 +440,19 @@ def load_config(
 
     paths_cfg = _resolve_paths(merged["paths"], repo_root, trip_root)
 
-    tr_raw = merged["trip"]
+    tr_raw = _validate_known_keys(TripConfig, merged["trip"], "trip")
     def_days = tr_raw.get("default_days")
+    coerced_days = _coerce_str_tuple(def_days, "trip.default_days") if def_days is not None else None
+    ref_date = _infer_trip_reference_date(coerced_days, trip_slug, paths_cfg.gpx_dir if trip_root is not None else None)
     trip_cfg = TripConfig(
         timezone=str(tr_raw.get("timezone") or "UTC"),
         fallback_utc_offset_hours=float(tr_raw.get("fallback_utc_offset_hours", 0.0)),
         timezone_label=str(tr_raw["timezone_label"]).strip() if tr_raw.get("timezone_label") else None,
-        default_days=_coerce_str_tuple(def_days, "trip.default_days") if def_days is not None else None,
+        default_days=coerced_days,
+        reference_date=ref_date,
     )
 
-    md_raw = merged["media"]
+    md_raw = _validate_known_keys(MediaConfig, merged["media"], "media")
     media_cfg = MediaConfig(
         image_exts=tuple(str(e).lower() for e in _coerce_str_tuple(md_raw.get("image_exts"), "media.image_exts")),
         video_exts=tuple(str(e).lower() for e in _coerce_str_tuple(md_raw.get("video_exts"), "media.video_exts")),
@@ -371,18 +460,27 @@ def load_config(
         exclude_files=_coerce_exclude_files(md_raw.get("exclude_files")),
     )
 
-    wx_raw = dict(merged["weather"])
-    raw_sensors = wx_raw.pop("sensors", []) or []
-    sensors = tuple(
-        WeatherSensorConfig(
-            id=str(s.get("id", "")).strip(),
-            file=str(s.get("file", f"thermo_hygro_{s.get('id', 'a')}.csv")).strip(),
-            zip_glob=str(s.get("zip_glob", f"thermo_hygro_{s.get('id', 'a')}*.zip")).strip(),
-            label=str(s.get("label", f"Sensor {str(s.get('id', '')).upper()}")).strip(),
+    wx_raw = dict(_validate_known_keys(WeatherConfig, merged["weather"], "weather"))
+    raw_sensors = wx_raw.pop("sensors", [])
+    if raw_sensors is None:
+        raw_sensors = []
+    if not isinstance(raw_sensors, (list, tuple)):
+        raise ValueError("Configuration key 'weather.sensors' must be a list of sensor mappings.")
+    sensors_list: list[WeatherSensorConfig] = []
+    for idx, s in enumerate(raw_sensors):
+        _validate_known_keys(WeatherSensorConfig, s, f"weather.sensors[{idx}]")
+        s_id = str(s.get("id", "")).strip()
+        if not s_id:
+            continue
+        sensors_list.append(
+            WeatherSensorConfig(
+                id=s_id,
+                file=str(s.get("file", f"thermo_hygro_{s_id}.csv")).strip(),
+                zip_glob=str(s.get("zip_glob", f"thermo_hygro_{s_id}*.zip")).strip(),
+                label=str(s.get("label", f"Sensor {s_id.upper()}")).strip(),
+            )
         )
-        for s in raw_sensors
-        if isinstance(s, dict) and str(s.get("id", "")).strip()
-    )
+    sensors = tuple(sensors_list)
     cal_t = wx_raw.get("calibration_temp_offset_f")
     cal_rh = wx_raw.get("calibration_rh_offset_pct")
     wx_base = _coerce_simple_section(
@@ -397,8 +495,10 @@ def load_config(
     )
     weather_cfg = WeatherConfig(**{**{f.name: getattr(wx_base, f.name) for f in fields(WeatherConfig)}, "sensors": sensors})
 
-    bio_raw = dict(merged["biometrics"])
-    lr_raw = bio_raw.pop("libreview", {}) or {}
+    bio_raw = dict(_validate_known_keys(BiometricsConfig, merged["biometrics"], "biometrics"))
+    lr_raw = bio_raw.pop("libreview", {})
+    if lr_raw is None:
+        lr_raw = {}
     lr_cfg = _coerce_simple_section(LibreViewConfig, lr_raw, "biometrics.libreview")
     for spec in lr_cfg.timezone_windows:
         parse_tz_window_spec(spec)
@@ -407,7 +507,7 @@ def load_config(
         **{**{f.name: getattr(bio_base, f.name) for f in fields(BiometricsConfig)}, "libreview": lr_cfg}
     )
 
-    pg_raw = dict(merged["photo_gpx"])
+    pg_raw = dict(_validate_known_keys(PhotoGpxConfig, merged["photo_gpx"], "photo_gpx"))
     base_for_pg = trip_root if trip_root is not None else repo_root
     pg_out_raw = Path(str(pg_raw.get("output_dir", "gpx"))).expanduser()
     pg_cache_raw = Path(str(pg_raw.get("cache_dir", ".cache/ors"))).expanduser()
@@ -423,27 +523,33 @@ def load_config(
         "photo_gpx",
     )
 
-    su_raw = dict(merged["story_units"])
+    su_raw = dict(_validate_known_keys(StoryUnitsConfig, merged["story_units"], "story_units"))
     man_splits = _coerce_manual_splits(su_raw.pop("manual_splits", None))
     su_base = _coerce_simple_section(StoryUnitsConfig, {**su_raw, "manual_splits": {}}, "story_units")
     su_cfg = StoryUnitsConfig(
         **{**{f.name: getattr(su_base, f.name) for f in fields(StoryUnitsConfig)}, "manual_splits": man_splits}
     )
 
-    mp_raw = dict(merged["maps"])
+    mp_raw = dict(_validate_known_keys(MapsConfig, merged["maps"], "maps"))
     tc_raw = Path(str(mp_raw.get("tile_cache_dir", ".cache/tiles"))).expanduser()
     mp_raw["tile_cache_dir"] = tc_raw if tc_raw.is_absolute() else (repo_root / tc_raw)
+    if mp_raw.get("basemap") is not None:
+        mp_raw["basemap"] = normalize_static_basemap(str(mp_raw["basemap"]))
     maps_cfg = _coerce_simple_section(MapsConfig, mp_raw, "maps")
 
-    xl_raw = dict(merged["excel_upload"])
-    xl_cfg = ExcelUploadConfig(
-        output_filename=str(xl_raw.get("output_filename", "gpx_tracks.xlsx")),
-        drive_sheet_title=str(xl_raw.get("drive_sheet_title", "cairn-log GPX Tracks")),
-        drive_folder_id=str(xl_raw["drive_folder_id"]).strip() if xl_raw.get("drive_folder_id") else None,
-        include_waypoints_sheet=bool(xl_raw.get("include_waypoints_sheet", True)),
+    xl_raw = dict(_validate_known_keys(ExcelUploadConfig, merged["excel_upload"], "excel_upload"))
+    xl_cfg = _coerce_simple_section(
+        ExcelUploadConfig,
+        {
+            **xl_raw,
+            "drive_folder_id": str(xl_raw["drive_folder_id"]).strip() if xl_raw.get("drive_folder_id") else None,
+        },
+        "excel_upload",
     )
 
-    jr_raw = dict(merged["journal"])
+    jr_raw = dict(_validate_known_keys(JournalConfig, merged["journal"], "journal"))
+    if jr_raw.get("default_basemap") is not None:
+        jr_raw["default_basemap"] = normalize_journal_basemap(str(jr_raw["default_basemap"]))
     jr_base = _coerce_simple_section(
         JournalConfig,
         {

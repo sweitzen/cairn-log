@@ -17,8 +17,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from cairn_log import USER_AGENT
-from cairn_log.domain.geo import mercator_to_lonlat
+from cairn_log.domain.constants import USER_AGENT
+from cairn_log.domain.geo import coords_in_us_3dep_bounds, mercator_to_lonlat
 
 GNIS_QUERY_URL = (
     "https://carto.nationalmap.gov/arcgis/rest/services/geonames/MapServer/0/query"
@@ -52,7 +52,7 @@ def fetch_gnis_features(
     xmin, xmax, ymin, ymax = bounds
     lon0, lat0 = mercator_to_lonlat(xmin, ymin)
     lon1, lat1 = mercator_to_lonlat(xmax, ymax)
-    if not (17.0 <= lat0 <= 72.0 and -179.5 <= lon0 <= -64.0):
+    if not coords_in_us_3dep_bounds([(lat0, lon0), (lat1, lon1)]):
         return []
 
     key = f"gnis_v1|{lon0:.4f},{lat0:.4f},{lon1:.4f},{lat1:.4f}"

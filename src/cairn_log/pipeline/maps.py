@@ -16,17 +16,14 @@ from pathlib import Path
 from typing import Any
 
 from cairn_log.config import CairnConfig, save_resolved_config
-from cairn_log.core.descriptions import (
-    StoryUnitDescription,
-    discover_description_files,
-    parse_description_file,
-)
+from cairn_log.core.descriptions import StoryUnitDescription, load_descriptions_map
 from cairn_log.core.gpx_io import load_optional_waypoints
 from cairn_log.core.trip_plan import (
     build_trip_plan,
     select_target_days,
-    sync_day_units_from_output_folders,
+    sync_day_plan_with_output,
 )
+from cairn_log.domain.constants import normalize_static_basemap
 from cairn_log.renderers.annotated_gpx import (
     archive_source_gpx,
     build_gpx_objects_for_day,
@@ -46,7 +43,11 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--all", action="store_true", help="Render maps for all discovered trip days.")
     parser.add_argument("--unit", nargs="+", default=None, help="Render only specific Story Unit IDs (e.g. Day01_02).")
     parser.add_argument("--out-dir", type=Path, default=None, help="Override base output directory.")
-    parser.add_argument("--basemap", default=None, help="Basemap preset override (usgs_imagery_topo, usgs_topo, esri_hybrid, opentopo, offline_grid).")
+    parser.add_argument(
+        "--basemap",
+        default=None,
+        help="Basemap preset override (usgs_imagery_topo, usgs_topo, esri_hybrid, opentopomap/opentopo, offline_grid).",
+    )
     parser.add_argument(
         "--contour-mode",
         choices=("auto", "index", "full", "off"),
@@ -107,7 +108,7 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
 
     mp_updates: dict[str, Any] = {}
     if args.basemap is not None:
-        mp_updates["basemap"] = str(args.basemap)
+        mp_updates["basemap"] = normalize_static_basemap(str(args.basemap))
     if args.contour_mode is not None:
         mp_updates["contour_mode"] = str(args.contour_mode)
     if args.overview is not None:
@@ -135,17 +136,14 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
         return 0
 
     targets = select_target_days(day_plans, args.day, bool(args.all), active_cfg)
-    waypoints = load_optional_waypoints(active_cfg.paths.waypoints_csv)
+    shared_waypoints = load_optional_waypoints(active_cfg.paths.waypoints_csv)
     preset = resolve_basemap_preset(active_cfg.maps.basemap)
 
-    desc_by_unit: dict[str, StoryUnitDescription] = {}
-    if active_cfg.maps.use_descriptions:
-        for md in discover_description_files(active_cfg.paths.descriptions_dir):
-            try:
-                parsed = parse_description_file(md)
-                desc_by_unit[parsed.unit.lower()] = parsed
-            except (OSError, ValueError):
-                continue
+    desc_by_unit: dict[str, StoryUnitDescription] = (
+        load_descriptions_map(active_cfg.paths.descriptions_dir)
+        if active_cfg.maps.use_descriptions
+        else {}
+    )
 
     want_units = {u.strip().lower() for u in args.unit} if args.unit else None
     all_gpx_tracks: list[Any] = []
@@ -153,14 +151,12 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     rendered_cards = 0
 
     for dp in targets:
+        if active_cfg.maps.sync_units_from_output:
+            dp, _, _ = sync_day_plan_with_output(dp, shared_waypoints, active_cfg)
         date_str = dp["date_str"]
         day_num = dp["day_num"]
         units = dp["units"]
-        if active_cfg.maps.sync_units_from_output:
-            synced, found_disk, _ = sync_day_units_from_output_folders(dp, waypoints, active_cfg)
-            if found_disk and synced:
-                units = synced
-                dp = {**dp, "units": units}
+        day_waypoints = shared_waypoints + list(dp["gpx"].get("waypoints") or [])
 
         prepared = [
             prepare_unit_for_mapping(u, date_str, desc_by_unit.get(u["unit_id"].lower()), active_cfg)
@@ -185,7 +181,7 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
 
         if active_cfg.maps.include_day_overview and want_units is None:
             ov_out = maps_dir / f"Day{day_num:02d}_overview_map.jpg"
-            render_day_overview_map(dp, prepared, waypoints, preset, ov_out, active_cfg, offline=bool(args.offline))
+            render_day_overview_map(dp, prepared, day_waypoints, preset, ov_out, active_cfg, offline=bool(args.offline))
             rendered_cards += 1
             print(f"  [Day {day_num:02d}] Rendered {ov_out.name}")
 
@@ -193,9 +189,11 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
             uid = prep_u["unit_id"]
             if want_units is not None and uid.lower() not in want_units:
                 continue
+            if prep_u["kept_count"] == 0:
+                continue
             u_out = maps_dir / f"{uid}_map.jpg"
             n_clusters, n_wedges = render_unit_map(
-                dp, prep_u, waypoints, preset, u_out, active_cfg, offline=bool(args.offline)
+                dp, prep_u, day_waypoints, preset, u_out, active_cfg, offline=bool(args.offline)
             )
             rendered_cards += 1
             print(f"  [{uid}] Rendered {u_out.name} ({n_clusters} pin cluster(s), {n_wedges} FOV wedge(s))")

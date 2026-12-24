@@ -2,12 +2,12 @@
 cairn-log :: Matplotlib Dark-Slate Telemetry Chart Renderers (`charts.py`)
 ==========================================================================
 
-Renders multi-panel dark-canyon-slate PNG diagnostic figures for:
-  - ``weather_chart.png`` (temperature, dew point, RH, and VPD)
-  - ``biometrics_chart.png`` (hourly steps, heart rate, and optional CGM glucose)
-  - ``energy_chart.png`` (hourly metabolic burn vs. intake, cumulative balance,
+Renders multi-panel dark-canyon-slate PNG diagnostic figures under ``output/``:
+  - ``_weather_chart.png`` (temperature, dew point, RH, and VPD)
+  - ``_biometrics_chart.png`` (hourly steps, heart rate, and optional CGM glucose)
+  - ``_energy_chart.png`` (hourly metabolic burn vs. intake, cumulative balance,
     and stacked base/food/trash/water pack weight decay)
-  - ``_scenarios/energy_compare.png`` & ``_scenarios/energy_sweep_<param>.png``
+  - ``_energy_scenarios_chart.png`` & ``_energy_sweep_<param>.png``
 """
 
 from __future__ import annotations

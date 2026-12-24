@@ -6,9 +6,10 @@
 
 1. **Built-in Frozen Schema (`src/cairn_log/config/schema.py`):** Single-source dataclass defaults (`DEFAULT_CONFIG`), guaranteed by `tests/test_architecture.py` to match the checked-in root `config.yml`.
 2. **Project Config (`config.yml`, git-tracked):** Repository-wide generic defaults (`UTC`, generic sensor IDs `a` and `b`, generic `garmin_watch` and `health_connect` priorities, zero personal hardware IDs or workstation paths).
-3. **User / Workstation Config (`shared/user.yml`, gitignored) or Portable Lockfile (`trips/<slug>/trip.lock.yml`):** Machine-specific paths (`paths.exiftool_path`, credential locations) and personal home timezone defaults. When opening a standalone archived trip on another machine where `shared/user.yml` is absent, `load_config` loads `trips/<slug>/trip.lock.yml` as Tier 2 automatically.
-4. **Trip Config (`trips/<slug>/trip.yml`, gitignored):** Trip-specific timezone, basemap presets, manual story-unit split anchors, and privacy flags.
-5. **CLI Flags:** Explicit command-line arguments (`--day`, `--basemap`, `--weather/--no-weather`, etc.).
+3. **User / Workstation Config (`shared/user.yml`, gitignored):** Machine-specific paths (`paths.exiftool_path`, credential locations) and personal home timezone defaults.
+4. **Portable Trip Lockfile (`trips/<slug>/trip.lock.yml`, when archived):** Host-path-free portable snapshot written by `cairn archive`. Overrides workstation `shared/user.yml` defaults (preserving archived `trip.timezone`, sensors, and basemaps across machines) while keeping host-local `paths` from `shared/user.yml`.
+5. **Trip Config (`trips/<slug>/trip.yml`, gitignored):** Trip-specific timezone, basemap presets, manual story-unit split anchors, and privacy flags.
+6. **CLI Flags:** Explicit command-line arguments (`--day`, `--basemap`, `--weather/--no-weather`, etc.).
 
 Every pipeline run writes an epistemic build receipt to disposable `trips/<slug>/output/_resolved_config.yml`. Running `cairn archive` writes a portable, workstation-path-free `trips/<slug>/trip.lock.yml` alongside `weather/weather_samples.csv`, `biometrics/biometrics_*.csv`, and `energy/resolved_energy.yml`.
 
@@ -38,7 +39,7 @@ Every pipeline run writes an epistemic build receipt to disposable `trips/<slug>
 Checked-in templates for every gitignored configuration file are maintained in `examples/`:
 
 - **`shared/user.yml` (`examples/user.example.yml`):** Partial `config.yml` overlay for workstation tool paths and personal home timezone defaults.
-- **`shared/athlete_profile.yml` (`examples/athlete_profile.example.yml`):** `body_weight_lb`, `height_in`, `age`, `sex` (`male`/`female`), `resting_hr`, and `max_hr` used by Mifflin-St Jeor BMR, Looney LCDA active expenditure, and Keytel heart-rate energy.
+- **`shared/athlete_profile.yml` (`examples/athlete_profile.example.yml`):** `body_weight_lb`, `height_in`, `age`, `sex` (`male`/`female`), and optional `rmr_kcal_day` and `vo2_max` used by Mifflin-St Jeor BMR, Looney LCDA active expenditure, and Keytel heart-rate energy.
 - **`shared/food_catalog.yml` (`examples/food_catalog.example.yml`):** `items` mapping of ration keys (`kcal`, `gross_g`, `net_g`, `carbs_g`, `fat_g`, `protein_g`).
 - **`shared/timezone_windows.yml` (`examples/timezone_windows.example.yml`):** `timezone_windows` list (`start`, `end`, `timezone`, optional `fallback_offset_hours` and `note`) translating naive-local sensor CSVs (such as LibreView CGM) to exact UTC epoch milliseconds.
 - **`trips/<slug>/trip.yml` (`examples/trip.example.yml`):** Partial `config.yml` overlay scoped to a single expedition.

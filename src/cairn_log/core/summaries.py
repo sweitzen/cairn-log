@@ -17,9 +17,12 @@ from cairn_log.domain.constants import (
     DAY_ID_RE,
     DEFAULT_INSTAGRAM_MAX_CHARS,
     DEFAULT_IPTC_MAX_BYTES,
-    SECTION_HEADING_RE,
 )
-from cairn_log.domain.yaml_io import split_frontmatter
+from cairn_log.domain.yaml_io import (
+    parse_frontmatter_tags,
+    split_frontmatter,
+    split_markdown_sections,
+)
 
 DAY_SUMMARY_FILENAME_RE = re.compile(r"^Day(\d+)_summary\.md$", re.IGNORECASE)
 
@@ -60,19 +63,9 @@ class DaySummary:
         return f"Day{self.day_num:02d}_overview_map.jpg"
 
 
-def _split_sections(body: str) -> dict[str, str]:
-    """Extract ``## Heading`` blocks into stripped strings keyed by lowercase heading."""
-    blocks: dict[str, list[str]] = {}
-    cur = "_preamble"
-    blocks[cur] = []
-    for line in body.splitlines():
-        m = SECTION_HEADING_RE.match(line)
-        if m:
-            cur = m.group(1).strip().lower()
-            blocks.setdefault(cur, [])
-        else:
-            blocks[cur].append(line)
-    return {k: "\n".join(v).strip() for k, v in blocks.items()}
+def _stripped_sections(body: str) -> dict[str, str]:
+    """Join ``split_markdown_sections(body)`` line lists into stripped block strings."""
+    return {key: "\n".join(lines).strip() for key, lines in split_markdown_sections(body).items()}
 
 
 def find_trip_summary_file(descriptions_dir: Path) -> Path | None:
@@ -99,9 +92,8 @@ def parse_trip_summary_file(path: Path | None) -> TripSummary | None:
     if path is None or not path.is_file():
         return None
     fm, body = split_frontmatter(path.read_text(encoding="utf-8-sig"))
-    secs = _split_sections(body)
-    raw_tags = fm.get("tags") or []
-    tags = [str(t).strip() for t in raw_tags if str(t).strip()] if isinstance(raw_tags, list) else []
+    secs = _stripped_sections(body)
+    tags = parse_frontmatter_tags(fm)
     days_val = int(fm["days"]) if fm.get("days") is not None else None
     return TripSummary(
         path=path,
@@ -125,10 +117,9 @@ def parse_day_summary_file(path: Path) -> DaySummary:
     if not m:
         raise ValueError(f"Invalid day identifier {day_id!r} in {path}.")
     day_num = int(m.group(1))
-    secs = _split_sections(body)
+    secs = _stripped_sections(body)
     summary_text = secs.get("summary") or secs.get("story") or secs.get("_preamble", "")
-    raw_tags = fm.get("tags") or []
-    tags = [str(t).strip() for t in raw_tags if str(t).strip()] if isinstance(raw_tags, list) else []
+    tags = parse_frontmatter_tags(fm)
 
     return DaySummary(
         path=path,
@@ -142,6 +133,23 @@ def parse_day_summary_file(path: Path) -> DaySummary:
         tags=tags,
         summary=summary_text,
     )
+
+
+def load_day_summaries_map(
+    descriptions_dir: Path,
+    *,
+    strict: bool = False,
+) -> dict[int, DaySummary]:
+    """Load all ``DayXX_summary.md`` files under ``descriptions_dir`` keyed by ``day_num``."""
+    out: dict[int, DaySummary] = {}
+    for md in discover_day_summary_files(descriptions_dir):
+        try:
+            parsed = parse_day_summary_file(md)
+            out[parsed.day_num] = parsed
+        except (OSError, ValueError):
+            if strict:
+                raise
+    return out
 
 
 def validate_day_summary(

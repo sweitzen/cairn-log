@@ -2,9 +2,9 @@
 cairn-log :: Markdown Report, Manifest & Summary Bundle Renderers
 =================================================================
 
-Renders pure ``core/`` reports into structured Markdown documents:
-  - ``weather_log.md``, ``biometrics_log.md``, ``energy_log.md``
-  - ``_scenarios/energy_compare.md`` & ``_scenarios/energy_sweep_<param>.md``
+Renders pure ``core/`` reports into structured Markdown documents under ``output/``:
+  - ``_weather_log.md``, ``_biometrics_log.md``, ``_energy_log.md``
+  - ``_energy_scenarios.md`` & ``_energy_sweep_<param>.md``
   - ``<date>/_review/manifest.md`` (with Weather, Biometrics, Energy & Field Notes)
   - ``_bundles/trip_summary_input.md`` (narrative synthesis prompt bundle)
 """
@@ -34,7 +34,7 @@ from cairn_log.core.weather import TripWeatherReport, slice_unit_weather_metrics
 
 
 def format_weather_log_markdown(report: TripWeatherReport) -> str:
-    """Render ``output/weather_log.md`` from a ``TripWeatherReport``."""
+    """Render ``output/_weather_log.md`` from a ``TripWeatherReport``."""
     lines = [
         f"# Trip Weather & Microclimate Log — `{report.trip_slug or 'trip'}`",
         "",
@@ -86,6 +86,7 @@ def format_weather_log_markdown(report: TripWeatherReport) -> str:
             "| Night | Evening → Morning | Sensor Placement | Outside Low | Inside Low | Tent ΔT / ΔRH | Dew Spread |",
             "| --- | --- | --- | --- | --- | --- | --- |",
         ])
+        post_dawn_bullets: list[str] = []
         for n in report.nights:
             in_s = f"{n.inside_low_f:.1f}°F" if n.inside_low_f is not None else "—"
             ben_s = (
@@ -100,16 +101,18 @@ def format_weather_log_markdown(report: TripWeatherReport) -> str:
                 f"{n.min_dew_spread_f:.1f}°F{cond} |"
             )
             if n.post_dawn_low_f is not None and n.post_dawn_low_local is not None:
-                lines.append(
-                    f"\n- **Night {n.night_num:02d} Post-Dawn Chill:** Post-dawn shaded camp dropped to "
+                post_dawn_bullets.append(
+                    f"- **Night {n.night_num:02d} Post-Dawn Chill:** Post-dawn shaded camp dropped to "
                     f"**{n.post_dawn_low_f:.1f}°F** at `{n.post_dawn_low_local:%H:%M} {report.tz_label}`."
                 )
+        if post_dawn_bullets:
+            lines.extend(["", *post_dawn_bullets])
 
     return "\n".join(lines) + "\n"
 
 
 def format_biometrics_log_markdown(report: TripBiometricsReport) -> str:
-    """Render ``output/biometrics_log.md`` from a ``TripBiometricsReport``."""
+    """Render ``output/_biometrics_log.md`` from a ``TripBiometricsReport``."""
     srcs = ", ".join(f"`{s}`" for s in report.store.sources) or "`none`"
     lines = [
         f"# Trip Biometrics & Movement Log — `{report.trip_slug or 'trip'}`",
@@ -186,7 +189,7 @@ def format_biometrics_log_markdown(report: TripBiometricsReport) -> str:
 
 
 def format_energy_log_markdown(report: TripEnergyReport) -> str:
-    """Render ``output/energy_log.md`` from a ``TripEnergyReport``."""
+    """Render ``output/_energy_log.md`` from a ``TripEnergyReport``."""
     ath = report.athlete
     tef_lbl = f"included ({report.tef_fraction * 100:.0f}%)" if report.include_tef else "excluded"
     lines = [
@@ -309,7 +312,7 @@ def format_day_manifest_markdown(
     day_num = day_plan["day_num"]
     date_str = day_plan["date_str"]
     gpx = day_plan["gpx"]
-    tz_lbl = cfg.trip.tz_label
+    tz_lbl = cfg.trip.tz_label_for(date_str)
 
     lines = [
         f"# Day {day_num:02d} Review Manifest — {date_str} ({gpx['route_title']})",
@@ -477,6 +480,7 @@ def format_trip_summary_input_markdown(
     bio_rep: TripBiometricsReport | None = None,
     energy_rep: TripEnergyReport | None = None,
     notes_book: FieldNotesBook | None = None,
+    include_private_notes: bool = False,
 ) -> str:
     """Render compact ``output/_bundles/trip_summary_input.md`` synthesis bundle."""
     slug = cfg.trip_slug or "trip"
@@ -518,7 +522,7 @@ def format_trip_summary_input_markdown(
         )
 
     if notes_book is not None and notes_book.exists:
-        pub_trip = [n.text for n in notes_book.trip_notes if not n.is_private]
+        pub_trip = [n.text for n in notes_book.trip_notes if include_private_notes or not n.is_private]
         if pub_trip:
             lines.extend(["", "## Trip Field Notes"])
             for txt in pub_trip:
@@ -536,7 +540,9 @@ def format_trip_summary_input_markdown(
             f"`+{gpx['total_gain_ft']:,.0f} / -{gpx['total_loss_ft']:,.0f} ft`",
         ])
         if notes_book is not None and notes_book.exists:
-            res_fn = resolve_day_field_notes(notes_book, date_str, dp["units"], gpx, cfg.trip.tz, include_private=False)
+            res_fn = resolve_day_field_notes(
+                notes_book, date_str, dp["units"], gpx, cfg.trip.tz, include_private=include_private_notes
+            )
             for dn, _ in res_fn.day_general_notes:
                 lines.append(f"- **Note:** {dn.text}")
         for u in dp["units"]:

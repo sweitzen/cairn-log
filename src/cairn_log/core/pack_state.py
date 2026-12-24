@@ -20,8 +20,9 @@ from typing import Any
 
 from cairn_log.config import CairnConfig
 from cairn_log.domain.constants import (
-    OUTPUT_ENERGY_FALLBACK_FILENAME,
+    RESOLVED_ENERGY_FILENAME,
     RESOLVED_ENERGY_RELPATH,
+    TRIP_LOCK_FILENAME,
 )
 from cairn_log.domain.geo import G_PER_LB, KG_PER_LB, LB_PER_L_WATER
 from cairn_log.domain.time_windows import local_day_bounds_utc, parse_local_hhmm
@@ -220,14 +221,14 @@ def _parse_catalog_items(raw_items: dict[str, Any]) -> dict[str, FoodItemSpec]:
 
 
 def resolve_energy_snapshot_path(cfg: CairnConfig) -> Path | None:
-    """Locate durable ``trips/<slug>/energy/resolved_energy.yml`` (or fallback ``output/_resolved_energy.yml``)."""
+    """Locate durable ``resolved_energy.yml`` inside ``cfg.paths.energy_dir`` (or ``trip_root/energy/``)."""
+    primary = cfg.paths.energy_dir / RESOLVED_ENERGY_FILENAME
+    if primary.is_file():
+        return primary
     if cfg.trip_root is not None:
-        primary = cfg.trip_root / RESOLVED_ENERGY_RELPATH
-        if primary.is_file():
-            return primary
-    fallback = cfg.paths.output_dir / OUTPUT_ENERGY_FALLBACK_FILENAME
-    if fallback.is_file():
-        return fallback
+        fallback = cfg.trip_root / RESOLVED_ENERGY_RELPATH
+        if fallback.is_file():
+            return fallback
     return None
 
 
@@ -237,9 +238,16 @@ def load_fuel_log_model(
     fuel_log_override: dict[str, Any] | None = None,
     fuel_log_path: Path | None = None,
 ) -> FuelLogModel | None:
-    """Load and layer shared athlete/catalog YAML with per-trip ``fuel_log.yml``."""
+    """Load and layer shared athlete/catalog YAML (or locked NAS snapshot) with per-trip ``fuel_log.yml``."""
     target_path = fuel_log_path or cfg.paths.fuel_log
     snap_path = resolve_energy_snapshot_path(cfg)
+    snap_raw: dict[str, Any] | None = None
+    if snap_path is not None:
+        loaded_snap = load_yaml_file(snap_path)
+        if isinstance(loaded_snap, dict):
+            snap_raw = loaded_snap
+
+    is_locked_archive = cfg.trip_root is not None and (cfg.trip_root / TRIP_LOCK_FILENAME).is_file()
 
     if fuel_log_override is not None:
         raw_fuel = fuel_log_override
@@ -249,42 +257,35 @@ def load_fuel_log_model(
         if not isinstance(loaded, dict):
             return None
         raw_fuel = loaded
-        scope = "fuel_log"
-    elif snap_path is not None:
-        loaded = load_yaml_file(snap_path)
-        if not isinstance(loaded, dict) or not isinstance(loaded.get("fuel_log"), dict):
-            return None
-        raw_fuel = loaded["fuel_log"]
-        target_path = snap_path
+        scope = "snapshot" if (is_locked_archive and snap_raw is not None) else "fuel_log"
+    elif snap_raw is not None and isinstance(snap_raw.get("fuel_log"), dict):
+        raw_fuel = snap_raw["fuel_log"]
+        target_path = snap_path if snap_path is not None else target_path
         scope = "snapshot"
     else:
         return None
 
-    # Resolve athlete profile: shared/athlete_profile.yml -> snapshot fallback -> fuel_log.athlete
+    prefer_snapshot = is_locked_archive or (scope == "snapshot")
+
     ath_dict: dict[str, Any] = {}
-    if cfg.paths.shared_athlete_profile.is_file():
+    if snap_raw is not None and isinstance(snap_raw.get("athlete"), dict):
+        ath_dict.update(snap_raw["athlete"])
+    if (not prefer_snapshot or not ath_dict) and cfg.paths.shared_athlete_profile.is_file():
         raw_ath = load_yaml_file(cfg.paths.shared_athlete_profile)
         if isinstance(raw_ath, dict):
             ath_dict.update(raw_ath)
-    elif snap_path is not None:
-        snap_raw = load_yaml_file(snap_path)
-        if isinstance(snap_raw, dict) and isinstance(snap_raw.get("athlete"), dict):
-            ath_dict.update(snap_raw["athlete"])
     if isinstance(raw_fuel.get("athlete"), dict):
         ath_dict.update(raw_fuel["athlete"])
     athlete = _parse_athlete_dict(ath_dict)
 
-    # Resolve food catalog: shared/food_catalog.yml -> snapshot fallback -> fuel_log.food_catalog / items
     catalog: dict[str, FoodItemSpec] = {}
-    if cfg.paths.shared_food_catalog.is_file():
+    if snap_raw is not None and isinstance(snap_raw.get("food_catalog"), dict):
+        catalog.update(_parse_catalog_items(snap_raw["food_catalog"]))
+    if (not prefer_snapshot or not catalog) and cfg.paths.shared_food_catalog.is_file():
         raw_cat = load_yaml_file(cfg.paths.shared_food_catalog)
         if isinstance(raw_cat, dict):
             items_block = raw_cat.get("items") if isinstance(raw_cat.get("items"), dict) else raw_cat
             catalog.update(_parse_catalog_items(items_block))
-    elif snap_path is not None:
-        snap_raw = load_yaml_file(snap_path)
-        if isinstance(snap_raw, dict) and isinstance(snap_raw.get("food_catalog"), dict):
-            catalog.update(_parse_catalog_items(snap_raw["food_catalog"]))
     for local_key in ("food_catalog", "items"):
         if isinstance(raw_fuel.get(local_key), dict):
             sub = raw_fuel[local_key]

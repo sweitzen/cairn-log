@@ -12,31 +12,27 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 from pathlib import Path
-import re
 import shutil
 from typing import Any
 
 from cairn_log.config import CairnConfig, save_resolved_config
 from cairn_log.core.descriptions import (
-    StoryUnitDescription,
-    discover_description_files,
-    parse_description_file,
+    load_descriptions_map,
     validate_unit_description,
 )
 from cairn_log.core.summaries import (
     DaySummary,
-    discover_day_summary_files,
-    parse_day_summary_file,
+    load_day_summaries_map,
     validate_day_summary,
 )
+from cairn_log.core.trip_plan import select_date_strings
+from cairn_log.domain.constants import ISO_DATE_DIR_RE, UNIT_FOLDER_RE
 from cairn_log.services.exiftool import (
     build_exiftool_record,
     resolve_exiftool_binary,
     run_exiftool_batch,
     verify_exiftool_readback,
 )
-
-DAY_NUM_RE = re.compile(r"^day(\d+)$", re.IGNORECASE)
 
 
 def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
@@ -81,23 +77,6 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--dry-run", action="store_true", help="Build ExifTool JSON payload and report counts without modifying files.")
 
 
-def _matches_day_filter(date_str: str, unit_id: str, day_args: list[str] | None) -> bool:
-    """Return ``True`` when ``(date_str, unit_id)`` matches ``--day`` tokens."""
-    if not day_args:
-        return True
-    u_day_num = int(unit_id[3:5]) if len(unit_id) >= 5 and unit_id[:3].lower() == "day" and unit_id[3:5].isdigit() else -1
-    for raw in day_args:
-        tok = str(raw).strip()
-        if tok == date_str:
-            return True
-        m_day = DAY_NUM_RE.match(tok)
-        if m_day and int(m_day.group(1)) == u_day_num:
-            return True
-        if tok.isdigit() and int(tok) == u_day_num:
-            return True
-    return False
-
-
 def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Execute ``cairn tag`` validation and ExifTool batch metadata writing."""
     active_cfg = cfg
@@ -109,6 +88,19 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     if path_updates:
         active_cfg = replace(active_cfg, paths=replace(active_cfg.paths, **path_updates))
 
+    out_root = active_cfg.paths.output_dir
+    if not out_root.is_dir():
+        print(f"Output directory does not exist: {out_root} (run 'cairn units' first).")
+        return 0
+
+    date_dirs = sorted(p for p in out_root.iterdir() if p.is_dir() and ISO_DATE_DIR_RE.match(p.name))
+    if not date_dirs:
+        print(f"No dated output folders found in {out_root} (run 'cairn units' first).")
+        return 0
+
+    all_dates = [p.name for p in date_dirs]
+    target_dates = set(select_date_strings(all_dates, args.day, bool(args.all), active_cfg))
+
     tg = active_cfg.tagging
     write_title = tg.write_title if args.write_title is None else bool(args.write_title)
     write_tags = tg.write_tags if args.write_tags is None else bool(args.write_tags)
@@ -116,38 +108,24 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     verify_after = tg.verify_after_write if args.verify is None else bool(args.verify)
     copy_rev = active_cfg.story_units.copy_descriptions_to_review if args.copy_review is None else bool(args.copy_review)
 
-    desc_by_unit: dict[str, StoryUnitDescription] = {}
-    for md in discover_description_files(active_cfg.paths.descriptions_dir):
-        parsed = parse_description_file(md)
-        desc_by_unit[parsed.unit.lower()] = parsed
-
-    day_sums: dict[int, DaySummary] = {}
-    for smd in discover_day_summary_files(active_cfg.paths.descriptions_dir):
-        dsum = parse_day_summary_file(smd)
-        s_errs, s_warns = validate_day_summary(dsum, iptc_max_bytes=tg.iptc_max_bytes, instagram_max_chars=tg.instagram_max_chars)
-        for msg in (*s_errs, *s_warns):
-            print(f"  [WARN] {smd.name}: {msg}")
-        day_sums[dsum.day_num] = dsum
-
-    out_root = active_cfg.paths.output_dir
-    if not out_root.is_dir():
-        print(f"Output directory does not exist: {out_root} (run 'cairn units' first).")
-        return 0
+    desc_by_unit = load_descriptions_map(active_cfg.paths.descriptions_dir, strict=True)
+    day_sums: dict[int, DaySummary] = load_day_summaries_map(active_cfg.paths.descriptions_dir, strict=True)
 
     want_units = {u.strip().lower() for u in args.unit} if args.unit else None
     records: list[dict[str, Any]] = []
+    errors: list[str] = []
     warnings: list[str] = []
 
-    for date_dir in sorted(p for p in out_root.iterdir() if p.is_dir() and len(p.name) == 10 and p.name[4] == "-"):
+    for date_dir in date_dirs:
         date_str = date_dir.name
+        if date_str not in target_dates:
+            continue
         maps_dir = date_dir / active_cfg.maps.output_subdir
         tagged_day_nums: set[int] = set()
 
-        for unit_dir in sorted(p for p in date_dir.iterdir() if p.is_dir() and p.name.lower().startswith("day")):
+        for unit_dir in sorted(p for p in date_dir.iterdir() if p.is_dir() and UNIT_FOLDER_RE.match(p.name)):
             uid = unit_dir.name
             if want_units is not None and uid.lower() not in want_units:
-                continue
-            if not args.all and not _matches_day_filter(date_str, uid, args.day):
                 continue
 
             desc = desc_by_unit.get(uid.lower())
@@ -166,10 +144,10 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
                 iptc_max_bytes=tg.iptc_max_bytes,
                 instagram_max_chars=tg.instagram_max_chars,
             )
-            for issue in (*u_errs, *u_warns):
-                warnings.append(f"{uid}: {issue}")
+            errors.extend(u_errs)
+            warnings.extend(u_warns)
 
-            if copy_rev and desc.path and desc.path.is_file() and not (args.dry_run or args.validate_only):
+            if copy_rev and desc.path and desc.path.is_file() and not (args.dry_run or args.validate_only or u_errs):
                 rev_dir = date_dir / "_review"
                 rev_dir.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(desc.path, rev_dir / desc.path.name)
@@ -202,14 +180,24 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
                     )
                 )
 
-            if len(uid) >= 5 and uid[3:5].isdigit():
-                tagged_day_nums.add(int(uid[3:5]))
+            m_unit = UNIT_FOLDER_RE.match(uid)
+            if m_unit:
+                tagged_day_nums.add(int(m_unit.group(1)))
 
         if tag_overview and want_units is None:
             for d_num in sorted(tagged_day_nums):
-                ov_map = maps_dir / f"Day{d_num:02d}_overview_map.jpg"
                 dsum = day_sums.get(d_num)
-                if ov_map.is_file() and dsum is not None and dsum.summary:
+                if dsum is None:
+                    continue
+                s_errs, s_warns = validate_day_summary(
+                    dsum,
+                    iptc_max_bytes=tg.iptc_max_bytes,
+                    instagram_max_chars=tg.instagram_max_chars,
+                )
+                errors.extend(s_errs)
+                warnings.extend(s_warns)
+                ov_map = maps_dir / f"Day{d_num:02d}_overview_map.jpg"
+                if ov_map.is_file() and dsum.summary:
                     records.append(
                         build_exiftool_record(
                             ov_map,
@@ -223,10 +211,16 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
 
     for w in warnings:
         print(f"  [WARN] {w}")
+    for e in errors:
+        print(f"  [ERROR] {e}")
 
     if args.validate_only:
-        print(f"Validated {len(records)} taggable file target(s) ({len(warnings)} warning(s)).")
-        return 0
+        print(f"Validated {len(records)} taggable file target(s) ({len(errors)} error(s), {len(warnings)} warning(s)).")
+        return 1 if errors else 0
+
+    if errors:
+        print(f"Aborting ExifTool tagging due to {len(errors)} validation error(s).")
+        return 1
 
     if args.dry_run:
         print(f"[DRY RUN] Would tag {len(records)} file(s) via ExifTool ({len(warnings)} warning(s)).")

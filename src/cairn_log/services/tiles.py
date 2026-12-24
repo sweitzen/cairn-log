@@ -20,8 +20,8 @@ import urllib.request
 
 from PIL import Image, ImageFilter
 
-from cairn_log import USER_AGENT
-from cairn_log.domain.geo import MERCATOR_R_M, mercator_to_lonlat
+from cairn_log.domain.constants import USER_AGENT, normalize_static_basemap
+from cairn_log.domain.geo import MERCATOR_R_M, coords_in_us_3dep_bounds, mercator_to_lonlat
 
 TILE_PX = 256
 HALF_CIRCUMFERENCE_M = math.pi * MERCATOR_R_M
@@ -114,6 +114,13 @@ BASEMAP_PRESETS: dict[str, BasemapPreset] = {
             ),
         ),
     ),
+    "offline_grid": BasemapPreset(
+        name="offline_grid",
+        label="Offline Coordinate Grid",
+        attribution="Offline Coordinate Graticule (WGS84)",
+        supports_usgs_contours=False,
+        layers=(),
+    ),
 }
 
 USGS_RASTER_CONTOUR_LAYER = TileLayerDef(
@@ -186,8 +193,8 @@ def export_journal_basemaps_dict() -> dict[str, dict[str, Any]]:
 
 
 def resolve_basemap_preset(name: str) -> BasemapPreset:
-    """Look up a ``BasemapPreset`` by case-insensitive key."""
-    key = (name or "usgs_imagery_topo").strip().lower()
+    """Look up a ``BasemapPreset`` by canonical key or normalized alias (e.g. ``'opentopo'``, ``'offline_grid'``)."""
+    key = normalize_static_basemap(name or "usgs_imagery_topo").lower()
     if key not in BASEMAP_PRESETS:
         avail = ", ".join(sorted(BASEMAP_PRESETS.keys()))
         raise ValueError(f"Unknown basemap preset {name!r}. Available presets: {avail}.")
@@ -364,12 +371,14 @@ def fetch_basemap_image(
 ) -> tuple[Image.Image, bool]:
     """Composite all tile layers of ``preset`` over ``bounds`` into an RGB Pillow image."""
     canvas = Image.new("RGBA", (width_px, height_px), (26, 32, 44, 255))
+    if not preset.layers:
+        return canvas.convert("RGB"), False
     total_loaded = 0
 
     layers_to_draw = list(preset.layers)
     xmin, xmax, ymin, ymax = bounds
     lon_c, lat_c = mercator_to_lonlat(0.5 * (xmin + xmax), 0.5 * (ymin + ymax))
-    in_us = 17.0 <= lat_c <= 72.0 and -179.5 <= lon_c <= -64.0
+    in_us = coords_in_us_3dep_bounds([(lat_c, lon_c)])
     want_raster_contours = (
         not skip_raster_contours
         and preset.supports_usgs_contours

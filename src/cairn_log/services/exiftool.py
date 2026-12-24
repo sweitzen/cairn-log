@@ -17,7 +17,9 @@ import subprocess
 import tempfile
 from typing import Any
 
-VIDEO_EXTS: frozenset[str] = frozenset({".mp4", ".mov", ".m4v"})
+from cairn_log.domain.constants import DEFAULT_VIDEO_EXTS
+
+VIDEO_EXTS: frozenset[str] = frozenset(DEFAULT_VIDEO_EXTS)
 JPEG_EXTS: frozenset[str] = frozenset({".jpg", ".jpeg"})
 TIFF_EXTS: frozenset[str] = frozenset({".tif", ".tiff"})
 
@@ -196,4 +198,30 @@ def verify_exiftool_readback(exiftool_bin: Path, records: list[dict[str, Any]]) 
         got_title = got.get("Title") or got.get("XMP-dc:Title") or got.get("ObjectName")
         if want_title and got_title != want_title:
             errors.append(f"Title mismatch on {Path(key).name}: expected {want_title!r}, got {got_title!r}.")
+        want_tags = rec.get("XMP-dc:Subject")
+        if want_tags:
+            raw_got_tags = (
+                got.get("Subject")
+                if got.get("Subject") is not None
+                else (got.get("XMP-dc:Subject") if got.get("XMP-dc:Subject") is not None else got.get("Keywords"))
+            )
+            got_tags = _normalize_readback_tags(raw_got_tags)
+            if set(got_tags) != {str(t).strip() for t in want_tags if str(t).strip()}:
+                errors.append(
+                    f"Subject/tag mismatch on {Path(key).name}: expected {list(want_tags)!r}, got {got_tags!r}."
+                )
     return errors
+
+
+def _normalize_readback_tags(raw_val: Any) -> list[str]:
+    """Normalize an ExifTool JSON ``Subject`` / ``Keywords`` scalar or list into clean tag strings."""
+    if raw_val is None:
+        return []
+    if isinstance(raw_val, (list, tuple)):
+        return [str(item).strip() for item in raw_val if str(item).strip()]
+    text = str(raw_val).strip()
+    if not text:
+        return []
+    if "," in text:
+        return [part.strip() for part in text.split(",") if part.strip()]
+    return [text]

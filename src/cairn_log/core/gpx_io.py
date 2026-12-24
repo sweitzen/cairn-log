@@ -32,7 +32,7 @@ ACRONYM_TOKENS: frozenset[str] = frozenset({
     "SSE", "SSW", "ENE", "ESE", "WNW", "WSW", "II", "III", "IV",
 })
 LOWERCASE_CONNECTORS: frozenset[str] = frozenset({"to", "via", "and", "of", "the", "at", "in", "on", "by"})
-PREFIX_STRIP_RE = re.compile(r"^(?:onx|fenix|garmin|photo)[-_]+", re.IGNORECASE)
+PREFIX_STRIP_RE = re.compile(r"^(?:onx|garmin|synth|photo)[-_]+", re.IGNORECASE)
 DATE_STRIP_RE = re.compile(r"^(?:20\d{2}[-_]?\d{2}[-_]?\d{2})[-_]*")
 MODE_SUFFIX_RE = re.compile(r"[-_]+(?:routed|breadcrumb)$", re.IGNORECASE)
 
@@ -62,19 +62,37 @@ def pretty_route_title(filename_or_title: str) -> str:
     return " ".join(words)
 
 
-def classify_gpx_source_tag(path: Path, gpx_obj: Any) -> str:
-    """Classify a GPX file into a canonical ``gpx.source_priority`` source tag."""
+def classify_gpx_source_tag(path: Path, gpx_obj: Any = None) -> str:
+    """Classify a GPX file (with optional parsed ``gpx_obj``) into a ``gpx.source_priority`` source tag."""
     low_name = path.name.lower()
-    creator = str(getattr(gpx_obj, "creator", "") or "").lower()
-    keywords = str(getattr(gpx_obj, "keywords", "") or "").lower()
-    desc = str(getattr(gpx_obj, "description", "") or "").lower()
+    creator = str(getattr(gpx_obj, "creator", "") or "").lower() if gpx_obj is not None else ""
+    keywords = str(getattr(gpx_obj, "keywords", "") or "").lower() if gpx_obj is not None else ""
+    desc = str(getattr(gpx_obj, "description", "") or "").lower() if gpx_obj is not None else ""
 
-    if low_name.startswith(("garmin-", "fenix-")) or "garmin" in creator or "fenix" in creator:
+    if gpx_obj is None and path.is_file() and not low_name.startswith(("garmin-", "onx-")):
+        try:
+            with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
+                head_xml = handle.read(1024).lower()
+            creator = head_xml
+            desc = head_xml
+        except OSError:
+            pass
+
+    if low_name.startswith("garmin-") or "garmin" in creator:
         return "garmin_watch"
     if low_name.startswith("onx-") or "onx" in creator:
         return "onx"
-    if low_name.startswith("photo-") or "photo-gpx" in keywords:
-        if "breadcrumb" in low_name or "mode=breadcrumb" in desc or "breadcrumb" in keywords:
+    if (
+        low_name.startswith(("photo-", "synth-"))
+        or "photo-gpx" in keywords
+        or "cairn-log gpx synthesizer" in creator
+    ):
+        if (
+            "breadcrumb" in low_name
+            or "breadcrumb" in creator
+            or "mode=breadcrumb" in desc
+            or "breadcrumb" in keywords
+        ):
             return "photo_breadcrumb"
         return "photo_routed"
     return "custom"
@@ -96,6 +114,34 @@ def format_gpx_provenance(gpx_dict: dict[str, Any]) -> str:
     return f"{primary} (multi-source spliced: {', '.join(parts)})"
 
 
+def ensure_kinematic_points(raw_pts: list[dict[str, Any]], cfg: CairnConfig) -> list[dict[str, Any]]:
+    """Ensure chronological trackpoints carry ``smooth_ele_ft``, ``step_dist_m``, ``step_dt_sec``, and ``speed_mph``."""
+    pts = [dict(p) for p in raw_pts]
+    if not pts:
+        return []
+    pts.sort(key=lambda p: float(p["ts"]))
+    half = max(1, cfg.telemetry.ele_smooth_window) // 2
+    raw_eles = [p.get("smooth_ele_ft", p.get("ele_ft")) for p in pts]
+    for idx, pt in enumerate(pts):
+        if pt.get("smooth_ele_ft") is None:
+            vals = [float(e) for e in raw_eles[max(0, idx - half) : min(len(pts), idx + half + 1)] if e is not None]
+            pt["smooth_ele_ft"] = (sum(vals) / len(vals)) if vals else None
+        if idx == 0:
+            pt.setdefault("step_dist_m", 0.0)
+            pt.setdefault("step_dt_sec", 0.0)
+            pt.setdefault("speed_mph", 0.0)
+        else:
+            prev = pts[idx - 1]
+            if "step_dist_m" not in pt:
+                pt["step_dist_m"] = haversine_m(prev["lat"], prev["lon"], pt["lat"], pt["lon"])
+            if "step_dt_sec" not in pt:
+                pt["step_dt_sec"] = max(0.0, float(pt["ts"]) - float(prev["ts"]))
+            if "speed_mph" not in pt:
+                dt_s = float(pt["step_dt_sec"])
+                pt["speed_mph"] = (m_to_mi(float(pt["step_dist_m"])) / (dt_s / 3600.0)) if dt_s > 0.0 else 0.0
+    return pts
+
+
 def _enrich_kinematics(
     raw_pts: list[dict[str, Any]],
     *,
@@ -108,23 +154,17 @@ def _enrich_kinematics(
 ) -> dict[str, Any]:
     """Compute smoothed elevations, 2D/3D distances, speeds, grades, and summary totals."""
     local_tz = cfg.trip.tz
-    smooth_win = max(1, cfg.telemetry.ele_smooth_window)
     moving_min_mph = cfg.telemetry.moving_speed_min_mph
 
     raw_pts.sort(key=lambda p: p["ts"])
-    deduped: list[dict[str, Any]] = []
+    deduped_in: list[dict[str, Any]] = []
     for pt in raw_pts:
-        if deduped and pt["ts"] <= deduped[-1]["ts"]:
+        if deduped_in and pt["ts"] <= deduped_in[-1]["ts"]:
             continue
-        deduped.append(pt)
+        deduped_in.append(pt)
 
-    raw_eles = [p.get("ele_ft") for p in deduped]
-    half = smooth_win // 2
-    for idx, pt in enumerate(deduped):
-        lo = max(0, idx - half)
-        hi = min(len(deduped), idx + half + 1)
-        win_vals = [e for e in raw_eles[lo:hi] if e is not None]
-        pt["smooth_ele_ft"] = (sum(win_vals) / len(win_vals)) if win_vals else pt.get("ele_ft")
+    deduped = ensure_kinematic_points(deduped_in, cfg)
+    for pt in deduped:
         pt["time_local"] = pt["time_utc"].astimezone(local_tz)
 
     cum_m = 0.0
@@ -305,7 +345,7 @@ def load_gpx_file(path: Path, cfg: CairnConfig) -> dict[str, Any]:
             )
 
     pretty_from_file = pretty_route_title(path.name)
-    if first_trk_name and not re.search(r"photo (?:routed|breadcrumb) track", first_trk_name, re.IGNORECASE):
+    if first_trk_name and not re.search(r"(?:photo (?:routed|breadcrumb) track|synthesized route)", first_trk_name, re.IGNORECASE):
         if first_trk_name.lower().endswith(".gpx") or "-" in first_trk_name or "_" in first_trk_name:
             route_title = pretty_route_title(first_trk_name)
         else:
@@ -476,10 +516,6 @@ def interpolate_gpx(gpx_dict: dict[str, Any], ts: float) -> dict[str, Any]:
         "nearest_gap_sec": p1["ts"] - p0["ts"],
     }
 
-
-def interpolate_gpx_strict(gpx_dict: dict[str, Any], ts: float) -> dict[str, Any]:
-    """Interpolate ``ts`` against ``gpx_dict``, preserving exact gap diagnostics for alignment auditing."""
-    return interpolate_gpx(gpx_dict, ts)
 
 
 def slice_gpx_points_for_unit(gpx_dict: dict[str, Any], unit: dict[str, Any]) -> list[dict[str, Any]]:

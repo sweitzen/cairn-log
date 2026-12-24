@@ -5,8 +5,9 @@ cairn-log :: Counterfactual Fueling Scenarios & Parameter Sweep Engine
 Evaluates named ``scenarios:`` blocks inside ``fuel_log.yml`` (supporting
 single-inheritance ``extends:`` chains), ad-hoc CLI ``what-if`` overrides,
 side-by-side baseline comparisons, and 1-D parameter sensitivity sweeps across
-pack base weight, athlete body weight, terrain factor (η), water load, and
-container weight without mutating canonical trip outputs.
+pack base weight, pack weight delta, athlete body weight, terrain factor (η),
+water load, container weight, and ration intake scaling without mutating
+canonical trip outputs.
 """
 
 from __future__ import annotations
@@ -20,30 +21,51 @@ from cairn_log.config import CairnConfig
 from cairn_log.core.biometrics import analyze_trip_biometrics
 from cairn_log.core.energy import TripEnergyReport, analyze_trip_energy
 from cairn_log.core.gpx_io import load_gpx_dir_resolved
-from cairn_log.core.pack_state import load_fuel_log_model
+from cairn_log.core.pack_state import load_fuel_log_model, resolve_energy_snapshot_path
 from cairn_log.domain.yaml_io import load_yaml_file
 
 SWEEP_PARAM_ALIASES: dict[str, str] = {
     "base_weight_lb": "base_weight_lb",
     "base_weight": "base_weight_lb",
+    "pack_weight_lb": "base_weight_lb",
+    "pack_weight": "base_weight_lb",
+    "pack_delta_lb": "pack_delta_lb",
+    "pack_delta": "pack_delta_lb",
     "body_weight_lb": "body_weight_lb",
     "body_weight": "body_weight_lb",
     "terrain_factor": "terrain_factor",
     "eta": "terrain_factor",
     "initial_water_l": "initial_water_l",
     "water_l": "initial_water_l",
+    "water_carry_l": "initial_water_l",
+    "water_carry": "initial_water_l",
     "food_container_lb": "food_container_lb",
-    "pack_delta_lb": "pack_delta_lb",
+    "food_container": "food_container_lb",
+    "intake_scale": "intake_scale",
+    "ration_scale": "intake_scale",
 }
 
 SWEEP_PARAM_SPECS: dict[str, tuple[str, str]] = {
     "base_weight_lb": ("Base Pack Weight", "lb"),
+    "pack_delta_lb": ("Base Pack Weight Delta", "lb"),
     "body_weight_lb": ("Athlete Body Weight", "lb"),
     "terrain_factor": ("Terrain Factor (η)", ""),
     "initial_water_l": ("Initial Water Load", "L"),
     "food_container_lb": ("Food Container Weight", "lb"),
-    "pack_delta_lb": ("Base Pack Weight Delta", "lb"),
+    "intake_scale": ("Ration Intake Scale", "x"),
 }
+
+SCALABLE_ITEM_OVERRIDE_KEYS: tuple[str, ...] = (
+    "gross_g",
+    "net_g",
+    "kcal",
+    "carbs_g",
+    "fat_g",
+    "protein_g",
+    "sodium_mg",
+    "caffeine_mg",
+    "water_mix_ml",
+)
 
 
 def format_param_with_unit(pretty_name: str, unit: str) -> str:
@@ -122,6 +144,28 @@ class ParameterSweepReport:
     avg_kcal_per_unit: float
 
 
+def _load_base_fuel_dict(
+    cfg: CairnConfig,
+    fuel_log_path: Path | None,
+) -> tuple[dict[str, Any], Path]:
+    """Load base ``fuel_log.yml`` mapping, falling back to ``resolved_energy.yml`` on standalone NAS archives."""
+    target_path = fuel_log_path or cfg.paths.fuel_log
+    if target_path.is_file():
+        raw_base = load_yaml_file(target_path)
+        if not isinstance(raw_base, dict):
+            raise ValueError(f"Fuel log {target_path} must be a YAML mapping.")
+        return raw_base, target_path
+
+    if fuel_log_path is None:
+        snap_path = resolve_energy_snapshot_path(cfg)
+        if snap_path is not None:
+            loaded_snap = load_yaml_file(snap_path)
+            if isinstance(loaded_snap, dict) and isinstance(loaded_snap.get("fuel_log"), dict):
+                return copy.deepcopy(loaded_snap["fuel_log"]), snap_path
+
+    raise FileNotFoundError(f"Fuel log not found at {target_path}.")
+
+
 def _resolve_named_scenario_chain(
     scenarios_map: dict[str, Any],
     name: str,
@@ -160,23 +204,32 @@ def apply_scenario_overlay(base_fuel: dict[str, Any], overlay: dict[str, Any]) -
                 out["pack"][k] = v
     if overlay.get("pack_weight_lb") is not None:
         out.setdefault("pack", {})["base_weight_lb"] = float(overlay["pack_weight_lb"])
+    if overlay.get("base_weight_lb") is not None:
+        out.setdefault("pack", {})["base_weight_lb"] = float(overlay["base_weight_lb"])
     if overlay.get("pack_delta_lb") is not None:
         cur_bw = float(out.get("pack", {}).get("base_weight_lb", 15.0))
         out.setdefault("pack", {})["base_weight_lb"] = max(0.0, cur_bw + float(overlay["pack_delta_lb"]))
+    if overlay.get("food_container_lb") is not None:
+        out.setdefault("pack", {})["food_container_lb"] = float(overlay["food_container_lb"])
     if overlay.get("water_carry_l") is not None:
         out.setdefault("pack", {})["initial_water_l"] = float(overlay["water_carry_l"])
-    if overlay.get("terrain_factor") is not None:
-        out.setdefault("pack", {})["default_terrain_factor"] = float(overlay["terrain_factor"])
+    if overlay.get("initial_water_l") is not None:
+        out.setdefault("pack", {})["initial_water_l"] = float(overlay["initial_water_l"])
+
+    global_tf_override = float(overlay["terrain_factor"]) if overlay.get("terrain_factor") is not None else None
+    if global_tf_override is not None:
+        out.setdefault("pack", {})["default_terrain_factor"] = global_tf_override
+
     if overlay.get("body_weight_lb") is not None:
         out.setdefault("athlete", {})["body_weight_lb"] = float(overlay["body_weight_lb"])
+    rules = dict(overlay["intake_rules"]) if isinstance(overlay.get("intake_rules"), dict) else {}
     if overlay.get("intake_scale") is not None:
-        out.setdefault("intake_rules", {})["scale_qty"] = float(overlay["intake_scale"])
-
-    rules = overlay.get("intake_rules") if isinstance(overlay.get("intake_rules"), dict) else {}
+        rules["scale_qty"] = float(overlay["intake_scale"])
     keep_items = {str(x).strip() for x in (rules.get("keep_items") or []) if str(x).strip()}
     drop_items = {str(x).strip() for x in (rules.get("drop_items") or []) if str(x).strip()}
     keep_off_pack = bool(rules.get("keep_off_pack", True))
     scale_qty = float(rules.get("scale_qty", 1.0))
+    has_scale = abs(scale_qty - 1.0) > 1e-6
 
     drop_ev_kinds = {str(k).strip().lower() for k in (overlay.get("drop_pack_events") or []) if str(k).strip()}
 
@@ -186,25 +239,28 @@ def apply_scenario_overlay(base_fuel: dict[str, Any], overlay: dict[str, Any]) -
     for d_key, d_spec in raw_days.items():
         if not isinstance(d_spec, dict):
             continue
-        if keep_items or drop_items or abs(scale_qty - 1.0) > 1e-6:
+        if global_tf_override is not None:
+            d_spec["terrain_factor"] = global_tf_override
+
+        if keep_items or drop_items or has_scale:
             filtered_in: list[dict[str, Any]] = []
             for ent in d_spec.get("intake") or []:
                 if not isinstance(ent, dict):
                     continue
                 it_name = str(ent.get("item") or "").strip()
                 is_carried = bool(ent.get("carried", str(ent.get("phase") or "trail") != "pre_hike"))
-                if not is_carried and keep_off_pack and not drop_items:
-                    filtered_in.append(ent)
-                    continue
                 if keep_items and it_name not in keep_items:
-                    if not is_carried and keep_off_pack:
-                        filtered_in.append(ent)
-                    continue
+                    if is_carried or not keep_off_pack:
+                        continue
                 if drop_items and it_name in drop_items:
                     continue
                 cloned = dict(ent)
-                if abs(scale_qty - 1.0) > 1e-6:
+                if has_scale:
                     cloned["qty"] = float(cloned.get("qty", 1.0)) * scale_qty
+                    if it_name:
+                        for macro_k in SCALABLE_ITEM_OVERRIDE_KEYS:
+                            if cloned.get(macro_k) is not None:
+                                cloned[macro_k] = float(cloned[macro_k]) * scale_qty
                 filtered_in.append(cloned)
             d_spec["intake"] = filtered_in
 
@@ -240,13 +296,7 @@ def run_scenario_comparison(
     include_tef: bool | None = None,
 ) -> list[ScenarioRunResult]:
     """Evaluate baseline plus named and/or ad-hoc counterfactual fueling scenarios."""
-    target_path = fuel_log_path or cfg.paths.fuel_log
-    if not target_path.is_file():
-        raise FileNotFoundError(f"Fuel log not found at {target_path}.")
-
-    raw_base = load_yaml_file(target_path)
-    if not isinstance(raw_base, dict):
-        raise ValueError(f"Fuel log {target_path} must be a YAML mapping.")
+    raw_base, target_path = _load_base_fuel_dict(cfg, fuel_log_path)
 
     tracks = load_gpx_dir_resolved(cfg.paths.gpx_dir, cfg)
     bio = analyze_trip_biometrics(cfg, gpx_tracks=tracks)
@@ -338,6 +388,25 @@ def run_scenario_comparison(
     return results
 
 
+def _baseline_value_for_param(param_key: str, base_model: Any) -> float:
+    """Return the baseline scalar corresponding to ``param_key`` on ``base_model``."""
+    if param_key == "base_weight_lb":
+        return float(base_model.base_weight_lb)
+    if param_key == "pack_delta_lb":
+        return 0.0
+    if param_key == "body_weight_lb":
+        return float(base_model.athlete.body_weight_lb)
+    if param_key == "terrain_factor":
+        return float(base_model.default_terrain_factor)
+    if param_key == "initial_water_l":
+        return float(base_model.initial_water_l)
+    if param_key == "food_container_lb":
+        return float(base_model.food_container_lb)
+    if param_key == "intake_scale":
+        return 1.0
+    return 0.0
+
+
 def run_parameter_sweep(
     cfg: CairnConfig,
     sweep_spec: str,
@@ -348,13 +417,7 @@ def run_parameter_sweep(
     """Evaluate a 1-D parameter sensitivity curve across ``sweep_spec``."""
     param_key, values = parse_sweep_spec(sweep_spec)
     pretty_name, unit = SWEEP_PARAM_SPECS[param_key]
-
-    target_path = fuel_log_path or cfg.paths.fuel_log
-    if not target_path.is_file():
-        raise FileNotFoundError(f"Fuel log not found at {target_path}.")
-    raw_base = load_yaml_file(target_path)
-    if not isinstance(raw_base, dict):
-        raise ValueError(f"Fuel log {target_path} must be a YAML mapping.")
+    raw_base, target_path = _load_base_fuel_dict(cfg, fuel_log_path)
 
     tracks = load_gpx_dir_resolved(cfg.paths.gpx_dir, cfg)
     bio = analyze_trip_biometrics(cfg, gpx_tracks=tracks)
@@ -368,30 +431,10 @@ def run_parameter_sweep(
     if base_rep is None:
         raise ValueError("No GPX tracks found for parameter sweep.")
 
-    if param_key == "base_weight_lb":
-        base_val = base_model.base_weight_lb
-    elif param_key == "body_weight_lb":
-        base_val = base_model.athlete.body_weight_lb
-    elif param_key == "terrain_factor":
-        base_val = base_model.default_terrain_factor
-    elif param_key == "initial_water_l":
-        base_val = base_model.initial_water_l
-    else:
-        base_val = base_model.food_container_lb
-
+    base_val = _baseline_value_for_param(param_key, base_model)
     points: list[SweepPointResult] = []
     for val in values:
-        mutated = copy.deepcopy(raw_base)
-        if param_key == "body_weight_lb":
-            mutated.setdefault("athlete", {})["body_weight_lb"] = val
-        elif param_key == "terrain_factor":
-            mutated.setdefault("pack", {})["default_terrain_factor"] = val
-            for d_spec in (mutated.get("days") or {}).values():
-                if isinstance(d_spec, dict):
-                    d_spec["terrain_factor"] = val
-        else:
-            mutated.setdefault("pack", {})[param_key] = val
-
+        mutated = apply_scenario_overlay(raw_base, {param_key: val})
         m_i = load_fuel_log_model(cfg, fuel_log_override=mutated, fuel_log_path=target_path)
         if m_i is None:
             continue

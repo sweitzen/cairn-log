@@ -24,20 +24,20 @@
     }
   });
 
-  let TRIP = window.CAIRN_TRIP;
+  const TRIP = window.CAIRN_TRIP;
   if (!TRIP || !Array.isArray(TRIP.days)) {
     document.getElementById("story-content").innerHTML =
       "<div class='prose-card'><h2>Journal Data Missing</h2><p>Could not load <code>data/trip_data.js</code>.</p></div>";
     return;
   }
 
-  let DAY_PALETTE = [
+  const DAY_PALETTE = [
     "#FF6B2B", "#22D3EE", "#FACC15", "#34D399",
     "#F472B6", "#60A5FA", "#FB923C", "#A3E635",
     "#C084FC", "#2DD4BF"
   ];
 
-  let DEFAULT_BASEMAPS = {
+  const DEFAULT_BASEMAPS = {
     "Esri.Hybrid": {
       label: "Esri Topo/Satellite Hybrid",
       layers: [
@@ -94,14 +94,14 @@
     }
   };
 
-  let BASEMAPS = (TRIP.basemaps && typeof TRIP.basemaps === "object" && Object.keys(TRIP.basemaps).length > 0)
+  const BASEMAPS = (TRIP.basemaps && typeof TRIP.basemaps === "object" && Object.keys(TRIP.basemaps).length > 0)
     ? TRIP.basemaps
     : DEFAULT_BASEMAPS;
 
-  let params = new URLSearchParams(window.location.search);
-  let isSocialMode = params.get("social") === "1" || params.get("social") === "true";
+  const params = new URLSearchParams(window.location.search);
+  const isSocialMode = params.get("social") === "1" || params.get("social") === "true";
 
-  let state = {
+  const state = {
     chapter: "overview",       // "overview" | "all" | "Day01" ...
     activeUnitId: null,
     showGpsStatus: Boolean(TRIP.settings && TRIP.settings.show_gps_status_default !== false),
@@ -121,9 +121,9 @@
     unitObserver: null
   };
 
-  let dayById = new Map();
-  let unitById = new Map();
-  let allUnits = [];
+  const dayById = new Map();
+  const unitById = new Map();
+  const allUnits = [];
   TRIP.days.forEach(function (d, idx) {
     d._color = DAY_PALETTE[idx % DAY_PALETTE.length];
     dayById.set(d.day_id.toLowerCase(), d);
@@ -496,18 +496,24 @@
               bounds.extend([m.lat, m.lon]);
               if (isFocusedUnit) focusBounds.extend([m.lat, m.lon]);
 
-              let key = u.unit_id + "/" + m.index;
+              let key = u.unit_id + "/" + (m.filename || m.index);
               if (Number.isFinite(m.bearing_deg)) {
+                let baseOp = isFocusedUnit ? 0.72 : 0.35;
+                let baseFillOp = isFocusedUnit ? 0.24 : 0.10;
                 let wedgePts = buildWedgePolygon(m.lat, m.lon, m.bearing_deg, isFocusedUnit ? 140 : 95);
                 let wedge = CairnMap.polygon(wedgePts, {
                   color: "#FACC15",
                   weight: 1.2,
-                  opacity: isFocusedUnit ? 0.72 : 0.35,
+                  opacity: baseOp,
                   fillColor: "#FACC15",
-                  fillOpacity: isFocusedUnit ? 0.24 : 0.10
+                  fillOpacity: baseFillOp
                 });
                 wedgeLayerGroup.addLayer(wedge);
-                state.wedgeLayersByKey.set(key, wedge);
+                state.wedgeLayersByKey.set(key, {
+                  layer: wedge,
+                  baseOpacity: baseOp,
+                  baseFillOpacity: baseFillOp
+                });
               }
 
               let pinCls = "cairn-pin";
@@ -567,22 +573,22 @@
     renderElevationProfile();
   }
 
-  /** Highlight or unhighlight the map pin and camera FOV wedge for `(unitId, itemIndex)`. */
-  function highlightMediaOnMap(unitId, itemIndex, active) {
-    let key = unitId + "/" + itemIndex;
+  /** Highlight or unhighlight the map pin and camera FOV wedge for `(unitId, itemKey)`. */
+  function highlightMediaOnMap(unitId, itemKey, active) {
+    let key = unitId + "/" + itemKey;
     let marker = state.pinMarkersByKey.get(key);
     if (marker && marker.getElement()) {
       let pin = marker.getElement().querySelector(".cairn-pin");
       if (pin) pin.classList.toggle("pin-active", Boolean(active));
     }
-    let wedge = state.wedgeLayersByKey.get(key);
-    if (wedge) {
-      wedge.setStyle({
-        opacity: active ? 0.95 : 0.55,
-        fillOpacity: active ? 0.42 : 0.18,
+    let wedgeEntry = state.wedgeLayersByKey.get(key);
+    if (wedgeEntry && wedgeEntry.layer) {
+      wedgeEntry.layer.setStyle({
+        opacity: active ? 0.95 : wedgeEntry.baseOpacity,
+        fillOpacity: active ? 0.42 : wedgeEntry.baseFillOpacity,
         weight: active ? 2.2 : 1.2
       });
-      if (active) wedge.bringToFront();
+      if (active) wedgeEntry.layer.bringToFront();
     }
   }
 
@@ -1327,10 +1333,10 @@
           (m.caption ? "<div class='tile-caption-overlay'>" + escapeHtml(m.caption) + "</div>" : "");
 
         tile.addEventListener("mouseenter", function () {
-          highlightMediaOnMap(unit.unit_id, m.index, true);
+          highlightMediaOnMap(unit.unit_id, m.filename || m.index, true);
         });
         tile.addEventListener("mouseleave", function () {
-          highlightMediaOnMap(unit.unit_id, m.index, false);
+          highlightMediaOnMap(unit.unit_id, m.filename || m.index, false);
         });
         tile.addEventListener("click", function () {
           openLightboxForUnitItem(unit, m);
@@ -1563,7 +1569,7 @@
         setActiveUnit(item.unit_id, false);
       }
       map.setView([item.lat, item.lon], 17.5);
-      highlightMediaOnMap(item.unit_id, item.index, true);
+      highlightMediaOnMap(item.unit_id, item.filename || item.index, true);
     }
   });
 
@@ -1614,14 +1620,23 @@
   });
 
   // UI Event Wiring
-  let searchInput = document.getElementById("search-input");
-  let searchClear = document.getElementById("search-clear");
+  const searchInput = document.getElementById("search-input");
+  const searchClear = document.getElementById("search-clear");
+  let searchDebounceTimer = null;
   searchInput.addEventListener("input", function () {
     state.searchQuery = searchInput.value;
     searchClear.classList.toggle("hidden", !state.searchQuery);
-    renderAll(false);
+    if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = setTimeout(function () {
+      searchDebounceTimer = null;
+      renderAll(false);
+    }, 120);
   });
   searchClear.addEventListener("click", function () {
+    if (searchDebounceTimer) {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
     searchInput.value = "";
     state.searchQuery = "";
     searchClear.classList.add("hidden");

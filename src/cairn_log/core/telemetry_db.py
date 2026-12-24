@@ -222,8 +222,11 @@ class TelemetryDB:
 
     def __exit__(self, exc_type: object, _exc: object, _tb: object) -> None:
         if self._conn is not None:
-            if self.create and exc_type is None:
-                self._conn.commit()
+            if self.create:
+                if exc_type is None:
+                    self._conn.commit()
+                else:
+                    self._conn.rollback()
             self._conn.close()
             self._conn = None
 
@@ -240,6 +243,11 @@ class TelemetryDB:
             "SELECT 1 FROM ingest_log WHERE file_sha256 = ? LIMIT 1", (file_sha256,)
         ).fetchone()
         return row is not None
+
+    def get_ingested_sha256s(self) -> set[str]:
+        """Return the set of all ``file_sha256`` digests recorded in ``ingest_log``."""
+        rows = self.conn.execute("SELECT file_sha256 FROM ingest_log").fetchall()
+        return {str(r[0]) for r in rows}
 
     def record_ingest(self, rec: IngestLogRecord) -> None:
         """Upsert an idempotent file-import audit row into ``ingest_log``."""

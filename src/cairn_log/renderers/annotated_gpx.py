@@ -76,7 +76,7 @@ def build_gpx_objects_for_day(
                 longitude=round(float(lon0), 7),
                 elevation=round(ft_to_m(float(u["ele_start"])), 2) if u.get("ele_start") is not None else None,
                 name=title[:60],
-                description=f"{u['time_start']:%H:%M}–{u['time_end']:%H:%M} {cfg.trip.tz_label} | {u['kept_count']} items",
+                description=f"{u['time_start']:%H:%M}–{u['time_end']:%H:%M} {cfg.trip.tz_label_for(day_plan['date_str'])} | {u['kept_count']} items",
             )
             _attach_onx_color(wpt, wpt_color, icon=wpt_icon)
             waypoints.append(wpt)

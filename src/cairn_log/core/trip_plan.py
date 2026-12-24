@@ -2,17 +2,18 @@
 cairn-log :: Unified Trip Media Discovery, DP Story Units & Selector Engine
 ===========================================================================
 
-Centralizes day/story-unit/media discovery, dynamic-programming story-unit
-partitioning, ``manual_splits`` override partitioning, ``output/<date>/DayXX_YY/``
-disk folder synchronization, and ``--day`` / ``--unit`` / ``--all`` selector
-resolution so downstream stages never import each other sideways.
+Centralizes localized media discovery, day/story-unit alignment, dynamic-programming
+story-unit partitioning, ``manual_splits`` override partitioning,
+``output/<date>/DayXX_YY/`` disk folder synchronization, and ``--day`` / ``--all``
+selector resolution so downstream stages never import each other sideways.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from cairn_log.config import CairnConfig
 from cairn_log.core.gpx_io import (
@@ -22,13 +23,59 @@ from cairn_log.core.gpx_io import (
 )
 from cairn_log.core.media_io import extract_media_item
 from cairn_log.core.photo_sources import (
+    MediaScanResult,
     find_filename_collisions,
     in_date_range,
     match_exclude_pattern,
     scan_media_files,
 )
 from cairn_log.domain.constants import UNIT_FOLDER_RE
-from cairn_log.domain.geo import format_duration, haversine_m, m_to_ft, m_to_mi
+from cairn_log.domain.geo import FT_PER_MI, format_duration, haversine_m, m_to_ft, m_to_mi
+
+
+@dataclass(frozen=True)
+class LocalizedMediaScan:
+    """Localized, date-filtered media items grouped by ``YYYY-MM-DD`` local date."""
+
+    scan: MediaScanResult
+    items_by_date: dict[str, list[dict[str, Any]]]
+    unreadable_files: list[str]
+    reassigned_midnight_count: int
+
+
+def scan_localized_media(photos_path: Path, cfg: CairnConfig) -> LocalizedMediaScan:
+    """Scan ``photos_path``, extract timestamps/EXIF, localize to ``cfg.trip.tz``, and group by date."""
+    scan = scan_media_files(photos_path, cfg)
+    by_date: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    unreadable: list[str] = []
+    reassigned = 0
+
+    for df in scan.media_files:
+        item = extract_media_item(df.path, df.parent_folder_name, cfg)
+        if item is None or item["time_utc"] is None:
+            unreadable.append(df.path.name)
+            continue
+        item["ts"] = float(item["time_utc"].timestamp())
+        item["time_local"] = item["time_utc"].astimezone(cfg.trip.tz)
+        local_date = item["time_local"].strftime("%Y-%m-%d")
+        item["local_date"] = local_date
+        item["folder_date"] = df.folder_date
+        if not in_date_range(local_date, scan.plan.date_range):
+            continue
+        if df.folder_date and df.folder_date != local_date:
+            reassigned += 1
+        by_date[local_date].append(item)
+
+    ordered = {
+        d_str: sorted(items, key=lambda x: (float(x["ts"]), str(x["filename"])))
+        for d_str, items in sorted(by_date.items())
+    }
+    return LocalizedMediaScan(
+        scan=scan,
+        items_by_date=ordered,
+        unreadable_files=unreadable,
+        reassigned_midnight_count=reassigned,
+    )
 
 
 def effective_coords(item: dict[str, Any]) -> tuple[float | None, float | None, str]:
@@ -54,7 +101,7 @@ def gap_metrics(prev_item: dict[str, Any], next_item: dict[str, Any], cfg: Cairn
         dist_mi = max(m_to_mi(d_m), abs(float(next_item.get("cum_mi", 0.0)) - float(prev_item.get("cum_mi", 0.0))))
     else:
         dist_mi = abs(float(next_item.get("cum_mi", 0.0)) - float(prev_item.get("cum_mi", 0.0)))
-        dist_ft = dist_mi * 5280.0
+        dist_ft = dist_mi * FT_PER_MI
 
     e1 = prev_item.get("ele_ft")
     e2 = next_item.get("ele_ft")
@@ -121,11 +168,9 @@ def _partition_items_dp(items: list[dict[str, Any]], cfg: CairnConfig) -> list[l
                 continue
             sz = end - start
             cost = _size_cost(sz)
-            # Penalize keeping a hard break inside a single unit
             for k in range(start, end - 1):
                 if gaps[k]["is_hard_break"]:
                     cost += 7.5
-            # Boundary transition cost/reward right before ``start``
             if start > 0:
                 bnd = gaps[start - 1]
                 if bnd["is_burst"]:
@@ -191,7 +236,7 @@ def compute_unit_summary(
         if it.get("exif_lat") is not None and it.get("gpx_lat") is not None:
             err_ft = m_to_ft(haversine_m(it["exif_lat"], it["exif_lon"], it["gpx_lat"], it["gpx_lon"]))
             max_offsite_ft = max(max_offsite_ft, err_ft)
-    max_offsite_mi = max_offsite_ft / 5280.0
+    max_offsite_mi = max_offsite_ft / FT_PER_MI
     is_offsite = max_offsite_mi >= cfg.story_units.offsite_distance_miles
 
     start_coords = effective_coords(first)
@@ -251,39 +296,23 @@ def build_trip_plan(cfg: CairnConfig) -> tuple[list[dict[str, Any]], dict[str, A
         )
     gpx_by_date = {g["date_local"]: g for g in gpx_days}
 
-    scan = scan_media_files(cfg.paths.photos_dir, cfg)
+    localized = scan_localized_media(cfg.paths.photos_dir, cfg)
     shared_wpts = load_optional_waypoints(cfg.paths.waypoints_csv)
 
-    by_date: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    reassigned = 0
-    unmatched_dates: dict[str, int] = defaultdict(int)
-    unreadable_files: list[str] = []
-
-    for df in scan.media_files:
-        item = extract_media_item(df.path, df.parent_folder_name, cfg)
-        if item is None or item["time_utc"] is None:
-            unreadable_files.append(df.path.name)
-            continue
-        item["ts"] = item["time_utc"].timestamp()
-        item["time_local"] = item["time_utc"].astimezone(cfg.trip.tz)
-        local_date = item["time_local"].strftime("%Y-%m-%d")
-        item["local_date"] = local_date
-
-        if not in_date_range(local_date, scan.plan.date_range):
-            continue
-        if df.folder_date and df.folder_date != local_date:
-            reassigned += 1
-        if local_date not in gpx_by_date:
-            unmatched_dates[local_date] += 1
-            continue
-        by_date[local_date].append(item)
+    by_date: dict[str, list[dict[str, Any]]] = {}
+    unmatched_dates: dict[str, int] = {}
+    for local_date, items in localized.items_by_date.items():
+        if local_date in gpx_by_date:
+            by_date[local_date] = [dict(it) for it in items]
+        else:
+            unmatched_dates[local_date] = len(items)
 
     collisions = find_filename_collisions(by_date)
     day_plans: list[dict[str, Any]] = []
 
     for day_num, date_str in enumerate(sorted(gpx_by_date.keys()), start=1):
         gpx = gpx_by_date[date_str]
-        items = sorted(by_date.get(date_str, []), key=lambda x: (x["ts"], x["filename"]))
+        items = by_date.get(date_str, [])
         if not items:
             continue
 
@@ -328,10 +357,10 @@ def build_trip_plan(cfg: CairnConfig) -> tuple[list[dict[str, Any]], dict[str, A
         )
 
     diagnostics = {
-        "scan": scan,
-        "reassigned_midnight_count": reassigned,
-        "unmatched_photo_dates": dict(unmatched_dates),
-        "unreadable_files": unreadable_files,
+        "scan": localized.scan,
+        "reassigned_midnight_count": localized.reassigned_midnight_count,
+        "unmatched_photo_dates": unmatched_dates,
+        "unreadable_files": localized.unreadable_files,
         "collisions": collisions,
     }
     return day_plans, diagnostics
@@ -359,6 +388,7 @@ def sync_day_units_from_output_folders(
 
     unit_dirs.sort(key=lambda t: (t[0], t[1]))
     gpx = day_plan["gpx"]
+    day_wpts = list(shared_waypoints) + list(gpx.get("waypoints") or [])
     start_ele = gpx.get("start_ele_ft")
     aligned_by_name = {
         it["filename"].lower(): it
@@ -397,7 +427,7 @@ def sync_day_units_from_output_folders(
             continue
         u_items.sort(key=lambda x: (x["ts"], x["filename"]))
         in_gap = gap_metrics(prev_last, u_items[0], cfg) if prev_last is not None else None
-        disk_units.append(compute_unit_summary(unit_dir.name, u_items, in_gap, gpx, shared_waypoints, cfg))
+        disk_units.append(compute_unit_summary(unit_dir.name, u_items, in_gap, gpx, day_wpts, cfg))
         prev_last = u_items[-1]
 
     if not disk_units:
@@ -413,64 +443,103 @@ def sync_day_units_from_output_folders(
     return disk_units, True, (_signature(disk_units) != _signature(day_plan["units"]))
 
 
+def sync_day_plan_with_output(
+    day_plan: dict[str, Any],
+    shared_waypoints: list[dict[str, Any]],
+    cfg: CairnConfig,
+) -> tuple[dict[str, Any], bool, bool]:
+    """Return ``(updated_day_plan, found_disk, changed)`` with ``units``, ``items``, and ``split_source`` refreshed."""
+    disk_units, found_disk, changed = sync_day_units_from_output_folders(day_plan, shared_waypoints, cfg)
+    if not found_disk or not disk_units:
+        return day_plan, False, False
+    refreshed_items = [it for u in disk_units for it in u["items"]]
+    split_src = "disk" if changed else str(day_plan.get("split_source", "dp"))
+    updated = {
+        **day_plan,
+        "units": disk_units,
+        "items": refreshed_items,
+        "split_source": split_src,
+    }
+    return updated, True, changed
+
+
+def _resolve_active_selectors(
+    day_args: Sequence[str] | None,
+    run_all: bool,
+    cfg: CairnConfig,
+) -> list[str] | None:
+    """Resolve CLI ``--day`` / ``--all`` and ``cfg.trip.default_days`` into active selector tokens (or ``None`` for all)."""
+    clean_args = [str(s).strip() for s in (day_args or ()) if str(s).strip()]
+    if clean_args and run_all:
+        raise ValueError("Cannot combine --day with --all.")
+    if clean_args:
+        return clean_args
+    if run_all or not cfg.trip.default_days:
+        return None
+    return [str(s).strip() for s in cfg.trip.default_days if str(s).strip()]
+
+
+def _match_day_token(
+    raw_sel: str,
+    by_date: dict[str, Any],
+    by_num: dict[str, Any],
+    avail_label: str,
+) -> Any:
+    """Match a selector token (``'2026-08-10'``, ``'Day02'``, or ``'2'``) against ``by_date`` and ``by_num``."""
+    s = raw_sel.strip()
+    num_key = s.lower().removeprefix("day").lstrip("0") or "0"
+    hit = by_date.get(s) if s in by_date else by_num.get(num_key)
+    if hit is None:
+        raise ValueError(f"Unknown day selector '{raw_sel}'. Available days: {avail_label}")
+    return hit
+
+
 def select_date_strings(
     all_dates: list[str],
-    day_args: list[str] | tuple[str, ...] | None,
+    day_args: Sequence[str] | None,
     run_all: bool,
     cfg: CairnConfig,
 ) -> list[str]:
     """Resolve ``--day`` / ``--all`` / ``trip.default_days`` selectors against sorted ``all_dates``."""
-    if run_all:
-        return list(all_dates)
-    selectors = list(day_args) if day_args else (list(cfg.trip.default_days) if cfg.trip.default_days else None)
+    selectors = _resolve_active_selectors(day_args, run_all, cfg)
     if not selectors:
         return list(all_dates)
 
+    by_date = {d: d for d in all_dates}
     by_num = {str(idx): d for idx, d in enumerate(all_dates, start=1)}
-    by_day_tok = {f"day{idx:02d}": d for idx, d in enumerate(all_dates, start=1)}
-    date_set = set(all_dates)
+    avail_lbl = ", ".join(f"{i} ({d})" for i, d in enumerate(all_dates, start=1))
+
     selected: list[str] = []
     seen: set[str] = set()
-
     for raw_sel in selectors:
-        s = raw_sel.strip()
-        num_key = s.lower().removeprefix("day").lstrip("0") or "0"
-        match = s if s in date_set else (by_day_tok.get(s.lower()) or by_num.get(num_key))
-        if not match:
-            avail = ", ".join(f"{i} ({d})" for i, d in enumerate(all_dates, start=1))
-            raise ValueError(f"Unknown day selector '{raw_sel}'. Available days: {avail}")
-        if match not in seen:
-            selected.append(match)
-            seen.add(match)
+        matched = _match_day_token(raw_sel, by_date, by_num, avail_lbl)
+        if matched not in seen:
+            selected.append(matched)
+            seen.add(matched)
     return selected
 
 
 def select_target_days(
     day_plans: list[dict[str, Any]],
-    day_args: list[str] | tuple[str, ...] | None,
+    day_args: Sequence[str] | None,
     run_all: bool,
     cfg: CairnConfig,
 ) -> list[dict[str, Any]]:
     """Filter ``day_plans`` by ``--day`` / ``--all`` / ``trip.default_days`` (defaulting to all days)."""
-    if run_all:
-        return list(day_plans)
-    selectors = list(day_args) if day_args else (list(cfg.trip.default_days) if cfg.trip.default_days else None)
+    selectors = _resolve_active_selectors(day_args, run_all, cfg)
     if not selectors:
         return list(day_plans)
 
+    by_date = {str(dp["date_str"]): dp for dp in day_plans}
     by_num = {str(dp["day_num"]): dp for dp in day_plans}
-    by_date = {dp["date_str"]: dp for dp in day_plans}
+    avail_lbl = ", ".join(f"{d['day_num']} ({d['date_str']})" for d in day_plans)
+
     selected: list[dict[str, Any]] = []
     seen: set[str] = set()
-
     for raw_sel in selectors:
-        s = raw_sel.strip()
-        num_key = s.lower().removeprefix("day").lstrip("0") or "0"
-        dp = by_date.get(s) or by_num.get(num_key)
-        if dp is None:
-            avail = ", ".join(f"{d['day_num']} ({d['date_str']})" for d in day_plans)
-            raise ValueError(f"Unknown day selector '{raw_sel}'. Available days: {avail}")
-        if dp["date_str"] not in seen:
+        dp = _match_day_token(raw_sel, by_date, by_num, avail_lbl)
+        d_key = str(dp["date_str"])
+        if d_key not in seen:
             selected.append(dp)
-            seen.add(dp["date_str"])
+            seen.add(d_key)
     return selected

@@ -11,13 +11,14 @@ JSON schemas without depending on ``CairnConfig``:
 
 from __future__ import annotations
 
-from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone, tzinfo
 import json
 from pathlib import Path
 import re
 from typing import Any
+
+from cairn_log.domain.telemetry_models import parse_iso_utc
 
 DEG_PAIR_RE = re.compile(r"([+-]?\d+(?:\.\d+)?)\s*°?\s*,\s*([+-]?\d+(?:\.\d+)?)\s*°?")
 
@@ -103,28 +104,6 @@ class TimelineLoadResult:
     raw_dropped_source: int
 
 
-def _parse_iso_utc(raw: Any) -> datetime | None:
-    """Parse an ISO-8601 timestamp string or millisecond integer into an aware UTC datetime."""
-    if raw is None:
-        return None
-    if isinstance(raw, (int, float)):
-        return datetime.fromtimestamp(float(raw) / 1000.0, tz=timezone.utc)
-    text = str(raw).strip()
-    if not text:
-        return None
-    if text.isdigit():
-        val = int(text)
-        sec = val / 1000.0 if val > 10_000_000_000 else float(val)
-        return datetime.fromtimestamp(sec, tz=timezone.utc)
-    if text.endswith(("Z", "z")):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-
-
 def _parse_latlng_str(raw: Any) -> tuple[float, float] | None:
     """Parse ``'32.0063°, -109.3579°'`` or ``'geo:32.0063,-109.3579'`` strings."""
     if not raw:
@@ -197,7 +176,7 @@ def load_google_timeline(
 ) -> TimelineLoadResult:
     """Load and bucket Google Timeline breadcrumbs, visits, and activities by local date."""
     payload = json.loads(path.read_text(encoding="utf-8-sig"))
-    days: dict[str, TimelineDayData] = defaultdict(lambda: TimelineDayData(date_str=""))
+    days: dict[str, TimelineDayData] = {}
     formats: list[str] = []
     dropped_acc = 0
     dropped_src = 0
@@ -216,8 +195,8 @@ def load_google_timeline(
 
     def _ingest_semantic_segment(seg: dict[str, Any]) -> None:
         """Extract ``timelinePath``, ``visit``, and ``activity`` items from an Android/iOS segment."""
-        s_utc = _parse_iso_utc(seg.get("startTime"))
-        e_utc = _parse_iso_utc(seg.get("endTime")) or s_utc
+        s_utc = parse_iso_utc(seg.get("startTime"))
+        e_utc = parse_iso_utc(seg.get("endTime")) or s_utc
 
         t_path = seg.get("timelinePath")
         if isinstance(t_path, list):
@@ -227,7 +206,7 @@ def load_google_timeline(
                 ll = _parse_latlng_str(entry.get("point"))
                 if ll is None:
                     continue
-                pt_utc = _parse_iso_utc(entry.get("time"))
+                pt_utc = parse_iso_utc(entry.get("time"))
                 if pt_utc is None and s_utc is not None:
                     off_min = entry.get("durationMinutesOffsetFromStartTime")
                     pt_utc = s_utc + timedelta(minutes=float(off_min or (idx * 5)))
@@ -322,7 +301,7 @@ def load_google_timeline(
                     dropped_acc += 1
                     continue
                 ll = _parse_latlng_str(pos.get("LatLng") or pos.get("latLng"))
-                t_u = _parse_iso_utc(pos.get("timestamp"))
+                t_u = parse_iso_utc(pos.get("timestamp"))
                 if ll is None or t_u is None:
                     continue
                 d_str = t_u.astimezone(local_tz).strftime("%Y-%m-%d")
@@ -342,7 +321,7 @@ def load_google_timeline(
                     dropped_acc += 1
                     continue
                 ll = _parse_e7(loc.get("latitudeE7"), loc.get("longitudeE7"))
-                t_u = _parse_iso_utc(loc.get("timestamp") or loc.get("timestampMs"))
+                t_u = parse_iso_utc(loc.get("timestamp") or loc.get("timestampMs"))
                 if ll is None or t_u is None:
                     continue
                 d_str = t_u.astimezone(local_tz).strftime("%Y-%m-%d")
@@ -360,8 +339,8 @@ def load_google_timeline(
                 pv = obj.get("placeVisit")
                 if isinstance(pv, dict):
                     dur = pv.get("duration") or {}
-                    s_u = _parse_iso_utc(dur.get("startTimestamp") or dur.get("startTimestampMs"))
-                    e_u = _parse_iso_utc(dur.get("endTimestamp") or dur.get("endTimestampMs"))
+                    s_u = parse_iso_utc(dur.get("startTimestamp") or dur.get("startTimestampMs"))
+                    e_u = parse_iso_utc(dur.get("endTimestamp") or dur.get("endTimestampMs"))
                     loc = pv.get("location") or {}
                     ll = _parse_e7(loc.get("latitudeE7"), loc.get("longitudeE7"))
                     if s_u and e_u and ll:
@@ -374,8 +353,8 @@ def load_google_timeline(
                 aseg = obj.get("activitySegment")
                 if isinstance(aseg, dict):
                     dur = aseg.get("duration") or {}
-                    s_u = _parse_iso_utc(dur.get("startTimestamp") or dur.get("startTimestampMs"))
-                    e_u = _parse_iso_utc(dur.get("endTimestamp") or dur.get("endTimestampMs"))
+                    s_u = parse_iso_utc(dur.get("startTimestamp") or dur.get("startTimestampMs"))
+                    e_u = parse_iso_utc(dur.get("endTimestamp") or dur.get("endTimestampMs"))
                     act_t = str(aseg.get("activityType") or "UNKNOWN")
                     s_ll = _parse_e7((aseg.get("startLocation") or {}).get("latitudeE7"), (aseg.get("startLocation") or {}).get("longitudeE7"))
                     e_ll = _parse_e7((aseg.get("endLocation") or {}).get("latitudeE7"), (aseg.get("endLocation") or {}).get("longitudeE7"))
@@ -394,12 +373,21 @@ def load_google_timeline(
                                         end_lon=e_ll[1] if e_ll else None,
                                     )
                                 )
-                    for wpt in (aseg.get("waypointPath") or {}).get("waypoints") or []:
-                        ll = _parse_e7(wpt.get("latE7"), wpt.get("lngE7"))
-                        if ll and s_u:
-                            d_str = s_u.astimezone(local_tz).strftime("%Y-%m-%d")
+                    raw_wpts = [
+                        ll
+                        for wpt in ((aseg.get("waypointPath") or {}).get("waypoints") or [])
+                        if isinstance(wpt, dict) and (ll := _parse_e7(wpt.get("latE7"), wpt.get("lngE7"))) is not None
+                    ]
+                    if raw_wpts and s_u is not None:
+                        span_sec = max(0.0, (e_u - s_u).total_seconds()) if e_u is not None else 0.0
+                        n_wpts = len(raw_wpts)
+                        for idx_w, ll in enumerate(raw_wpts, start=1):
+                            pt_u = s_u + timedelta(seconds=span_sec * (idx_w / float(n_wpts + 1)))
+                            d_str = pt_u.astimezone(local_tz).strftime("%Y-%m-%d")
                             if _want_date(d_str):
-                                _day(d_str).points.append(TimelinePoint(lat=ll[0], lon=ll[1], time_utc=s_u, source="timeline_path"))
+                                _day(d_str).points.append(
+                                    TimelinePoint(lat=ll[0], lon=ll[1], time_utc=pt_u, source="timeline_path")
+                                )
 
     elif isinstance(payload, list):
         formats.append("ios_timeline")

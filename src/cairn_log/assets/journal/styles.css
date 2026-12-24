@@ -839,6 +839,10 @@ body {
   border-color: #ff6b2b;
 }
 
+.cairn-pin.pin-active-unit {
+  box-shadow: 0 0 0 2px rgba(255, 107, 43, 0.55), 0 2px 8px rgba(0, 0, 0, 0.48);
+}
+
 .cairn-pin:hover,
 .cairn-pin.pin-active {
   transform: scale(1.26);

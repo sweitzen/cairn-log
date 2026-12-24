@@ -17,26 +17,20 @@ from typing import Any
 from cairn_log.config import CairnConfig
 from cairn_log.core.bearings import extract_camera_bearing_deg
 from cairn_log.core.biometrics import analyze_trip_biometrics
-from cairn_log.core.descriptions import (
-    StoryUnitDescription,
-    discover_description_files,
-    parse_description_file,
-)
+from cairn_log.core.descriptions import load_descriptions_map
 from cairn_log.core.energy import analyze_trip_energy
 from cairn_log.core.field_notes import load_field_notes, resolve_day_field_notes
 from cairn_log.core.gpx_io import load_optional_waypoints, slice_gpx_points_for_unit
 from cairn_log.core.summaries import (
-    DaySummary,
-    discover_day_summary_files,
     find_trip_summary_file,
-    parse_day_summary_file,
+    load_day_summaries_map,
     parse_trip_summary_file,
 )
 from cairn_log.core.trip_plan import (
     build_trip_plan,
     effective_coords,
     select_target_days,
-    sync_day_units_from_output_folders,
+    sync_day_plan_with_output,
 )
 from cairn_log.core.weather import analyze_trip_weather
 from cairn_log.services.tiles import export_journal_basemaps_dict
@@ -73,7 +67,7 @@ def compile_journal_trip_data(
     cfg: CairnConfig,
     *,
     day_args: list[str] | None = None,
-    run_all: bool = True,
+    run_all: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Compile the ``window.CAIRN_TRIP`` dictionary and media transcode worklist.
 
@@ -83,33 +77,15 @@ def compile_journal_trip_data(
     jr = cfg.journal
     day_plans, _ = build_trip_plan(cfg)
     shared_wpts = load_optional_waypoints(cfg.paths.waypoints_csv)
-    for dp in day_plans:
-        shared_wpts.extend(dp["gpx"].get("waypoints") or [])
+    synced_plans = [sync_day_plan_with_output(dp, shared_wpts, cfg)[0] for dp in day_plans]
 
-    for dp in day_plans:
-        synced_units, used_disk, _ = sync_day_units_from_output_folders(dp, shared_wpts, cfg)
-        if used_disk:
-            dp["units"] = synced_units
-
-    targets = select_target_days(day_plans, day_args, run_all, cfg)
+    targets = select_target_days(synced_plans, day_args, run_all, cfg)
     if not targets:
         raise ValueError("No trip days matched selection for journal build.")
 
-    desc_by_unit: dict[str, StoryUnitDescription] = {}
-    for md in discover_description_files(cfg.paths.descriptions_dir):
-        try:
-            d = parse_description_file(md)
-            desc_by_unit[d.unit.lower()] = d
-        except (OSError, ValueError):
-            continue
-
-    day_sum_by_num: dict[int, DaySummary] = {}
-    for d_md in discover_day_summary_files(cfg.paths.descriptions_dir):
-        try:
-            ds = parse_day_summary_file(d_md)
-            day_sum_by_num[ds.day_num] = ds
-        except (OSError, ValueError):
-            continue
+    tz_lbl = cfg.trip.tz_label_for(str(targets[0]["date_str"]))
+    desc_by_unit = load_descriptions_map(cfg.paths.descriptions_dir)
+    day_sum_by_num = load_day_summaries_map(cfg.paths.descriptions_dir)
 
     trip_sum = parse_trip_summary_file(find_trip_summary_file(cfg.paths.descriptions_dir))
     notes_book = load_field_notes(cfg.paths.field_notes) if jr.include_field_notes else None
@@ -309,7 +285,7 @@ def compile_journal_trip_data(
                 "time": (
                     u_desc.time
                     if (u_desc and u_desc.time)
-                    else f"{u['time_start']:%H:%M}–{u['time_end']:%H:%M} {cfg.trip.tz_label}"
+                    else f"{u['time_start']:%H:%M}–{u['time_end']:%H:%M} {tz_lbl}"
                 ),
                 "story": u_desc.story if u_desc else "",
                 "tags": u_tags,
@@ -344,7 +320,7 @@ def compile_journal_trip_data(
             "gain_ft": round(float(gpx["total_gain_ft"]), 0),
             "loss_ft": round(float(gpx["total_loss_ft"]), 0),
             "ele_range_label": f"{gpx['start_ele_ft']:,.0f} → {gpx['end_ele_ft']:,.0f} ft",
-            "active_window": f"{gpx['start_local']:%H:%M}–{gpx['end_local']:%H:%M} {cfg.trip.tz_label}",
+            "active_window": f"{gpx['start_local']:%H:%M}–{gpx['end_local']:%H:%M} {tz_lbl}",
             "summary": ds_obj.summary if ds_obj else "",
             "day_notes": day_notes_out,
             "weather_summary": wx_str,
@@ -376,7 +352,7 @@ def compile_journal_trip_data(
         "trip_slug": cfg.trip_slug or "trip",
         "title": title,
         "date_span": date_span,
-        "tz_label": cfg.trip.tz_label,
+        "tz_label": tz_lbl,
         "center": center,
         "intro": trip_sum.intro if trip_sum else "",
         "outro": trip_sum.outro if trip_sum else "",

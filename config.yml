@@ -31,8 +31,6 @@ paths:
   fuel_log: "fuel_log.yml"
   output_dir: "output"
   shared_telemetry_db: "shared/telemetry.sqlite"
-  shared_weather_dir: "shared"
-  shared_biometrics_dir: "shared"
   shared_timezone_windows: "shared/timezone_windows.yml"
   shared_athlete_profile: "shared/athlete_profile.yml"
   shared_food_catalog: "shared/food_catalog.yml"

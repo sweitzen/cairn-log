@@ -17,9 +17,8 @@ from typing import Any
 
 from cairn_log.config import CairnConfig, save_resolved_config
 from cairn_log.core.gpx_io import interpolate_gpx, load_gpx_dir_resolved
-from cairn_log.core.media_io import extract_media_item
-from cairn_log.core.photo_sources import find_filename_collisions, in_date_range, scan_media_files
-from cairn_log.core.trip_plan import select_date_strings
+from cairn_log.core.photo_sources import find_filename_collisions
+from cairn_log.core.trip_plan import scan_localized_media, select_date_strings
 from cairn_log.domain.geo import haversine_ft
 
 
@@ -66,17 +65,8 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     tracks = load_gpx_dir_resolved(active_cfg.paths.gpx_dir, active_cfg)
     gpx_by_date = {str(t["date_local"]): t for t in tracks}
 
-    scan = scan_media_files(active_cfg.paths.photos_dir, active_cfg)
-    items_by_date: dict[str, list[dict[str, Any]]] = {}
-    for mf in scan.media_files:
-        item = extract_media_item(mf.path, mf.parent_folder_name, active_cfg)
-        if item is not None and item.get("time_utc") is not None:
-            t_utc = item["time_utc"]
-            item["ts"] = float(t_utc.timestamp())
-            item["time_local"] = t_utc.astimezone(active_cfg.trip.tz)
-            d_str = item["time_local"].strftime("%Y-%m-%d")
-            if in_date_range(d_str, scan.plan.date_range):
-                items_by_date.setdefault(d_str, []).append(item)
+    localized = scan_localized_media(active_cfg.paths.photos_dir, active_cfg)
+    items_by_date = localized.items_by_date
 
     all_dates = sorted(set(gpx_by_date.keys()) | set(items_by_date.keys()))
     if not all_dates:
@@ -97,7 +87,7 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
 
     for d_str in target_dates:
         gpx = gpx_by_date.get(d_str)
-        day_items = sorted(items_by_date.get(d_str, []), key=lambda x: float(x["ts"]))
+        day_items = items_by_date.get(d_str, [])
         geo_items = [it for it in day_items if it.get("exif_lat") is not None and it.get("exif_lon") is not None]
 
         if gpx is None:

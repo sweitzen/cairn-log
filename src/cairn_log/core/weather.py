@@ -25,8 +25,8 @@ from typing import Any
 
 from cairn_log.config import CairnConfig
 from cairn_log.core.gpx_io import load_gpx_dir_resolved
-from cairn_log.core.telemetry_db import (
-    TelemetryDB,
+from cairn_log.core.telemetry_db import TelemetryDB
+from cairn_log.domain.telemetry_models import (
     WeatherRow,
     dt_to_utc_ms,
     utc_ms_to_dt,
@@ -606,7 +606,7 @@ def analyze_trip_weather(
 
     return TripWeatherReport(
         trip_slug=cfg.trip_slug,
-        tz_label=cfg.trip.tz_label,
+        tz_label=cfg.trip.tz_label_for(dates[0]),
         sources=sources,
         is_dual_sensor=is_dual,
         primary_id=primary_id,

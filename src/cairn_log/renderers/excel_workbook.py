@@ -91,7 +91,8 @@ def build_trip_excel_workbook(
     ws_sum = wb.active
     ws_sum.title = "Summary"
     used_names: set[str] = {"Summary"}
-    tz_lbl = cfg.trip.tz_label
+    first_date = str(gpx_days[0]["date_local"]) if gpx_days else None
+    tz_lbl = cfg.trip.tz_label_for(first_date)
 
     sum_headers = [
         "Day",

@@ -21,7 +21,7 @@ from cairn_log.core.biometrics import analyze_trip_biometrics, archive_biometric
 from cairn_log.core.energy import analyze_trip_energy, save_resolved_energy_snapshot
 from cairn_log.core.gpx_io import load_gpx_dir_resolved
 from cairn_log.core.weather import archive_weather_slice
-from cairn_log.domain.constants import RESOLVED_ENERGY_RELPATH, TRIP_LOCK_FILENAME
+from cairn_log.domain.constants import RESOLVED_ENERGY_FILENAME, TRIP_LOCK_FILENAME
 
 
 @dataclass
@@ -80,7 +80,7 @@ def archive_trip_workspace(
     if include_energy and cfg.energy.enabled and tracks:
         en_rep = analyze_trip_energy(cfg, gpx_tracks=tracks, bio_report=bio_rep)
         if en_rep is not None:
-            snap_target = cfg.trip_root / RESOLVED_ENERGY_RELPATH
+            snap_target = cfg.paths.energy_dir / RESOLVED_ENERGY_FILENAME
             if dry_run:
                 out.energy_snapshot = snap_target
             else:

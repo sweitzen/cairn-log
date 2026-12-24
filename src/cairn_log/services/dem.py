@@ -20,25 +20,17 @@ import urllib.request
 
 from PIL import Image
 
-from cairn_log import USER_AGENT
-from cairn_log.domain.geo import FT_PER_M, lonlat_to_mercator, mercator_to_lonlat
+from cairn_log.domain.constants import USER_AGENT
+from cairn_log.domain.geo import (
+    FT_PER_M,
+    coords_in_us_3dep_bounds,
+    lonlat_to_mercator,
+    mercator_to_lonlat,
+)
 
 USGS_3DEP_EXPORT_URL = (
     "https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage"
 )
-
-
-def coords_in_us_3dep_bounds(latlon_pts: list[tuple[float, float]]) -> bool:
-    """Return ``True`` if all ``(lat, lon)`` coordinates fall inside USGS 3DEP coverage."""
-    if not latlon_pts:
-        return False
-    for lat, lon in latlon_pts:
-        in_conus_ak = (24.0 <= lat <= 72.0) and (-170.0 <= lon <= -65.0)
-        in_hi = (18.5 <= lat <= 22.5) and (-161.0 <= lon <= -154.0)
-        in_pr_vi = (17.5 <= lat <= 18.7) and (-68.0 <= lon <= -64.5)
-        if not (in_conus_ak or in_hi or in_pr_vi):
-            return False
-    return True
 
 
 def _gaussian_smooth_2d(arr: Any, sigma: float = 1.15) -> Any:
@@ -146,7 +138,7 @@ def fetch_cached_dem_grid(
     return smoothed_m * FT_PER_M
 
 
-def bilinear_sample_dem_ft(
+def bilinear_sample_dem_m(
     dem_ft: Any,
     bounds: tuple[float, float, float, float],
     lat: float,

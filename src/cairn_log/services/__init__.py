@@ -10,11 +10,8 @@ execution. Modules in ``cairn_log.services`` never import ``core/``,
 
 from __future__ import annotations
 
-from cairn_log.services.dem import (
-    bilinear_sample_dem_ft,
-    coords_in_us_3dep_bounds,
-    fetch_cached_dem_grid,
-)
+from cairn_log.domain.geo import coords_in_us_3dep_bounds
+from cairn_log.services.dem import bilinear_sample_dem_m, fetch_cached_dem_grid
 from cairn_log.services.exiftool import (
     build_exiftool_record,
     resolve_exiftool_binary,
@@ -50,7 +47,7 @@ __all__ = [
     "RoutedLeg",
     "TileLayerDef",
     "TrackPointRec",
-    "bilinear_sample_dem_ft",
+    "bilinear_sample_dem_m",
     "build_exiftool_record",
     "classify_leg_profile",
     "coords_in_us_3dep_bounds",

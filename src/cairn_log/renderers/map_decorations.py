@@ -51,6 +51,15 @@ END_PIN_HEX = "#EF4444"
 CAMP_PIN_HEX = "#F59E0B"
 
 
+def build_hud_avoid_boxes_px(panel_w_px: int, panel_h_px: int) -> list[tuple[float, float, float, float]]:
+    """Return screen-space pixel bounding boxes reserved for scale bar, North arrow, and attribution HUD."""
+    return [
+        (0.0, panel_h_px - 92.0, min(panel_w_px * 0.32, 360.0), float(panel_h_px)),
+        (panel_w_px - 105.0, 0.0, float(panel_w_px), 115.0),
+        (panel_w_px - 440.0, panel_h_px - 38.0, float(panel_w_px), float(panel_h_px)),
+    ]
+
+
 def draw_scale_bar_and_north_arrow(
     ax: Any,
     bounds: tuple[float, float, float, float],
@@ -166,9 +175,7 @@ def draw_named_waypoints(
     candidates.sort(key=lambda item: (item["priority"], item["name"].lower()))
 
     occupied: list[tuple[float, float, float, float]] = [
-        (0.0, panel_h_px - 92.0, min(panel_w_px * 0.30, 350.0), float(panel_h_px)),
-        (panel_w_px - 102.0, 0.0, float(panel_w_px), 112.0),
-        (panel_w_px - 440.0, panel_h_px - 36.0, float(panel_w_px), float(panel_h_px)),
+        *build_hud_avoid_boxes_px(panel_w_px, panel_h_px),
         *(avoid_boxes_px or []),
     ]
 

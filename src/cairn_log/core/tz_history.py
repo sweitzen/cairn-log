@@ -15,6 +15,7 @@ import json
 from pathlib import Path
 
 from cairn_log.config import CairnConfig
+from cairn_log.domain.telemetry_models import parse_iso_utc
 from cairn_log.domain.time_windows import (
     TravelTzWindow,
     parse_tz_window_spec,
@@ -22,20 +23,6 @@ from cairn_log.domain.time_windows import (
     resolve_timezone,
 )
 from cairn_log.domain.yaml_io import load_yaml_file
-
-
-def _parse_iso_utc(raw: object) -> datetime | None:
-    """Parse an ISO-8601 timestamp string into an aware UTC ``datetime``."""
-    if not raw:
-        return None
-    text = str(raw).strip()
-    if text.endswith(("Z", "z")):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
 def _offset_min_label(offset_min: int) -> tuple[tzinfo, str]:
@@ -68,8 +55,8 @@ def extract_timeline_tz_windows(
     for seg in segments:
         if not isinstance(seg, dict):
             continue
-        s_utc = _parse_iso_utc(seg.get("startTime"))
-        e_utc = _parse_iso_utc(seg.get("endTime"))
+        s_utc = parse_iso_utc(seg.get("startTime"))
+        e_utc = parse_iso_utc(seg.get("endTime"))
         s_off = seg.get("startTimeTimezoneUtcOffsetMinutes")
         e_off = seg.get("endTimeTimezoneUtcOffsetMinutes")
         if s_utc is not None and isinstance(s_off, (int, float)):

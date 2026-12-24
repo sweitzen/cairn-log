@@ -11,6 +11,7 @@ Renders publication-ready dark-slate topographic JPEG cards:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 from pathlib import Path
 from typing import Any
@@ -59,6 +60,19 @@ from cairn_log.services.tiles import (
 )
 
 
+@dataclass
+class _MapCanvasContext:
+    """Initialized Matplotlib figure, map/elevation axes, Mercator bounds, and index contours."""
+
+    fig: Any
+    ax_map: Any
+    ax_ele: Any | None
+    panel_w_px: int
+    panel_h_px: int
+    bounds: tuple[float, float, float, float]
+    contour_polylines: list[tuple[int, list[tuple[float, float]]]]
+
+
 def prepare_unit_for_mapping(
     unit: dict[str, Any],
     date_str: str,
@@ -67,7 +81,7 @@ def prepare_unit_for_mapping(
 ) -> dict[str, Any]:
     """Align unit items with culled ``output/<date>/<unit>/`` files, indices, and 3-tier bearings."""
     unit_id = unit["unit_id"]
-    items = list(unit["items"])
+    items = list(unit.get("items") or [])
 
     exported_dir = cfg.paths.output_dir / date_str / unit_id
     if exported_dir.is_dir():
@@ -107,6 +121,22 @@ def prepare_unit_for_mapping(
             "bearings": bearings,
         })
 
+    if not prepared_items:
+        mile_s = float(unit.get("mile_start", 0.0))
+        mile_e = float(unit.get("mile_end", mile_s))
+        mile_span = max(0.0, mile_e - mile_s)
+        return {
+            **unit,
+            "title": desc.title if (desc and desc.title) else None,
+            "prepared_items": [],
+            "plottable_items": [],
+            "kept_count": 0,
+            "mile_start": mile_s,
+            "mile_end": mile_e,
+            "mile_span": mile_span,
+            "is_stationary": (mile_span < 0.02) or (unit.get("phase_str") in {"PRE", "POST"}),
+        }
+
     first, last = prepared_items[0], prepared_items[-1]
     mile_start = float(first.get("cum_mi", 0.0))
     mile_end = float(last.get("cum_mi", 0.0))
@@ -134,33 +164,27 @@ def prepare_unit_for_mapping(
     }
 
 
-def render_day_overview_map(
-    day_plan: dict[str, Any],
-    prepared_units: list[dict[str, Any]],
-    waypoints: list[dict[str, Any]],
+def _init_map_card_canvas(
+    frame_lonlat_pts: list[tuple[float, float]],
     preset: BasemapPreset,
-    out_path: Path,
     cfg: CairnConfig,
     *,
-    offline: bool = False,
-) -> None:
-    """Render ``DayXX_overview_map.jpg`` showing the full day's route and unit Start/Stop pins."""
+    with_elevation: bool,
+    pad_frac: float,
+    min_span_mi: float,
+    is_overview: bool,
+    offline: bool,
+) -> _MapCanvasContext:
+    """Create the dark-slate Matplotlib card, fetch DEM/tiles, and draw basemap + 3DEP contours."""
     import matplotlib
 
     matplotlib.use("Agg")
     from matplotlib.gridspec import GridSpec
-    from matplotlib.lines import Line2D
     import matplotlib.pyplot as plt
 
-    gpx = day_plan["gpx"]
-    pts = gpx["points"]
-    if not pts:
-        return
-
     mp = cfg.maps
-    tz_lbl = cfg.trip.tz_label
     fig = plt.figure(figsize=(mp.width_px / mp.dpi, mp.height_px / mp.dpi), dpi=mp.dpi, facecolor=CARD_BG_HEX)
-    if mp.include_elevation_profile:
+    if with_elevation:
         gs = GridSpec(2, 1, figure=fig, height_ratios=[0.74, 0.26], hspace=0.15, left=0.06, right=0.98, top=0.840, bottom=0.06)
         ax_map = fig.add_subplot(gs[0])
         ax_ele = fig.add_subplot(gs[1])
@@ -174,10 +198,10 @@ def render_day_overview_map(
     panel_h_px = max(200, int(round(pos.height * mp.height_px)))
 
     bounds = compute_framed_mercator_bounds(
-        [(p["lon"], p["lat"]) for p in pts],
+        frame_lonlat_pts,
         aspect_w_over_h=panel_w_px / panel_h_px,
-        pad_frac=0.14,
-        min_span_mi=max(0.5, mp.min_unit_span_mi),
+        pad_frac=pad_frac,
+        min_span_mi=min_span_mi,
     )
 
     use_dem = (
@@ -195,7 +219,7 @@ def render_day_overview_map(
         panel_h_px,
         mp.tile_cache_dir,
         offline=offline,
-        is_overview=True,
+        is_overview=is_overview,
         contour_mode=mp.contour_mode,
         contour_color=mp.contour_color,
         contour_casing=mp.contour_casing,
@@ -205,14 +229,110 @@ def render_day_overview_map(
         skip_raster_contours=(dem_ft is not None),
     )
     xmin, xmax, ymin, ymax = bounds
-    span_x, span_y = xmax - xmin, ymax - ymin
-
     if had_tiles:
         ax_map.imshow(basemap_img, extent=(xmin, xmax, ymin, ymax), origin="upper", interpolation="bilinear", zorder=0)
     else:
         draw_offline_grid_fallback(ax_map, bounds)
 
-    contour_polylines = draw_dem_contours(ax_map, dem_ft, bounds, panel_w_px, panel_h_px, cfg, is_overview=True) if dem_ft is not None else []
+    contour_polylines = (
+        draw_dem_contours(ax_map, dem_ft, bounds, panel_w_px, panel_h_px, cfg, is_overview=is_overview)
+        if dem_ft is not None
+        else []
+    )
+    return _MapCanvasContext(
+        fig=fig,
+        ax_map=ax_map,
+        ax_ele=ax_ele,
+        panel_w_px=panel_w_px,
+        panel_h_px=panel_h_px,
+        bounds=bounds,
+        contour_polylines=contour_polylines,
+    )
+
+
+def _finalize_map_axes_and_overlays(
+    ctx: _MapCanvasContext,
+    waypoints: list[dict[str, Any]],
+    preset: BasemapPreset,
+    cfg: CairnConfig,
+    *,
+    avoid_boxes_px: list[tuple[float, float, float, float]],
+    track_pts_px: list[tuple[float, float]],
+    max_wpt_labels: int,
+    is_overview: bool,
+    offline: bool,
+) -> None:
+    """Render GNIS/waypoint labels, contour elevation labels, HUD scale/North arrow, and axis borders."""
+    mp = cfg.maps
+    gnis_feats = fetch_gnis_features(ctx.bounds, mp.tile_cache_dir, offline=offline) if mp.show_gnis_features else []
+    wpt_boxes = draw_named_waypoints(
+        ctx.ax_map,
+        waypoints,
+        ctx.bounds,
+        panel_w_px=ctx.panel_w_px,
+        panel_h_px=ctx.panel_h_px,
+        gnis_features=gnis_feats,
+        avoid_boxes_px=avoid_boxes_px,
+        max_labels=max_wpt_labels,
+    )
+    if ctx.contour_polylines:
+        draw_dynamic_contour_labels(
+            ctx.ax_map,
+            ctx.contour_polylines,
+            ctx.bounds,
+            panel_w_px=ctx.panel_w_px,
+            panel_h_px=ctx.panel_h_px,
+            avoid_boxes_px=avoid_boxes_px + wpt_boxes,
+            track_pts_px=track_pts_px,
+            cfg=cfg,
+            is_overview=is_overview,
+        )
+    draw_scale_bar_and_north_arrow(ctx.ax_map, ctx.bounds, preset.attribution)
+
+    xmin, xmax, ymin, ymax = ctx.bounds
+    ctx.ax_map.set_xlim(xmin, xmax)
+    ctx.ax_map.set_ylim(ymin, ymax)
+    ctx.ax_map.set_aspect("equal", adjustable="box")
+    ctx.ax_map.set_xticks([])
+    ctx.ax_map.set_yticks([])
+    for spine in ctx.ax_map.spines.values():
+        spine.set_color(BORDER_HEX)
+
+
+def render_day_overview_map(
+    day_plan: dict[str, Any],
+    prepared_units: list[dict[str, Any]],
+    waypoints: list[dict[str, Any]],
+    preset: BasemapPreset,
+    out_path: Path,
+    cfg: CairnConfig,
+    *,
+    offline: bool = False,
+) -> None:
+    """Render ``DayXX_overview_map.jpg`` showing the full day's route and unit Start/Stop pins."""
+    from matplotlib.lines import Line2D
+    import matplotlib.pyplot as plt
+
+    gpx = day_plan["gpx"]
+    pts = gpx["points"]
+    if not pts:
+        return
+
+    mp = cfg.maps
+    tz_lbl = cfg.trip.tz_label_for(day_plan["date_str"])
+    ctx = _init_map_card_canvas(
+        [(p["lon"], p["lat"]) for p in pts],
+        preset,
+        cfg,
+        with_elevation=mp.include_elevation_profile,
+        pad_frac=0.14,
+        min_span_mi=max(0.5, mp.min_unit_span_mi),
+        is_overview=True,
+        offline=offline,
+    )
+    xmin, xmax, ymin, ymax = ctx.bounds
+    span_x, span_y = xmax - xmin, ymax - ymin
+    ax_map = ctx.ax_map
     is_breadcrumb = is_breadcrumb_gpx(gpx)
 
     tx, ty = zip(*(lonlat_to_mercator(p["lon"], p["lat"]) for p in pts))
@@ -274,30 +394,32 @@ def render_day_overview_map(
     ax_map.scatter([tx[0]], [ty[0]], s=90, facecolor=START_PIN_HEX, edgecolor="#FFFFFF", linewidth=1.8, zorder=19)
     ax_map.scatter([tx[-1]], [ty[-1]], s=90, facecolor=END_PIN_HEX, edgecolor="#FFFFFF", linewidth=1.8, zorder=19)
 
-    gnis_feats = fetch_gnis_features(bounds, mp.tile_cache_dir, offline=offline) if mp.show_gnis_features else []
     ov_avoid = [
-        ((ax0 - xmin) / span_x * panel_w_px - 18.0, (ymax - ay0) / span_y * panel_h_px - 18.0,
-         (ax0 - xmin) / span_x * panel_w_px + 18.0, (ymax - ay0) / span_y * panel_h_px + 18.0)
+        (
+            (ax0 - xmin) / span_x * ctx.panel_w_px - 18.0,
+            (ymax - ay0) / span_y * ctx.panel_h_px - 18.0,
+            (ax0 - xmin) / span_x * ctx.panel_w_px + 18.0,
+            (ymax - ay0) / span_y * ctx.panel_h_px + 18.0,
+        )
         for ax0, ay0 in label_anchors
     ]
-    wpt_boxes = draw_named_waypoints(ax_map, waypoints, bounds, panel_w_px=panel_w_px, panel_h_px=panel_h_px, gnis_features=gnis_feats, avoid_boxes_px=ov_avoid, max_labels=16)
-    if contour_polylines:
-        ov_trk_px = [((mx0 - xmin) / span_x * panel_w_px, (ymax - my0) / span_y * panel_h_px) for mx0, my0 in zip(tx, ty)]
-        draw_dynamic_contour_labels(ax_map, contour_polylines, bounds, panel_w_px=panel_w_px, panel_h_px=panel_h_px, avoid_boxes_px=ov_avoid + wpt_boxes, track_pts_px=ov_trk_px, cfg=cfg, is_overview=True)
-    draw_scale_bar_and_north_arrow(ax_map, bounds, preset.attribution)
-
-    ax_map.set_xlim(xmin, xmax)
-    ax_map.set_ylim(ymin, ymax)
-    ax_map.set_aspect("equal", adjustable="box")
-    ax_map.set_xticks([])
-    ax_map.set_yticks([])
-    for spine in ax_map.spines.values():
-        spine.set_color(BORDER_HEX)
+    ov_trk_px = [((mx0 - xmin) / span_x * ctx.panel_w_px, (ymax - my0) / span_y * ctx.panel_h_px) for mx0, my0 in zip(tx, ty)]
+    _finalize_map_axes_and_overlays(
+        ctx,
+        waypoints,
+        preset,
+        cfg,
+        avoid_boxes_px=ov_avoid,
+        track_pts_px=ov_trk_px,
+        max_wpt_labels=16,
+        is_overview=True,
+        offline=offline,
+    )
 
     net_ele = float(gpx["end_ele_ft"]) - float(gpx["start_ele_ft"])
     total_items = sum(u["kept_count"] for u in prepared_units)
-    fig.text(0.04, 0.968, f"Day {day_plan['day_num']:02d} Overview — {gpx['route_title']}", color=TEXT_PRIMARY_HEX, fontsize=14.5, fontweight="bold", ha="left", va="top")
-    fig.text(
+    ctx.fig.text(0.04, 0.968, f"Day {day_plan['day_num']:02d} Overview — {gpx['route_title']}", color=TEXT_PRIMARY_HEX, fontsize=14.5, fontweight="bold", ha="left", va="top")
+    ctx.fig.text(
         0.04,
         0.924,
         f"{day_plan['date_str']}  |  {gpx['start_local']:%H:%M}–{gpx['end_local']:%H:%M} {tz_lbl}  |  "
@@ -317,13 +439,13 @@ def render_day_overview_map(
     ]
     if any(u["is_stationary"] and not u["is_offsite"] for u in prepared_units):
         ov_handles.append(Line2D([0], [0], marker="s", color="none", markerfacecolor=CAMP_PIN_HEX, markeredgecolor="#0F172A", markersize=7.0, label="Camp / Night Unit"))
-    fig.legend(handles=ov_handles, loc="center left", bbox_to_anchor=(0.036, 0.874), ncol=len(ov_handles), frameon=False, fontsize=8.3, labelcolor="#CBD5E1")
+    ctx.fig.legend(handles=ov_handles, loc="center left", bbox_to_anchor=(0.036, 0.874), ncol=len(ov_handles), frameon=False, fontsize=8.3, labelcolor="#CBD5E1")
 
-    if ax_ele is not None:
-        draw_elevation_panel(ax_ele, gpx, cfg, overview_units=prepared_units)
+    if ctx.ax_ele is not None:
+        draw_elevation_panel(ctx.ax_ele, gpx, cfg, overview_units=prepared_units)
 
-    save_figure_jpeg(fig, out_path, mp.dpi, mp.jpeg_quality)
-    plt.close(fig)
+    save_figure_jpeg(ctx.fig, out_path, mp.dpi, mp.jpeg_quality)
+    plt.close(ctx.fig)
 
 
 def render_unit_map(
@@ -337,10 +459,6 @@ def render_unit_map(
     offline: bool = False,
 ) -> tuple[int, int]:
     """Render zoomed ``DayXX_YY_map.jpg`` and return ``(num_clusters, num_wedges)``."""
-    import matplotlib
-
-    matplotlib.use("Agg")
-    from matplotlib.gridspec import GridSpec
     from matplotlib.lines import Line2D
     from matplotlib.patches import Circle, Patch, Wedge
     import matplotlib.pyplot as plt
@@ -348,21 +466,7 @@ def render_unit_map(
     gpx = day_plan["gpx"]
     pts = gpx["points"]
     mp = cfg.maps
-    tz_lbl = cfg.trip.tz_label
-
-    fig = plt.figure(figsize=(mp.width_px / mp.dpi, mp.height_px / mp.dpi), dpi=mp.dpi, facecolor=CARD_BG_HEX)
-    if mp.include_elevation_profile and not unit["is_offsite"]:
-        gs = GridSpec(2, 1, figure=fig, height_ratios=[0.74, 0.26], hspace=0.15, left=0.06, right=0.98, top=0.840, bottom=0.06)
-        ax_map = fig.add_subplot(gs[0])
-        ax_ele = fig.add_subplot(gs[1])
-    else:
-        gs = GridSpec(1, 1, figure=fig, left=0.04, right=0.98, top=0.840, bottom=0.04)
-        ax_map = fig.add_subplot(gs[0])
-        ax_ele = None
-
-    pos = ax_map.get_position()
-    panel_w_px = max(300, int(round(pos.width * mp.width_px)))
-    panel_h_px = max(200, int(round(pos.height * mp.height_px)))
+    tz_lbl = cfg.trip.tz_label_for(day_plan["date_str"])
 
     u_slice = slice_gpx_points_for_unit(gpx, unit)
     plottable = unit["plottable_items"]
@@ -375,46 +479,19 @@ def render_unit_map(
         elif pts:
             frame_pts.extend((p["lon"], p["lat"]) for p in pts)
 
-    bounds = compute_framed_mercator_bounds(
+    ctx = _init_map_card_canvas(
         frame_pts,
-        aspect_w_over_h=panel_w_px / panel_h_px,
+        preset,
+        cfg,
+        with_elevation=(mp.include_elevation_profile and not unit["is_offsite"]),
         pad_frac=0.24,
         min_span_mi=mp.min_unit_span_mi,
-    )
-
-    use_dem = (
-        preset_supports_usgs_contours(preset)
-        and mp.contour_source == "3dep_dem"
-        and mp.contour_mode != "off"
-        and mp.contour_opacity > 0.0
-    )
-    dem_ft = fetch_cached_dem_grid(bounds, panel_w_px, panel_h_px, mp.tile_cache_dir, offline=offline) if use_dem else None
-
-    basemap_img, had_tiles = fetch_basemap_image(
-        preset,
-        bounds,
-        panel_w_px,
-        panel_h_px,
-        mp.tile_cache_dir,
-        offline=offline,
         is_overview=False,
-        contour_mode=mp.contour_mode,
-        contour_color=mp.contour_color,
-        contour_casing=mp.contour_casing,
-        contour_casing_opacity=mp.contour_casing_opacity,
-        contour_opacity=mp.contour_opacity,
-        contour_max_density=mp.contour_max_density,
-        skip_raster_contours=(dem_ft is not None),
+        offline=offline,
     )
-    xmin, xmax, ymin, ymax = bounds
+    xmin, xmax, ymin, ymax = ctx.bounds
     span_x, span_y = xmax - xmin, ymax - ymin
-
-    if had_tiles:
-        ax_map.imshow(basemap_img, extent=(xmin, xmax, ymin, ymax), origin="upper", interpolation="bilinear", zorder=0)
-    else:
-        draw_offline_grid_fallback(ax_map, bounds)
-
-    contour_polylines = draw_dem_contours(ax_map, dem_ft, bounds, panel_w_px, panel_h_px, cfg, is_overview=False) if dem_ft is not None else []
+    ax_map = ctx.ax_map
     is_breadcrumb = is_breadcrumb_gpx(gpx)
 
     context_pts_px: list[tuple[float, float]] = []
@@ -423,7 +500,7 @@ def render_unit_map(
         ax_map.plot(tx, ty, color="#0F172A", linewidth=4.4, alpha=0.68, solid_capstyle="round", zorder=3)
         ax_map.plot(tx, ty, color=mp.track_context_color, linewidth=1.9, alpha=0.78, linestyle="--", zorder=4)
         context_pts_px = [
-            ((mx0 - xmin) / span_x * panel_w_px, (ymax - my0) / span_y * panel_h_px)
+            ((mx0 - xmin) / span_x * ctx.panel_w_px, (ymax - my0) / span_y * ctx.panel_h_px)
             for mx0, my0 in zip(tx, ty)
             if xmin <= mx0 <= xmax and ymin <= my0 <= ymax
         ]
@@ -439,9 +516,9 @@ def render_unit_map(
         ax_map.plot(ux, uy, color=mp.track_highlight_color, linewidth=3.8, alpha=0.98, linestyle=ls_u, zorder=7)
         ax_map.scatter([ux[0]], [uy[0]], s=96, facecolor=START_PIN_HEX, edgecolor="#FFFFFF", linewidth=1.8, zorder=19)
         ax_map.scatter([ux[-1]], [uy[-1]], s=96, facecolor=END_PIN_HEX, edgecolor="#FFFFFF", linewidth=1.8, zorder=19)
-        start_px = ((ux[0] - xmin) / span_x * panel_w_px, (ymax - uy[0]) / span_y * panel_h_px)
-        end_px = ((ux[-1] - xmin) / span_x * panel_w_px, (ymax - uy[-1]) / span_y * panel_h_px)
-        track_pts_px = [((mx0 - xmin) / span_x * panel_w_px, (ymax - my0) / span_y * panel_h_px) for mx0, my0 in zip(ux, uy)]
+        start_px = ((ux[0] - xmin) / span_x * ctx.panel_w_px, (ymax - uy[0]) / span_y * ctx.panel_h_px)
+        end_px = ((ux[-1] - xmin) / span_x * ctx.panel_w_px, (ymax - uy[-1]) / span_y * ctx.panel_h_px)
+        track_pts_px = [((mx0 - xmin) / span_x * ctx.panel_w_px, (ymax - my0) / span_y * ctx.panel_h_px) for mx0, my0 in zip(ux, uy)]
     elif unit["is_stationary"] and not unit["is_offsite"]:
         lat, lon, _ = unit["start_coords"]
         if lat is not None and lon is not None:
@@ -449,11 +526,11 @@ def render_unit_map(
             ax_map.scatter([cx], [cy], s=180, facecolor="none", edgecolor=CAMP_PIN_HEX, linewidth=2.6, zorder=8)
         track_pts_px = context_pts_px
 
-    clusters = cluster_pins_screen_space(plottable, bounds, panel_w_px, panel_h_px, mp.pin_cluster_px)
+    clusters = cluster_pins_screen_space(plottable, ctx.bounds, ctx.panel_w_px, ctx.panel_h_px, mp.pin_cluster_px)
     cluster_wedges = [merge_cluster_wedges(cl.bearings) for cl in clusters]
-    placements = place_unit_pin_badges(clusters, cluster_wedges, bounds, panel_w_px, panel_h_px, start_px, end_px, track_pts_px)
+    placements = place_unit_pin_badges(clusters, cluster_wedges, ctx.bounds, ctx.panel_w_px, ctx.panel_h_px, start_px, end_px, track_pts_px)
 
-    mpp_x = span_x / panel_w_px
+    mpp_x = span_x / ctx.panel_w_px
     wedge_r = 46.0 * mpp_x
     halo_r = 34.0 * mpp_x
     total_wedges = 0
@@ -484,7 +561,6 @@ def render_unit_map(
         box_style = "circle,pad=0.28" if is_single else "round,pad=0.26,rounding_size=0.45"
         ax_map.text(bx, by, lbl, color="#FFFFFF", fontsize=8.2 if len(lbl) <= 4 else 7.4, fontweight="bold", ha="center", va="center", bbox={"boxstyle": box_style, "facecolor": pin_fill, "edgecolor": "#FFFFFF", "linewidth": 1.4}, zorder=20)
 
-    gnis_feats = fetch_gnis_features(bounds, mp.tile_cache_dir, offline=offline) if mp.show_gnis_features else []
     unit_avoid: list[tuple[float, float, float, float]] = []
     if start_px is not None:
         unit_avoid.append((start_px[0] - 15.0, start_px[1] - 15.0, start_px[0] + 15.0, start_px[1] + 15.0))
@@ -492,22 +568,21 @@ def render_unit_map(
         unit_avoid.append((end_px[0] - 15.0, end_px[1] - 15.0, end_px[0] + 15.0, end_px[1] + 15.0))
     for cl, (bx, by, _, _) in zip(clusters, placements):
         unit_avoid.append((cl.px - 12.0, cl.py - 12.0, cl.px + 12.0, cl.py + 12.0))
-        bpx, bpy = (bx - xmin) / span_x * panel_w_px, (ymax - by) / span_y * panel_h_px
+        bpx, bpy = (bx - xmin) / span_x * ctx.panel_w_px, (ymax - by) / span_y * ctx.panel_h_px
         hw_i, hh_i = estimate_badge_half_size_px(cl.label, len(cl.indices) == 1 and len(cl.label) <= 2)
         unit_avoid.append((bpx - hw_i - 4.0, bpy - hh_i - 4.0, bpx + hw_i + 4.0, bpy + hh_i + 4.0))
 
-    wpt_boxes = draw_named_waypoints(ax_map, waypoints, bounds, panel_w_px=panel_w_px, panel_h_px=panel_h_px, gnis_features=gnis_feats, avoid_boxes_px=unit_avoid, max_labels=10)
-    if contour_polylines:
-        draw_dynamic_contour_labels(ax_map, contour_polylines, bounds, panel_w_px=panel_w_px, panel_h_px=panel_h_px, avoid_boxes_px=unit_avoid + wpt_boxes, track_pts_px=track_pts_px, cfg=cfg, is_overview=False)
-    draw_scale_bar_and_north_arrow(ax_map, bounds, preset.attribution)
-
-    ax_map.set_xlim(xmin, xmax)
-    ax_map.set_ylim(ymin, ymax)
-    ax_map.set_aspect("equal", adjustable="box")
-    ax_map.set_xticks([])
-    ax_map.set_yticks([])
-    for spine in ax_map.spines.values():
-        spine.set_color(BORDER_HEX)
+    _finalize_map_axes_and_overlays(
+        ctx,
+        waypoints,
+        preset,
+        cfg,
+        avoid_boxes_px=unit_avoid,
+        track_pts_px=track_pts_px,
+        max_wpt_labels=10,
+        is_overview=False,
+        offline=offline,
+    )
 
     title_txt = f"{unit['unit_id']} — {unit['title']}" if unit["title"] else f"{unit['unit_id']} — {gpx['route_title']}"
     if len(title_txt) > 84:
@@ -519,8 +594,8 @@ def render_unit_map(
     if unit.get("ele_start") is not None and unit.get("ele_end") is not None:
         ele_str = f"  |  {unit['ele_start']:,.0f} → {unit['ele_end']:,.0f} ft" if abs(unit["ele_end"] - unit["ele_start"]) >= 15 else f"  |  {unit['ele_start']:,.0f} ft"
 
-    fig.text(0.04, 0.968, title_txt, color=TEXT_PRIMARY_HEX, fontsize=14.0, fontweight="bold", ha="left", va="top")
-    fig.text(0.04, 0.924, f"{day_plan['date_str']}  |  {unit['time_start']:%H:%M}–{unit['time_end']:%H:%M} {tz_lbl} ({unit['duration_str']})  |  {unit['kept_count']} items  |  Mile {mile_str}{ele_str}", color=TEXT_MUTED_HEX, fontsize=9.2, ha="left", va="top")
+    ctx.fig.text(0.04, 0.968, title_txt, color=TEXT_PRIMARY_HEX, fontsize=14.0, fontweight="bold", ha="left", va="top")
+    ctx.fig.text(0.04, 0.924, f"{day_plan['date_str']}  |  {unit['time_start']:%H:%M}–{unit['time_end']:%H:%M} {tz_lbl} ({unit['duration_str']})  |  {unit['kept_count']} items  |  Mile {mile_str}{ele_str}", color=TEXT_MUTED_HEX, fontsize=9.2, ha="left", va="top")
 
     unit_handles: list[Any] = [
         Line2D([0], [0], marker="o", color="none", markerfacecolor=mp.pin_photo_color, markeredgecolor="#FFFFFF", markersize=7.5, label="Photo Pin"),
@@ -531,11 +606,11 @@ def render_unit_map(
         unit_handles.append(Line2D([0], [0], marker="o", color="none", markerfacecolor=mp.pin_video_color, markeredgecolor="#FFFFFF", markersize=7.5, label="Incl. Video"))
     if total_wedges > 0:
         unit_handles.append(Patch(facecolor=mp.wedge_color, edgecolor="#0F172A", alpha=0.80, label="Camera View"))
-    fig.legend(handles=unit_handles, loc="center left", bbox_to_anchor=(0.036, 0.874), ncol=len(unit_handles), frameon=False, fontsize=8.3, labelcolor="#CBD5E1")
+    ctx.fig.legend(handles=unit_handles, loc="center left", bbox_to_anchor=(0.036, 0.874), ncol=len(unit_handles), frameon=False, fontsize=8.3, labelcolor="#CBD5E1")
 
-    if ax_ele is not None:
-        draw_elevation_panel(ax_ele, gpx, cfg, highlight_unit=unit)
+    if ctx.ax_ele is not None:
+        draw_elevation_panel(ctx.ax_ele, gpx, cfg, highlight_unit=unit)
 
-    save_figure_jpeg(fig, out_path, mp.dpi, mp.jpeg_quality)
-    plt.close(fig)
+    save_figure_jpeg(ctx.fig, out_path, mp.dpi, mp.jpeg_quality)
+    plt.close(ctx.fig)
     return len(clusters), total_wedges

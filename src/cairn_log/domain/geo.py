@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import re
+from typing import Sequence
 
 EARTH_R_M = 6371000.0
 MERCATOR_R_M = 6378137.0
@@ -177,3 +178,16 @@ def segments_intersect(
     o3 = _orientation(q1, q2, p1)
     o4 = _orientation(q1, q2, p2)
     return (o1 * o2 < 0.0) and (o3 * o4 < 0.0)
+
+
+def coords_in_us_3dep_bounds(latlon_pts: Sequence[tuple[float, float]]) -> bool:
+    """Return ``True`` if all ``(lat, lon)`` coordinates fall inside USGS 3DEP/GNIS coverage."""
+    if not latlon_pts:
+        return False
+    for lat, lon in latlon_pts:
+        in_conus_ak = (24.0 <= lat <= 72.0) and (-170.0 <= lon <= -65.0)
+        in_hi = (18.5 <= lat <= 22.5) and (-161.0 <= lon <= -154.0)
+        in_pr_vi = (17.5 <= lat <= 18.7) and (-68.0 <= lon <= -64.5)
+        if not (in_conus_ak or in_hi or in_pr_vi):
+            return False
+    return True

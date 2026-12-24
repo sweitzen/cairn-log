@@ -9,6 +9,7 @@ static HTML trip journal bundler, and ExifTool metadata tagger.
 
 from __future__ import annotations
 
-__version__ = "3.0.0"
-USER_AGENT = f"cairn-log/{__version__} (+https://github.com/sweitzen/cairn-log)"
+from cairn_log.domain.constants import PACKAGE_VERSION, USER_AGENT
+
+__version__ = PACKAGE_VERSION
 __all__ = ["USER_AGENT", "__version__"]

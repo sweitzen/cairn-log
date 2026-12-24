@@ -14,8 +14,15 @@ from datetime import datetime, tzinfo
 from pathlib import Path
 from typing import Any
 
-from cairn_log.domain.constants import DEFAULT_INSTAGRAM_MAX_CHARS, DEFAULT_IPTC_MAX_BYTES
-from cairn_log.domain.time_windows import format_utc_offset, resolve_timezone
+from cairn_log.domain.constants import (
+    DEFAULT_IMAGE_EXTS,
+    DEFAULT_INSTAGRAM_MAX_CHARS,
+    DEFAULT_IPTC_MAX_BYTES,
+    DEFAULT_VIDEO_EXTS,
+    JOURNAL_BASEMAP_CHOICES,
+    STATIC_BASEMAP_CHOICES,
+)
+from cairn_log.domain.time_windows import format_tz_label, resolve_timezone
 
 
 @dataclass(frozen=True)
@@ -26,24 +33,22 @@ class TripConfig:
     fallback_utc_offset_hours: float = 0.0
     timezone_label: str | None = None
     default_days: tuple[str, ...] | None = None
+    reference_date: str | None = field(default=None, metadata={"internal": True})
 
     @property
     def tz(self) -> tzinfo:
         """Resolved ``tzinfo`` object for the trip's local timezone."""
         return resolve_timezone(self.timezone, self.fallback_utc_offset_hours)
 
+    def tz_label_for(self, ref_dt: datetime | str | None = None) -> str:
+        """Return a DST-aware timezone abbreviation or UTC offset at ``ref_dt`` (or ``reference_date``)."""
+        probe = ref_dt if ref_dt is not None else self.reference_date
+        return format_tz_label(self.timezone, self.tz, explicit_label=self.timezone_label, ref_dt=probe)
+
     @property
     def tz_label(self) -> str:
-        """Human-readable timezone abbreviation or UTC offset string."""
-        if self.timezone_label:
-            return self.timezone_label
-        if self.timezone.strip().upper() in ("UTC", "Z", "ETC/UTC"):
-            return "UTC"
-        tz_obj = self.tz
-        sample_name = datetime(2026, 1, 15, 12, 0, tzinfo=tz_obj).tzname()
-        if sample_name and not sample_name.startswith(("UTC", "+", "-")):
-            return sample_name
-        return format_utc_offset(tz_obj)
+        """Human-readable timezone abbreviation or UTC offset string for the active trip."""
+        return self.tz_label_for()
 
 
 @dataclass(frozen=True)
@@ -64,12 +69,6 @@ class PathsConfig:
     output_dir: Path = field(default=Path("output"), metadata={"scope": "trip", "portable": True})
     shared_telemetry_db: Path = field(
         default=Path("shared/telemetry.sqlite"), metadata={"scope": "repo", "portable": False}
-    )
-    shared_weather_dir: Path = field(
-        default=Path("shared"), metadata={"scope": "repo", "portable": False}
-    )
-    shared_biometrics_dir: Path = field(
-        default=Path("shared"), metadata={"scope": "repo", "portable": False}
     )
     shared_timezone_windows: Path = field(
         default=Path("shared/timezone_windows.yml"), metadata={"scope": "repo", "portable": False}
@@ -99,8 +98,8 @@ class PathsConfig:
 class MediaConfig:
     """Supported image/video extensions, GPS Status detection, and non-destructive exclusions."""
 
-    image_exts: tuple[str, ...] = (".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".tif", ".tiff")
-    video_exts: tuple[str, ...] = (".mp4", ".mov", ".m4v")
+    image_exts: tuple[str, ...] = DEFAULT_IMAGE_EXTS
+    video_exts: tuple[str, ...] = DEFAULT_VIDEO_EXTS
     gps_status_token: str = "gps status"
     exclude_files: tuple[str, ...] | dict[str, tuple[str, ...]] = ()
 
@@ -330,7 +329,7 @@ class ExcelUploadConfig:
 class MapsConfig:
     """Annotated topographic map card dimensions, basemap, contours, and pin styling."""
 
-    basemap: str = "usgs_imagery_topo"
+    basemap: str = field(default="usgs_imagery_topo", metadata={"choices": STATIC_BASEMAP_CHOICES})
     show_gnis_features: bool = True
     contour_source: str = field(
         default="3dep_dem", metadata={"choices": ("3dep_dem", "usgs_raster")}
@@ -389,7 +388,7 @@ class JournalConfig:
     base_url: str | None = None
     og_image: str | None = None
     media_mode: str = field(default="web", metadata={"choices": ("web", "link-local")})
-    default_basemap: str = "Esri.Hybrid"
+    default_basemap: str = field(default="Esri.Hybrid", metadata={"choices": JOURNAL_BASEMAP_CHOICES})
     thumb_max_px: int = field(default=480, metadata={"min": 120})
     full_max_px: int = field(default=1920, metadata={"min": 320})
     webp_quality: int = field(default=84, metadata={"min": 30, "max": 100})

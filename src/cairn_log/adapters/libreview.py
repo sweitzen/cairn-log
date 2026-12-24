@@ -33,7 +33,7 @@ RECORD_TYPE_METRIC: dict[str, str] = {
 
 @dataclass(frozen=True)
 class LibreViewParseResult:
-    """Normalized glucose samples and diagnostic counts parsed from a LibreView CSV."""
+    """Normalized glucose samples and duplicate-hour overlap run counts from a LibreView CSV."""
 
     device: DeviceRecord
     samples: list[BioSampleRow]
@@ -221,7 +221,7 @@ def _deinterleave_serial_historic(
             idx += 1
             continue
 
-        # Collect contiguous duplicate-timestamp block (allowing singletons <= 10m inside block)
+        # Collect contiguous duplicate-timestamp run (consecutive duplicate pairs within <= 15m)
         run_end = idx
         while run_end + 1 < n:
             nxt_dt = sorted_times[run_end + 1]

@@ -20,6 +20,7 @@ from cairn_log.core.biometrics import (
     export_wide_biometrics_csv,
 )
 from cairn_log.core.gpx_io import load_gpx_dir_resolved
+from cairn_log.core.trip_plan import select_date_strings
 from cairn_log.renderers.charts import render_biometrics_chart
 from cairn_log.renderers.markdown_reports import format_biometrics_log_markdown
 
@@ -38,12 +39,6 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
         help="Enable or disable multi-panel biometrics PNG chart rendering.",
     )
     parser.add_argument(
-        "--raw-signals",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Enable or disable Timeline rawSignals vehicle screening.",
-    )
-    parser.add_argument(
         "--archive-slice",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -56,13 +51,12 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     active_cfg = cfg
     if args.gpx_dir is not None:
         active_cfg = replace(active_cfg, paths=replace(active_cfg.paths, gpx_dir=Path(args.gpx_dir).resolve()))
-    if args.raw_signals is not None:
-        active_cfg = replace(
-            active_cfg,
-            photo_gpx=replace(active_cfg.photo_gpx, timeline_include_raw_signals=bool(args.raw_signals)),
-        )
 
     tracks = load_gpx_dir_resolved(active_cfg.paths.gpx_dir, active_cfg)
+    if tracks and active_cfg.trip.default_days:
+        keep_dates = set(select_date_strings(sorted({str(t["date_local"]) for t in tracks}), None, False, active_cfg))
+        tracks = [t for t in tracks if str(t["date_local"]) in keep_dates]
+
     report = analyze_trip_biometrics(active_cfg, gpx_tracks=tracks)
     if report is None:
         print("No biometrics telemetry found for this trip (run 'cairn ingest' or check trips/<slug>/biometrics/).")

@@ -25,9 +25,9 @@ from cairn_log.config import CairnConfig
 from cairn_log.core.biometrics import (
     TripBiometricsReport,
     analyze_trip_biometrics,
-    resample_steps_to_bins,
+    is_vehicle_segment,
 )
-from cairn_log.core.gpx_io import load_gpx_dir_resolved
+from cairn_log.core.gpx_io import ensure_kinematic_points, load_gpx_dir_resolved
 from cairn_log.core.pack_state import (
     AthleteProfile,
     FuelLogModel,
@@ -37,13 +37,15 @@ from cairn_log.core.pack_state import (
     WaterEvent,
     load_fuel_log_model,
 )
-from cairn_log.core.telemetry_db import dt_to_utc_ms, utc_ms_to_iso
-from cairn_log.domain.constants import RESOLVED_ENERGY_RELPATH
-from cairn_log.domain.geo import FT_PER_M, KG_PER_LB
+from cairn_log.domain.constants import RESOLVED_ENERGY_FILENAME, RESOLVED_ENERGY_RELPATH
+from cairn_log.domain.geo import FT_PER_M, KG_PER_LB, m_to_mi
+from cairn_log.domain.telemetry_models import (
+    dt_to_utc_ms,
+    resample_steps_to_bins,
+    utc_ms_to_iso,
+)
 from cairn_log.domain.time_windows import iter_utc_hour_bins, local_day_bounds_utc, parse_local_hhmm
 from cairn_log.domain.yaml_io import dump_yaml_text
-
-RESOLVED_ENERGY_SNAPSHOT_FILENAME = "resolved_energy.yml"
 
 
 def looney_lcda_w_per_kg(
@@ -204,36 +206,6 @@ def _compute_rolling_grades_pct(
     return grades
 
 
-def _prepare_track_points(raw_trk: dict[str, Any], cfg: CairnConfig) -> list[dict[str, Any]]:
-    """Ensure ``raw_trk['points']`` carry ``step_dist_m``, ``step_dt_sec``, ``speed_mph``, and ``smooth_ele_ft``."""
-    from cairn_log.domain.geo import haversine_m, m_to_mi
-
-    pts = [dict(p) for p in (raw_trk.get("points") or [])]
-    if not pts:
-        return []
-    pts.sort(key=lambda p: p["ts"])
-    half = max(1, cfg.telemetry.ele_smooth_window) // 2
-    raw_eles = [p.get("smooth_ele_ft", p.get("ele_ft")) for p in pts]
-    for i, p in enumerate(pts):
-        if p.get("smooth_ele_ft") is None:
-            vals = [float(e) for e in raw_eles[max(0, i - half) : min(len(pts), i + half + 1)] if e is not None]
-            p["smooth_ele_ft"] = (sum(vals) / len(vals)) if vals else None
-        if i == 0:
-            p.setdefault("step_dist_m", 0.0)
-            p.setdefault("step_dt_sec", 0.0)
-            p.setdefault("speed_mph", 0.0)
-        else:
-            prev = pts[i - 1]
-            if "step_dist_m" not in p:
-                p["step_dist_m"] = haversine_m(prev["lat"], prev["lon"], p["lat"], p["lon"])
-            if "step_dt_sec" not in p:
-                p["step_dt_sec"] = max(0.0, float(p["ts"]) - float(prev["ts"]))
-            if "speed_mph" not in p:
-                dt_s = float(p["step_dt_sec"])
-                p["speed_mph"] = (m_to_mi(float(p["step_dist_m"])) / (dt_s / 3600.0)) if dt_s > 0.0 else 0.0
-    return pts
-
-
 def analyze_trip_energy(
     cfg: CairnConfig,
     *,
@@ -263,7 +235,7 @@ def analyze_trip_energy(
     tracks_by_date: dict[str, dict[str, Any]] = {}
     for trk in tracks:
         d_s = str(trk["date_local"])
-        tracks_by_date[d_s] = {**trk, "points": _prepare_track_points(trk, cfg)}
+        tracks_by_date[d_s] = {**trk, "points": ensure_kinematic_points(trk.get("points") or [], cfg)}
 
     timeline = PackStateTimeline(fuel_model, tracks_by_date, local_tz)
     ath = fuel_model.athlete
@@ -302,6 +274,7 @@ def analyze_trip_energy(
 
         # Evaluate each GPX segment: (s_ms, e_ms, rest_kcal, active_kcal)
         day_segs: list[tuple[int, int, float, float]] = []
+        foot_spans_ms: list[tuple[int, int]] = []
         veh_min = 0.0
         foot_m = 0.0
         trail_pack_weighted = 0.0
@@ -316,13 +289,7 @@ def analyze_trip_energy(
             spd_mps = d_m / dt_sec
             spd_mph = float(pts[idx].get("speed_mph", 0.0))
             st_cnt = seg_steps[idx - 1]
-            d_mi = d_m / 1609.344
-            steps_per_mi = (st_cnt / d_mi) if d_mi > 1e-4 else (st_cnt * 1000.0)
-
-            is_veh = (
-                spd_mph >= cfg.biometrics.vehicle_speed_mph
-                and ((not res_steps) or (steps_per_mi <= cfg.biometrics.vehicle_max_steps_per_mi))
-            )
+            is_veh = is_vehicle_segment(d_m, spd_mph, st_cnt, cfg.biometrics, has_step_stream=bool(res_steps))
             mid_ts = 0.5 * (s_ms + e_ms) / 1000.0
             snap = timeline.evaluate_at(mid_ts)
             pack_lb = snap.total_pack_lb
@@ -334,8 +301,10 @@ def analyze_trip_energy(
                 act_k = 0.0
             else:
                 foot_m += d_m
-                trail_pack_weighted += pack_lb * (e_ms - s_ms)
-                trail_dur_ms += (e_ms - s_ms)
+                if (e_ms - s_ms) <= 1_800_000:
+                    trail_pack_weighted += pack_lb * (e_ms - s_ms)
+                    trail_dur_ms += e_ms - s_ms
+                    foot_spans_ms.append((s_ms, e_ms))
                 is_stopped = spd_mps < 0.08 and ((not res_steps) or (st_cnt / max(0.1, dt_sec / 60.0)) <= 5.0)
                 eff_pack_kg = 0.0 if (is_stopped and fuel_model.rest_pack_off) else (pack_lb * KG_PER_LB)
                 load_ratio = eff_pack_kg / max(30.0, w_kg)
@@ -443,14 +412,19 @@ def analyze_trip_energy(
                 )
             )
 
-        # Optional Keytel HR active trail calorie estimate
-        day_hrs = [s for s in hr_samples if trk_s_ms <= s.ts_ms <= trk_e_ms]
+        # Optional Keytel HR active trail calorie estimate (excluding vehicle shuttles and >30m GPS gaps)
         hr_act_kcal: float | None = None
-        if len(day_hrs) >= 5 and trk_e_ms > trk_s_ms:
-            avg_hr = sum(s.value for s in day_hrs) / len(day_hrs)
-            dur_min = (trk_e_ms - trk_s_ms) / 60_000.0
-            gross_hr_kcal = keytel_hr_kcal_per_min(avg_hr, ath) * dur_min
-            hr_act_kcal = round(max(0.0, gross_hr_kcal - (dur_min * ath.bmr_kcal_day / 1440.0)), 1)
+        if foot_spans_ms and hr_samples:
+            day_hrs = [
+                s.value
+                for s in hr_samples
+                if any((sp0 - 30_000) <= s.ts_ms <= (sp1 + 30_000) for sp0, sp1 in foot_spans_ms)
+            ]
+            dur_min = sum(sp1 - sp0 for sp0, sp1 in foot_spans_ms) / 60_000.0
+            if len(day_hrs) >= 5 and dur_min > 0.0:
+                avg_hr = sum(day_hrs) / len(day_hrs)
+                gross_hr_kcal = keytel_hr_kcal_per_min(avg_hr, ath) * dur_min
+                hr_act_kcal = round(max(0.0, gross_hr_kcal - (dur_min * ath.bmr_kcal_day / 1440.0)), 1)
 
         bio_day = bio_days_by_date.get(d_str)
         garmin_kcal = bio_day.garmin_active_kcal if bio_day is not None else None
@@ -473,8 +447,8 @@ def analyze_trip_energy(
                 date_str=d_str,
                 route_title=str(trk.get("route_title") or d_str),
                 terrain_factor=eta,
-                distance_mi=round(foot_m / 1609.344, 2),
-                trail_hours=round(max(0.0, trk_e_ts - trk_s_ts) / 3600.0, 2),
+                distance_mi=round(m_to_mi(foot_m), 2),
+                trail_hours=round((trail_dur_ms / 3_600_000.0) if day_segs else (max(0.0, trk_e_ts - trk_s_ts) / 3600.0), 2),
                 vehicle_min=round(veh_min, 1),
                 bmr_kcal=round(day_bmr_kcal, 1),
                 trail_active_kcal=round(day_trail_act_kcal, 1),
@@ -506,7 +480,7 @@ def analyze_trip_energy(
     tot_intake = round(sum(d.intake_kcal for d in day_summaries), 1)
     return TripEnergyReport(
         trip_slug=cfg.trip_slug,
-        tz_label=cfg.trip.tz_label,
+        tz_label=cfg.trip.tz_label_for(dates[0]),
         source_scope=fuel_model.source_scope,
         athlete=ath,
         include_tef=use_tef,
@@ -571,10 +545,8 @@ def save_resolved_energy_snapshot(
 ) -> Path:
     """Persist standalone NAS energy snapshot to ``trips/<slug>/energy/resolved_energy.yml``."""
     if out_path is None:
-        if cfg is not None and cfg.trip_root is not None:
-            target = cfg.trip_root / RESOLVED_ENERGY_RELPATH
-        elif cfg is not None:
-            target = cfg.paths.energy_dir / RESOLVED_ENERGY_SNAPSHOT_FILENAME
+        if cfg is not None:
+            target = cfg.paths.energy_dir / RESOLVED_ENERGY_FILENAME
         else:
             target = report.fuel_model.source_path.parent / RESOLVED_ENERGY_RELPATH
     else:

@@ -309,7 +309,7 @@ class TestJournalAndBearings(unittest.TestCase):
             (trip_dir / "fuel_log.yml").write_text("pack:\n  base_weight_lb: 17.0\ndays: {}\n", encoding="utf-8")
             (trip_dir / "field_notes.md").write_text(
                 "# Field Notes\n\n## Trip Notes\n- Cached water filter O-ring.\n- [private] Gate lock code 1234.\n\n"
-                "## 2026-08-10\n- 08:20 Big horn sheep on sandstone bench #wildlife\n- 08:25 [private] Personal blister check\n",
+                "## 2026-08-10\n- Clear desert dawn\n- 08:20 Big horn sheep on sandstone bench #wildlife\n- 08:25 [private] Personal blister check\n",
                 encoding="utf-8",
             )
 
@@ -382,6 +382,11 @@ class TestJournalAndBearings(unittest.TestCase):
             self.assertIsNotNone(payload_opt["days"][0]["biometrics_summary"])
             self.assertIsNotNone(payload_opt["days"][0]["energy_summary"])
             self.assertEqual(payload_opt["trip_notes"], ["Cached water filter O-ring."])
+            self.assertEqual(payload_opt["days"][0]["day_notes"], ["Clear desert dawn"])
+            self.assertEqual(
+                payload_opt["days"][0]["units"][0]["notes"],
+                ["Big horn sheep on sandstone bench #wildlife"],
+            )
 
 
 if __name__ == "__main__":

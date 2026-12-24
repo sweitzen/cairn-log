@@ -19,10 +19,9 @@ from typing import Any
 from cairn_log.adapters.google_timeline import TimelineDayData, load_google_timeline
 from cairn_log.config import CairnConfig, save_resolved_config
 from cairn_log.core.gpx_io import classify_gpx_source_tag, load_gpx_file
-from cairn_log.core.media_io import extract_media_item
-from cairn_log.core.photo_sources import in_date_range, scan_media_files
-from cairn_log.core.trip_plan import select_date_strings
-from cairn_log.domain.geo import haversine_ft, haversine_m
+from cairn_log.core.photo_sources import in_date_range
+from cairn_log.core.trip_plan import scan_localized_media, select_date_strings
+from cairn_log.domain.geo import ft_to_m, haversine_ft, haversine_m, m_to_mi
 from cairn_log.services.ors_routing import (
     PhotoStop,
     RoutedLeg,
@@ -119,8 +118,10 @@ def _cluster_day_anchors_to_stops(
 def _interpolate_leg_timestamps(
     stops: list[PhotoStop],
     legs: list[RoutedLeg],
+    *,
+    teleport_speed_mph: float = 85.0,
 ) -> list[TrackPointRec]:
-    """Distribute monotonic UTC timestamps pro-rata by cumulative leg distance across routed vertices."""
+    """Distribute monotonic UTC timestamps pro-rata by leg distance, breaking segments on teleport jumps."""
     if not stops:
         return []
     if len(stops) == 1:
@@ -131,10 +132,21 @@ def _interpolate_leg_timestamps(
         ]
 
     records: list[TrackPointRec] = []
+    seg_idx = 0
     for idx, leg in enumerate(legs):
         sa = stops[idx]
         sb = stops[idx + 1]
         t0 = sa.t_depart_utc
+        raw_dt_sec = max(1.0, (sb.t_arrive_utc - t0).total_seconds())
+        straight_mi = m_to_mi(haversine_m(sa.lat, sa.lon, sb.lat, sb.lon))
+        implied_mph = straight_mi / (raw_dt_sec / 3600.0)
+
+        if teleport_speed_mph > 0.0 and implied_mph > teleport_speed_mph and records:
+            seg_idx += 1
+            pt_time = max(sb.t_arrive_utc, records[-1].time_utc + timedelta(milliseconds=250))
+            records.append(TrackPointRec(sb.lat, sb.lon, sb.ele_exif_m, pt_time, seg_idx))
+            continue
+
         t1 = max(t0 + timedelta(seconds=max(1, len(leg.coords))), sb.t_arrive_utc)
         span_sec = (t1 - t0).total_seconds()
 
@@ -146,10 +158,10 @@ def _interpolate_leg_timestamps(
         tot_d = cum_d[-1]
 
         if idx == 0 and sa.dwell_sec > 0:
-            records.append(TrackPointRec(sa.lat, sa.lon, sa.ele_exif_m, sa.t_arrive_utc, 0))
+            records.append(TrackPointRec(sa.lat, sa.lon, sa.ele_exif_m, sa.t_arrive_utc, seg_idx))
 
         for k, (lat, lon, ele_m) in enumerate(coords):
-            if idx > 0 and k == 0 and sa.dwell_sec <= 0:
+            if idx > 0 and k == 0 and sa.dwell_sec <= 0 and records and records[-1].seg_index == seg_idx:
                 continue
             frac = (cum_d[k] / tot_d) if tot_d > 0.0 else (k / float(max(1, len(coords) - 1)))
             pt_time = t0 + timedelta(seconds=span_sec * frac)
@@ -160,7 +172,7 @@ def _interpolate_leg_timestamps(
                 pt_ele = sa.ele_exif_m
             elif pt_ele is None and k == len(coords) - 1:
                 pt_ele = sb.ele_exif_m
-            records.append(TrackPointRec(lat, lon, pt_ele, pt_time, 0))
+            records.append(TrackPointRec(lat, lon, pt_ele, pt_time, seg_idx))
 
     return records
 
@@ -168,13 +180,15 @@ def _interpolate_leg_timestamps(
 def _write_synthesized_gpx(
     date_str: str,
     points: list[TrackPointRec],
+    stops: list[PhotoStop],
     out_path: Path,
     *,
     routed_count: int,
     leg_count: int,
     mode: str,
+    include_stop_waypoints: bool = False,
 ) -> Path:
-    """Serialize ``TrackPointRec`` vertices into a valid GPX 1.1 file with Cairn synthesizer provenance."""
+    """Serialize ``TrackPointRec`` vertices (and optional stop waypoints) into a GPX 1.1 file."""
     import gpxpy.gpx
 
     gpx = gpxpy.gpx.GPX()
@@ -183,10 +197,31 @@ def _write_synthesized_gpx(
         if mode == "routed" and routed_count > 0
         else "cairn-log GPX Synthesizer (photo breadcrumb)"
     )
-    gpx.description = f"Synthesized route for {date_str} ({routed_count}/{leg_count} routed legs)"
+    gpx.description = f"Synthesized route for {date_str} (mode={mode}, {routed_count}/{leg_count} routed legs)"
+
+    if include_stop_waypoints:
+        for idx, st in enumerate(stops, start=1):
+            desc_parts = [f"{st.photo_count} photo(s)" if st.photo_count else f"{st.timeline_count} timeline pt(s)"]
+            if st.filenames:
+                desc_parts.append(", ".join(st.filenames[:4]))
+            gpx.waypoints.append(
+                gpxpy.gpx.GPXWaypoint(
+                    latitude=round(st.lat, 7),
+                    longitude=round(st.lon, 7),
+                    elevation=round(st.ele_exif_m, 2) if st.ele_exif_m is not None else None,
+                    name=f"Stop {idx:02d}",
+                    description=" | ".join(desc_parts),
+                )
+            )
+
     trk = gpxpy.gpx.GPXTrack(name=f"{date_str} Synthesized Route")
-    seg = gpxpy.gpx.GPXTrackSegment()
+    segments_by_idx: dict[int, Any] = {}
     for pt in points:
+        seg = segments_by_idx.get(pt.seg_index)
+        if seg is None:
+            seg = gpxpy.gpx.GPXTrackSegment()
+            segments_by_idx[pt.seg_index] = seg
+            trk.segments.append(seg)
         seg.points.append(
             gpxpy.gpx.GPXTrackPoint(
                 latitude=round(pt.lat, 7),
@@ -195,7 +230,6 @@ def _write_synthesized_gpx(
                 time=pt.time_utc.astimezone(timezone.utc),
             )
         )
-    trk.segments.append(seg)
     gpx.tracks.append(trk)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(gpx.to_xml(), encoding="utf-8")
@@ -254,13 +288,16 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     if pg_updates:
         active_cfg = replace(active_cfg, photo_gpx=replace(active_cfg.photo_gpx, **pg_updates))
 
-    out_dir = Path(args.out_dir).resolve() if args.out_dir else active_cfg.paths.gpx_dir
+    out_dir = Path(args.out_dir).resolve() if args.out_dir else active_cfg.photo_gpx.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 
     recorded_dates: set[str] = set()
     for existing_gpx in sorted(out_dir.glob("*.gpx")):
+        low_n = existing_gpx.name.lower()
+        if low_n.endswith("_annotated.gpx") or low_n == "trip_annotated.gpx":
+            continue
         tag = classify_gpx_source_tag(existing_gpx)
-        if tag not in ("photo_routed", "photo_breadcrumb", "synthesized"):
+        if tag not in ("photo_routed", "photo_breadcrumb"):
             try:
                 parsed = load_gpx_file(existing_gpx, active_cfg)
                 if parsed:
@@ -268,31 +305,29 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
             except (OSError, ValueError):
                 continue
 
-    scan = scan_media_files(active_cfg.paths.photos_dir, active_cfg)
+    localized = scan_localized_media(active_cfg.paths.photos_dir, active_cfg)
+    scan = localized.scan
     anchors_by_date: dict[str, list[dict[str, Any]]] = {}
     photo_ts_by_date: dict[str, list[float]] = {}
-    for mf in scan.media_files:
-        item = extract_media_item(mf.path, mf.parent_folder_name, active_cfg)
-        if item is None or item.get("time_utc") is None or item.get("exif_lat") is None or item.get("exif_lon") is None:
-            continue
-        if item.get("is_gps_status") and not active_cfg.photo_gpx.include_gps_status_photos:
-            continue
-        t_utc = item["time_utc"]
-        d_str = t_utc.astimezone(active_cfg.trip.tz).strftime("%Y-%m-%d")
-        if not in_date_range(d_str, scan.plan.date_range):
-            continue
-        ele_ft = item.get("exif_ele_ft")
-        ts_val = float(t_utc.timestamp())
-        photo_ts_by_date.setdefault(d_str, []).append(ts_val)
-        anchors_by_date.setdefault(d_str, []).append({
-            "lat": float(item["exif_lat"]),
-            "lon": float(item["exif_lon"]),
-            "ele_m": (float(ele_ft) * 0.3048) if ele_ft is not None else None,
-            "ts": ts_val,
-            "time_utc": t_utc.astimezone(timezone.utc),
-            "filename": item["filename"],
-            "source": "photo",
-        })
+    for d_str, day_items in localized.items_by_date.items():
+        for item in day_items:
+            if item.get("exif_lat") is None or item.get("exif_lon") is None:
+                continue
+            if item.get("is_gps_status") and not active_cfg.photo_gpx.include_gps_status_photos:
+                continue
+            t_utc = item["time_utc"]
+            ele_ft = item.get("exif_ele_ft")
+            ts_val = float(item["ts"])
+            photo_ts_by_date.setdefault(d_str, []).append(ts_val)
+            anchors_by_date.setdefault(d_str, []).append({
+                "lat": float(item["exif_lat"]),
+                "lon": float(item["exif_lon"]),
+                "ele_m": ft_to_m(float(ele_ft)) if ele_ft is not None else None,
+                "ts": ts_val,
+                "time_utc": t_utc.astimezone(timezone.utc),
+                "filename": item["filename"],
+                "source": "photo",
+            })
 
     tl_path = Path(args.timeline).resolve() if args.timeline else active_cfg.paths.timeline_json
     tl_days: dict[str, TimelineDayData] = {}
@@ -337,7 +372,11 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
         stops = _cluster_day_anchors_to_stops(day_anchors, active_cfg)
         tl_acts = tl_days[d_str].activities if d_str in tl_days else None
         legs = route_stops_ors(stops, active_cfg, api_key, offline=use_offline, timeline_activities=tl_acts)
-        pts = _interpolate_leg_timestamps(stops, legs)
+        pts = _interpolate_leg_timestamps(
+            stops,
+            legs,
+            teleport_speed_mph=active_cfg.photo_gpx.teleport_speed_mph,
+        )
         enrich_track_elevations(pts, active_cfg, api_key, offline=bool(args.offline))
 
         compact = d_str.replace("-", "")
@@ -346,10 +385,12 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
         _write_synthesized_gpx(
             d_str,
             pts,
+            stops,
             out_gpx,
             routed_count=routed_n,
             leg_count=len(legs),
             mode=active_cfg.photo_gpx.mode,
+            include_stop_waypoints=active_cfg.photo_gpx.include_stop_waypoints,
         )
         written += 1
         print(f"  [{d_str}] Wrote {out_gpx.name} ({len(stops)} stop(s), {len(pts)} trackpoint(s), {routed_n}/{len(legs)} ORS legs)")

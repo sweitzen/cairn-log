@@ -22,15 +22,16 @@ from typing import Any
 import urllib.error
 import urllib.request
 
-from cairn_log import USER_AGENT
+from cairn_log.domain.constants import USER_AGENT
 from cairn_log.adapters.google_timeline import TimelineActivity
 from cairn_log.config import CairnConfig
-from cairn_log.domain.geo import compute_framed_mercator_bounds, haversine_m, m_to_mi
-from cairn_log.services.dem import (
-    bilinear_sample_dem_ft,
+from cairn_log.domain.geo import (
+    compute_framed_mercator_bounds,
     coords_in_us_3dep_bounds,
-    fetch_cached_dem_grid,
+    haversine_m,
+    m_to_mi,
 )
+from cairn_log.services.dem import bilinear_sample_dem_m, fetch_cached_dem_grid
 
 ORS_DIRECTIONS_BASE = "https://api.heigit.org/openrouteservice/v2/directions"
 ORS_ELEVATION_LINE_URL = "https://api.heigit.org/openelevationservice/v0/line"
@@ -484,7 +485,7 @@ def _enrich_elevations_3dep(pts: list[TrackPointRec], cfg: CairnConfig, offline:
         if dem_ft is None:
             continue
         for pt in chunk:
-            val_m = bilinear_sample_dem_ft(dem_ft, bounds, pt.lat, pt.lon)
+            val_m = bilinear_sample_dem_m(dem_ft, bounds, pt.lat, pt.lon)
             if val_m is not None:
                 pt.ele_m = val_m
                 filled += 1

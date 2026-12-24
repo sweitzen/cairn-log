@@ -14,29 +14,33 @@ DST-safe UTC-stepped hourly aggregation.
 
 from __future__ import annotations
 
-import bisect
 import csv
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from cairn_log.config import CairnConfig
+from cairn_log.config import BiometricsConfig, CairnConfig
 from cairn_log.core.gpx_io import load_gpx_dir_resolved
-from cairn_log.core.telemetry_db import (
-    BioActivityRow,
-    BioSampleRow,
-    BioSleepRow,
-    BioStepRow,
-    TelemetryDB,
-    dt_to_utc_ms,
-    utc_ms_to_iso,
-)
+from cairn_log.core.telemetry_db import TelemetryDB
 from cairn_log.core.telemetry_slices import (
     load_biometrics_slices_dir,
     write_biometrics_slices_dir,
 )
-from cairn_log.domain.geo import FT_PER_MI
+from cairn_log.domain.geo import FT_PER_MI, m_to_mi
+from cairn_log.domain.telemetry_models import (
+    BioActivityRow,
+    BioSampleRow,
+    BioSleepRow,
+    BioStepRow,
+    dt_to_utc_ms,
+    resample_steps_to_bins,
+    resolve_activities_by_priority,
+    resolve_samples_by_priority,
+    resolve_sleep_by_priority,
+    resolve_steps_by_priority,
+    utc_ms_to_iso,
+)
 from cairn_log.domain.time_windows import HOUR_MS, iter_utc_hour_bins, local_day_bounds_utc
 
 GRADE_BANDS: tuple[tuple[str, str, float, float], ...] = (
@@ -146,104 +150,22 @@ class TripBiometricsReport:
     activities: list[BioActivityRow] = field(default_factory=list)
 
 
-def _source_rank(source: str, priority: tuple[str, ...] | list[str]) -> int:
-    """Return integer priority rank for ``source`` (smaller is preferred)."""
-    p_list = list(priority)
-    if source in p_list:
-        return p_list.index(source)
-    low = source.lower()
-    for idx, tok in enumerate(p_list):
-        if tok.lower() in low:
-            return idx
-    return len(p_list) + 1
-
-
-def resolve_steps_by_priority(
-    steps: list[BioStepRow],
-    priority: tuple[str, ...] | list[str],
-) -> list[BioStepRow]:
-    """Resolve overlapping step intervals by awarding each elementary span to the top-ranked source."""
-    valid = [s for s in steps if s.end_ms > s.start_ms and s.steps > 0]
-    if not valid:
-        return []
-
-    cuts = sorted({pt for s in valid for pt in (s.start_ms, s.end_ms)})
-    if len(cuts) < 2:
-        return []
-
-    # Index intervals by sorted start_ms
-    ordered = sorted(valid, key=lambda s: (s.start_ms, _source_rank(s.source, priority)))
-    out: list[BioStepRow] = []
-    active: list[BioStepRow] = []
-    ptr = 0
-    carry_by_src: dict[str, float] = {}
-
-    for i in range(len(cuts) - 1):
-        c0, c1 = cuts[i], cuts[i + 1]
-        if c1 <= c0:
-            continue
-        while ptr < len(ordered) and ordered[ptr].start_ms <= c0:
-            if ordered[ptr].end_ms > c0:
-                active.append(ordered[ptr])
-            ptr += 1
-        active = [a for a in active if a.end_ms > c0]
-        if not active:
-            continue
-
-        winner = min(active, key=lambda a: (_source_rank(a.source, priority), a.end_ms - a.start_ms))
-        frac = (c1 - c0) / float(winner.end_ms - winner.start_ms)
-        exact = winner.steps * frac + carry_by_src.get(winner.source, 0.0)
-        whole = int(round(exact))
-        carry_by_src[winner.source] = exact - whole
-        if whole <= 0:
-            continue
-        if out and out[-1].source == winner.source and out[-1].end_ms == c0:
-            prev = out[-1]
-            out[-1] = BioStepRow(prev.start_ms, c1, prev.source, prev.steps + whole)
-        else:
-            out.append(BioStepRow(c0, c1, winner.source, whole))
-
-    return out
-
-
-def resample_steps_to_bins(
-    resolved_steps: list[BioStepRow],
-    bins_ms: list[tuple[int, int]],
-) -> list[float]:
-    """Pro-rate non-overlapping ``resolved_steps`` across arbitrary ``(b0_ms, b1_ms)`` bins."""
-    if not resolved_steps or not bins_ms:
-        return [0.0] * len(bins_ms)
-
-    ends = [s.end_ms for s in resolved_steps]
-    totals: list[float] = []
-    for b0, b1 in bins_ms:
-        if b1 <= b0:
-            totals.append(0.0)
-            continue
-        idx = bisect.bisect_right(ends, b0)
-        acc = 0.0
-        while idx < len(resolved_steps) and resolved_steps[idx].start_ms < b1:
-            st = resolved_steps[idx]
-            ov = min(b1, st.end_ms) - max(b0, st.start_ms)
-            if ov > 0:
-                acc += st.steps * (ov / float(st.end_ms - st.start_ms))
-            idx += 1
-        totals.append(acc)
-    return totals
-
-
-def _resolve_samples_by_priority(
-    samples: list[BioSampleRow],
-    priority: tuple[str, ...] | list[str],
-) -> list[BioSampleRow]:
-    """Deduplicate identical ``(metric, ts_ms // 1000)`` observations by ``source_priority``."""
-    chosen: dict[tuple[str, int], BioSampleRow] = {}
-    for sm in samples:
-        key = (sm.metric, sm.ts_ms // 1000)
-        prev = chosen.get(key)
-        if prev is None or _source_rank(sm.source, priority) < _source_rank(prev.source, priority):
-            chosen[key] = sm
-    return sorted(chosen.values(), key=lambda s: (s.ts_ms, s.metric))
+def is_vehicle_segment(
+    dist_m: float,
+    speed_mph: float,
+    step_count: float,
+    bio_cfg: BiometricsConfig,
+    *,
+    has_step_stream: bool = True,
+) -> bool:
+    """Return ``True`` when GPX segment speed and low step density indicate motorized transit."""
+    if speed_mph < bio_cfg.vehicle_speed_mph:
+        return False
+    if not has_step_stream:
+        return True
+    dist_mi = m_to_mi(dist_m)
+    steps_per_mi = (step_count / dist_mi) if dist_mi > 1e-4 else (step_count * 1000.0)
+    return steps_per_mi <= bio_cfg.vehicle_max_steps_per_mi
 
 
 def _query_sqlite_biometrics(
@@ -317,14 +239,15 @@ def analyze_trip_biometrics(
 
     prio = cfg.biometrics.source_priority
     res_steps = resolve_steps_by_priority(raw_steps, prio)
-    res_samples = _resolve_samples_by_priority(raw_samples, prio)
-    res_sleep = sorted(raw_sleep, key=lambda s: s.start_ms)
+    res_samples = resolve_samples_by_priority(raw_samples, prio)
+    res_sleep = resolve_sleep_by_priority(raw_sleep, prio)
+    res_acts = resolve_activities_by_priority(acts, prio)
 
     sources_seen = sorted(
         {s.source for s in res_steps}
         | {s.source for s in res_samples}
         | {s.source for s in res_sleep}
-        | {a.source for a in acts}
+        | {a.source for a in res_acts}
     )
     metrics_seen = tuple(sorted({s.metric for s in res_samples}))
 
@@ -349,7 +272,6 @@ def analyze_trip_biometrics(
         trail_steps = int(round(resample_steps_to_bins(res_steps, [(trk_s_ms, trk_e_ms)])[0])) if trk_e_ms > trk_s_ms else 0
         camp_steps = max(0, day_total_steps - trail_steps)
 
-        # Evaluate per-segment GPX foot vs. vehicle screening and terrain grade bands
         seg_bins = [
             (int(round(pts[i - 1]["ts"] * 1000.0)), int(round(pts[i]["ts"] * 1000.0)))
             for i in range(1, len(pts))
@@ -366,17 +288,13 @@ def analyze_trip_biometrics(
         for idx, st_cnt in enumerate(seg_steps, start=1):
             pt = pts[idx]
             dt_s = float(pt.get("step_dt_sec", 0.0))
-            d_mi = float(pt.get("step_dist_m", 0.0)) / 1609.344
+            d_m = float(pt.get("step_dist_m", 0.0))
+            d_mi = m_to_mi(d_m)
             spd_mph = float(pt.get("speed_mph", 0.0))
             grade = float(pt.get("grade_pct", 0.0))
             if dt_s <= 0.0:
                 continue
-            steps_per_mi = (st_cnt / d_mi) if d_mi > 1e-4 else (st_cnt * 1000.0)
-            is_veh = (
-                spd_mph >= cfg.biometrics.vehicle_speed_mph
-                and steps_per_mi <= cfg.biometrics.vehicle_max_steps_per_mi
-            )
-            if is_veh:
+            if is_vehicle_segment(d_m, spd_mph, st_cnt, cfg.biometrics, has_step_stream=bool(res_steps)):
                 veh_mi += d_mi
                 veh_min += dt_s / 60.0
                 continue
@@ -398,7 +316,6 @@ def analyze_trip_biometrics(
         avg_cad = round(foot_steps_sum / mov_min, 1) if (mov_min > 0.5 and foot_steps_sum > 0) else None
         avg_str = round((foot_mi * FT_PER_MI) / foot_steps_sum, 2) if (foot_mi > 0.05 and foot_steps_sum > 50) else None
 
-        # Heart rate split into moving trail vs. low-cadence trail rest
         day_hrs = [s for s in hr_samples if trk_s_ms <= s.ts_ms <= trk_e_ms]
         mov_hrs: list[float] = []
         rst_hrs: list[float] = []
@@ -411,7 +328,6 @@ def analyze_trip_biometrics(
                 else:
                     mov_hrs.append(sm.value)
 
-        # Overnight sleep ending on morning of d_str (18:00 prior evening .. 12:00 noon d_str)
         sl_win_s = d_s_ms - 6 * HOUR_MS
         sl_win_e = d_s_ms + 12 * HOUR_MS
         sl_tot = sl_deep = sl_rem = sl_light = 0.0
@@ -428,7 +344,6 @@ def analyze_trip_biometrics(
             else:
                 sl_light += mins
 
-        # Continuous Glucose (CGM) daily metrics
         day_cgm = [s.value for s in cgm_samples if d_s_ms <= s.ts_ms < d_e_ms]
         lo_g = cfg.biometrics.glucose_low_mg_dl
         hi_g = cfg.biometrics.glucose_high_mg_dl
@@ -439,8 +354,7 @@ def analyze_trip_biometrics(
             else None
         )
 
-        # Garmin FIT recorded activity net active kcal on d_str
-        day_acts = [a for a in acts if d_s_ms <= a.start_ms < d_e_ms and a.active_kcal is not None]
+        day_acts = [a for a in res_acts if d_s_ms <= a.start_ms < d_e_ms and a.active_kcal is not None]
         g_kcal = float(sum(int(a.active_kcal or 0) for a in day_acts)) if day_acts else None
 
         day_summaries.append(
@@ -478,7 +392,6 @@ def analyze_trip_biometrics(
             )
         )
 
-        # DST-safe UTC-stepped hourly bins
         utc_bins = iter_utc_hour_bins(d_str, local_tz)
         bin_steps = resample_steps_to_bins(res_steps, [(b0, b1) for b0, b1, _ in utc_bins])
         for (b0_ms, b1_ms, hr_loc), st_val in zip(utc_bins, bin_steps):
@@ -523,7 +436,7 @@ def analyze_trip_biometrics(
 
     return TripBiometricsReport(
         trip_slug=cfg.trip_slug,
-        tz_label=cfg.trip.tz_label,
+        tz_label=cfg.trip.tz_label_for(dates[0]),
         store=BiometricsStoreInfo(scope=scope, sources=tuple(sources_seen), metrics=metrics_seen),
         total_trip_steps=sum(d.total_steps for d in day_summaries),
         total_trail_steps=sum(d.trail_steps for d in day_summaries),
@@ -538,7 +451,7 @@ def analyze_trip_biometrics(
         resolved_steps=res_steps,
         resolved_samples=res_samples,
         resolved_sleep=res_sleep,
-        activities=acts,
+        activities=res_acts,
     )
 
 
@@ -628,7 +541,6 @@ def export_wide_biometrics_csv(
     bins = [(ms, ms + step_ms) for ms in range(t0, t1, step_ms)]
     prorated_steps = resample_steps_to_bins(report.resolved_steps, bins)
 
-    # Guarantee hr_bpm and stress columns plus any other present scalar metrics (never spatial distance_m)
     base_metrics = ["hr_bpm", "stress"]
     for m_name in report.store.metrics:
         if m_name not in base_metrics and m_name != "distance_m":

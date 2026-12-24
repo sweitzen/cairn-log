@@ -13,6 +13,8 @@ from pathlib import Path
 import re
 from typing import Any
 
+from cairn_log.domain.constants import SECTION_HEADING_RE
+
 try:
     import yaml as _PYYAML
 except ImportError:  # pragma: no cover
@@ -255,3 +257,27 @@ def split_frontmatter(markdown_text: str) -> tuple[dict[str, Any], str]:
     if not isinstance(parsed, dict):
         raise ValueError("Markdown YAML frontmatter must decode to a key-value mapping.")
     return parsed, body
+
+
+def split_markdown_sections(body: str) -> dict[str, list[str]]:
+    """Split Markdown body text into ``{lowercased_heading: [lines]}`` blocks (``_preamble`` before first ``##``)."""
+    sections: dict[str, list[str]] = {"_preamble": []}
+    current_key = "_preamble"
+    for line in body.splitlines():
+        match = SECTION_HEADING_RE.match(line)
+        if match:
+            current_key = match.group(1).strip().lower()
+            sections.setdefault(current_key, [])
+        else:
+            sections[current_key].append(line)
+    return sections
+
+
+def parse_frontmatter_tags(frontmatter: dict[str, Any], key: str = "tags") -> list[str]:
+    """Extract a clean list of non-empty string tags from a parsed YAML frontmatter mapping."""
+    raw_tags = frontmatter.get(key)
+    if isinstance(raw_tags, (list, tuple)):
+        return [str(tag).strip() for tag in raw_tags if str(tag).strip()]
+    if isinstance(raw_tags, str) and raw_tags.strip():
+        return [tok.strip() for tok in raw_tags.split(",") if tok.strip()]
+    return []

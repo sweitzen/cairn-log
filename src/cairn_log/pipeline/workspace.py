@@ -76,20 +76,26 @@ def _bootstrap_shared_templates(shared_dir: Path) -> list[Path]:
             "items:\n"
             "  trail_meal_pouch:\n"
             "    label: \"Freeze-Dried Trail Meal Pouch\"\n"
+            "    gross_g: 163.0\n"
+            "    net_g: 145.0\n"
             "    kcal: 650\n"
-            "    weight_g: 145\n"
-            "    packaging_g: 18\n"
-            "    carbs_g: 82\n"
-            "    fat_g: 22\n"
-            "    protein_g: 28\n"
+            "    carbs_g: 82.0\n"
+            "    fat_g: 22.0\n"
+            "    protein_g: 28.0\n"
+            "    sodium_mg: 580.0\n"
+            "    caffeine_mg: 0.0\n"
+            "    water_mix_ml: 350.0\n"
             "  energy_bar:\n"
             "    label: \"Oat & Nut Energy Bar\"\n"
+            "    gross_g: 71.0\n"
+            "    net_g: 68.0\n"
             "    kcal: 260\n"
-            "    weight_g: 68\n"
-            "    packaging_g: 3\n"
-            "    carbs_g: 42\n"
-            "    fat_g: 8\n"
-            "    protein_g: 10\n"
+            "    carbs_g: 42.0\n"
+            "    fat_g: 8.0\n"
+            "    protein_g: 10.0\n"
+            "    sodium_mg: 190.0\n"
+            "    caffeine_mg: 0.0\n"
+            "    water_mix_ml: 0.0\n"
         ),
         "timezone_windows.yml": (
             "# Travel timezone windows for naive-local sensor exports such as LibreView CGM (gitignored)\n"
@@ -110,6 +116,8 @@ def add_init_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("slug", help="Trip workspace slug under trips/<slug>/ (e.g. 2026-10_canyon-loop).")
     parser.add_argument("--title", default=None, help="Human-readable trip title comment/sheet title for trip.yml.")
     parser.add_argument("--timezone", default="UTC", help="IANA timezone for local day slicing (default: UTC).")
+    parser.add_argument("--timezone-label", default=None, help="Optional fixed timezone abbreviation for trip.yml (e.g. MDT or MST).")
+    parser.add_argument("--fallback-utc-offset", type=float, default=None, help="Fixed UTC offset in hours when host tzdata is unavailable.")
     parser.add_argument("--start-date", default=None, help="Optional inclusive start date (YYYY-MM-DD) for sources.yml.")
     parser.add_argument("--end-date", default=None, help="Optional inclusive end date (YYYY-MM-DD) for sources.yml.")
     parser.add_argument("--source-folder", action="append", default=None, help="External photo source directory for sources.yml.")
@@ -146,10 +154,16 @@ def run_init(args: argparse.Namespace, cfg: CairnConfig) -> int:
     title = args.title or slug.replace("_", " ").replace("-", " ").title()
     tz_name = str(args.timezone or "UTC").strip()
 
+    tz_extra_lines = ""
+    if args.fallback_utc_offset is not None:
+        tz_extra_lines += f"  fallback_utc_offset_hours: {float(args.fallback_utc_offset)}\n"
+    if args.timezone_label:
+        tz_extra_lines += f"  timezone_label: \"{str(args.timezone_label).strip()}\"\n"
     trip_yml = (
         f"# Trip-specific overrides for {slug} ({title})\n"
         "trip:\n"
         f"  timezone: \"{tz_name}\"\n"
+        f"{tz_extra_lines}"
         "excel_upload:\n"
         f"  drive_sheet_title: \"{title} GPX Tracks\"\n"
     )
@@ -178,9 +192,9 @@ def run_init(args: argparse.Namespace, cfg: CairnConfig) -> int:
     fuel_yml = (
         f"# Pack mass & ration ledger for {slug}\n"
         "pack:\n"
-        "  dry_base_weight_lb: 18.0\n"
+        "  base_weight_lb: 18.0\n"
+        "  food_container_lb: 0.5\n"
         "  initial_water_l: 2.0\n"
-        "  extra_food_buffer_g: 0.0\n"
         "days: {}\n"
         "scenarios: {}\n"
     )

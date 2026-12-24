@@ -30,7 +30,7 @@ Layer 6: cli.py       Unified `cairn` CLI entrypoint across all 18 subcommands
 Configuration resolves monotonically from project defaults to trip-specific overrides:
 
 1. **Tier 1 — Project Defaults (`config.yml`, git-tracked):** Generic defaults (`UTC`, generic sensor IDs `a`/`b`, generic `garmin_watch` / `health_connect` priorities) derived from `cairn_log.config.schema.CairnConfig`.
-2. **Tier 2 — User & Workstation Overrides (`shared/user.yml`, gitignored):** Personal home timezone, ExifTool path, and credential paths. When opening an archived trip on another machine without `shared/user.yml`, `cairn-log` falls back to the portable host-path-free `trips/<slug>/trip.lock.yml`.
+2. **Tier 2 — User & Workstation Overrides (`shared/user.yml`, gitignored) & Portable Lockfile (`trips/<slug>/trip.lock.yml`):** Personal home timezone, ExifTool path, and credential paths. On archived trips, `trips/<slug>/trip.lock.yml` preserves locked portable trip settings across machines while retaining host-local `paths` from `shared/user.yml`.
 3. **Tier 3 — Trip Overrides (`trips/<slug>/trip.yml`, gitignored) & CLI Flags:** Expedition timezone, basemap choices, manual story-unit split anchors, and explicit CLI switches.
 
 Starter templates for every gitignored YAML file live in [`examples/`](examples/):

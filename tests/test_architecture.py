@@ -14,27 +14,49 @@ Enforces all structural and static-hygiene invariants across the repository:
      ``docs/cli-reference.md``, 100% file-tree coverage in
      ``docs/configuration-and-schemas.md``, valid ``examples/*.example.yml``,
      and ES6 + JSDoc hygiene on ``assets/journal/*.js``
-  5. 3-tier configuration precedence, portable ``trip.lock.yml`` fallback, and
-     clean-cut removal of Era-1 root ``data/`` fallbacks
+  5. Configuration precedence, portable ``trip.lock.yml`` isolation across
+     workstations, unknown-key/boolean validation, and active-trip workspace
+     enforcement on trip-scoped commands
+  6. Layer 0 domain primitives: DST-aware timezone labels, exact ``24:00``
+     midnight bounds, ISO-8601 UTC parsing, US 3DEP bounds, and Markdown helpers
 """
 
 from __future__ import annotations
 
 import ast
+from datetime import datetime, timezone
 from pathlib import Path
 import re
+import shutil
 import tempfile
 import unittest
+from zoneinfo import ZoneInfo
 
 from tests.helpers import REPO_ROOT
 
-from cairn_log.cli import iter_cli_command_specs
+from cairn_log import USER_AGENT as PKG_USER_AGENT, __version__
+import shlex
+
+from cairn_log.cli import build_cli_parser, iter_cli_command_specs
 from cairn_log.config import (
     DEFAULT_CONFIG,
     load_config,
     save_trip_lock,
 )
-from cairn_log.domain.yaml_io import load_yaml_file
+from cairn_log.domain.constants import (
+    PACKAGE_VERSION,
+    STATIC_BASEMAP_CHOICES,
+    USER_AGENT,
+    normalize_static_basemap,
+)
+from cairn_log.domain.geo import coords_in_us_3dep_bounds
+from cairn_log.domain.telemetry_models import iso_to_utc_ms, parse_iso_utc
+from cairn_log.domain.time_windows import parse_local_hhmm, parse_local_time_window
+from cairn_log.domain.yaml_io import (
+    load_yaml_file,
+    parse_frontmatter_tags,
+    split_markdown_sections,
+)
 
 ALLOWED_LAYER_DEPS: dict[str, frozenset[str]] = {
     "domain": frozenset({"domain"}),
@@ -74,7 +96,7 @@ EVOLUTIONARY_RE = re.compile(
 
 
 class TestArchitectureAndDrift(unittest.TestCase):
-    """Static AST hygiene, 7-layer DAG, config schema, and documentation drift suite."""
+    """Static AST hygiene, 7-layer DAG, config schema, domain primitive, and doc drift suite."""
 
     def test_seven_layer_dag_module_size_and_ast_hygiene(self) -> None:
         """Verify 7-layer DAG imports, < 700 lines/module, docstrings, and zero AST hygiene violations."""
@@ -229,12 +251,26 @@ class TestArchitectureAndDrift(unittest.TestCase):
         self.assertEqual(disk_cfg, DEFAULT_CONFIG)
         self.assertEqual(disk_cfg["trip"]["timezone"], "UTC")
         self.assertIsNone(disk_cfg["trip"]["default_days"])
+        self.assertNotIn("shared_weather_dir", disk_cfg["paths"])
+        self.assertNotIn("shared_biometrics_dir", disk_cfg["paths"])
 
         example_files = sorted((REPO_ROOT / "examples").glob("*.example.yml"))
         self.assertEqual(len(example_files), 7)
         for ex in example_files:
             parsed = load_yaml_file(ex)
             self.assertIsInstance(parsed, dict, f"Invalid YAML dict in {ex.name}")
+
+        # Verify user.example.yml and trip.example.yml pass strict load_config validation
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copy2(REPO_ROOT / "config.yml", root / "config.yml")
+            (root / "shared").mkdir()
+            shutil.copy2(REPO_ROOT / "examples" / "user.example.yml", root / "shared" / "user.yml")
+            ex_trip = root / "trips" / "2026-08_example"
+            ex_trip.mkdir(parents=True)
+            shutil.copy2(REPO_ROOT / "examples" / "trip.example.yml", ex_trip / "trip.yml")
+            ex_cfg = load_config(root / "config.yml", require_trip=True)
+            self.assertEqual(ex_cfg.trip_slug, "2026-08_example")
 
         readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         cli_doc_text = (REPO_ROOT / "docs" / "cli-reference.md").read_text(encoding="utf-8")
@@ -262,6 +298,26 @@ class TestArchitectureAndDrift(unittest.TestCase):
             if src_file.is_file() and "__pycache__" not in src_file.parts:
                 rel_posix = src_file.relative_to(REPO_ROOT).as_posix()
                 self.assertIn(f"`{rel_posix}`", cfg_doc_text)
+
+        # Parse every `python cairn.py ...` and `cairn ...` CLI invocation in cairn.py & README.md
+        cli_parser, _ = build_cli_parser()
+        cairn_py_text = (REPO_ROOT / "cairn.py").read_text(encoding="utf-8")
+        for doc_name, raw_doc in (("cairn.py", cairn_py_text), ("README.md", readme_text)):
+            for raw_line in raw_doc.splitlines():
+                stripped = raw_line.strip()
+                argv: list[str] | None = None
+                if stripped.startswith("python cairn.py "):
+                    toks = shlex.split(stripped)[2:]
+                    argv = [t for t in toks if t not in ("--help", "-h")]
+                elif stripped.startswith("cairn ") and "|" not in stripped:
+                    argv = shlex.split(stripped)[1:]
+                if argv:
+                    parsed_ns = cli_parser.parse_args(argv)
+                    self.assertIsNotNone(getattr(parsed_ns, "command", None), f"Unparsed command in {doc_name}: {stripped}")
+
+        # Verify every static basemap preset token advertised for `cairn maps` normalizes into STATIC_BASEMAP_CHOICES
+        for preset_tok in ("usgs_imagery_topo", "usgs_topo", "esri_hybrid", "opentopomap", "opentopo", "offline_grid"):
+            self.assertIn(normalize_static_basemap(preset_tok), STATIC_BASEMAP_CHOICES)
 
     def test_frontend_cairn_map_naming_es6_and_jsdoc_coverage(self) -> None:
         """Verify vendor/leaflet.* is gone and cairn_map.js + app.js use ES6 const/let and 100% JSDoc."""
@@ -292,14 +348,14 @@ class TestArchitectureAndDrift(unittest.TestCase):
                     )
 
     def test_three_tier_config_precedence_portable_lock_and_require_trip(self) -> None:
-        """Verify config.yml -> shared/user.yml (or trip.lock.yml) -> trip.yml precedence and clean-cut require_trip."""
+        """Verify config precedence, trip.lock.yml workstation isolation, alias normalization, and strict validation."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "config.yml").write_text((REPO_ROOT / "config.yml").read_text(encoding="utf-8"), encoding="utf-8")
             (root / "shared").mkdir()
             (root / "trips").mkdir()
 
-            # Clean cut (D1): require_trip=True raises ValueError when no trip workspace exists
+            # Trip-scoped commands (require_trip=True) raise ValueError when no trip workspace exists
             with self.assertRaises(ValueError):
                 load_config(root / "config.yml", require_trip=True)
 
@@ -308,24 +364,31 @@ class TestArchitectureAndDrift(unittest.TestCase):
             self.assertIsNone(global_cfg.trip_root)
             self.assertEqual(global_cfg.trip.timezone, "UTC")
 
-            # Tier 2: shared/user.yml overrides config.yml
+            # Tier 2: shared/user.yml overrides config.yml and normalizes 'opentopo' alias
             user_yml = root / "shared" / "user.yml"
             user_yml.write_text(
                 "trip:\n  timezone: \"America/Denver\"\nmaps:\n  basemap: \"opentopo\"\n"
+                "journal:\n  default_basemap: \"usgs_topo\"\n"
                 "paths:\n  exiftool_path: \"/custom/workstation/exiftool\"\n",
                 encoding="utf-8",
             )
+            alias_cfg = load_config(root / "config.yml", require_trip=False)
+            self.assertEqual(alias_cfg.maps.basemap, "opentopomap")
+            self.assertEqual(alias_cfg.journal.default_basemap, "USGS.USTopo")
+
             trip_dir = root / "trips" / "2026-09_ridge-walk"
             trip_dir.mkdir(parents=True)
             (trip_dir / "trip.yml").write_text(
-                "maps:\n  basemap: \"usgs_topo\"\n",
+                "maps:\n  basemap: \"usgs_topo\"\nweather:\n  enabled: \"false\"\n",
                 encoding="utf-8",
             )
 
             resolved = load_config(root / "config.yml", require_trip=True)
             self.assertEqual(resolved.trip_slug, "2026-09_ridge-walk")
             self.assertEqual(resolved.trip.timezone, "America/Denver")
+            self.assertEqual(resolved.trip.tz_label, "MDT")
             self.assertEqual(resolved.maps.basemap, "usgs_topo")
+            self.assertFalse(resolved.weather.enabled)
 
             # Save portable trip.lock.yml and verify host paths are stripped
             lock_path = save_trip_lock(resolved, "archive")
@@ -335,11 +398,91 @@ class TestArchitectureAndDrift(unittest.TestCase):
             self.assertNotIn("credentials_path", lock_text)
             self.assertNotIn("shared_telemetry_db", lock_text)
 
-            # Remove shared/user.yml (simulating standalone NAS archive on another machine)
+            # Simulate opening the archived trip on a second workstation WITH its own shared/user.yml:
+            # trip.lock.yml must preserve the archived trip's timezone while retaining the host's exiftool_path!
+            user_yml.write_text(
+                "trip:\n  timezone: \"America/New_York\"\n"
+                "paths:\n  exiftool_path: \"/second/host/exiftool\"\n",
+                encoding="utf-8",
+            )
+            on_second_host = load_config(root / "config.yml", trip="2026-09_ridge-walk", require_trip=True)
+            self.assertEqual(on_second_host.trip.timezone, "America/Denver")
+            self.assertEqual(on_second_host.paths.exiftool_path, Path("/second/host/exiftool"))
+
+            # Remove shared/user.yml (standalone NAS archive on a clean machine)
             user_yml.unlink()
             from_lock = load_config(root / "config.yml", trip="2026-09_ridge-walk", require_trip=True)
             self.assertEqual(from_lock.trip.timezone, "America/Denver")
             self.assertEqual(from_lock.maps.basemap, "usgs_topo")
+
+            # Verify strict rejection of unknown nested keys, invalid basemaps, and non-boolean strings
+            for bad_yaml in (
+                "trip:\n  tz: \"UTC\"\n",
+                "maps:\n  base_map: \"usgs_topo\"\n",
+                "maps:\n  basemap: \"nonexistent_basemap\"\n",
+                "weather:\n  enabled: \"not_a_boolean\"\n",
+                "telemetry:\n  ele_smooth_window: true\n",
+            ):
+                (trip_dir / "trip.yml").write_text(bad_yaml, encoding="utf-8")
+                with self.assertRaises(ValueError, msg=f"Expected ValueError for:\n{bad_yaml}"):
+                    load_config(root / "config.yml", trip="2026-09_ridge-walk", require_trip=True)
+
+    def test_domain_primitives_dst_tz_labels_and_24h_windows(self) -> None:
+        """Verify Layer 0 constants, ISO UTC parser, US 3DEP bounds, Markdown helpers, DST tz_label, and 24:00 bounds."""
+        self.assertEqual(__version__, PACKAGE_VERSION)
+        self.assertEqual(PKG_USER_AGENT, USER_AGENT)
+
+        # Unified ISO-8601 and epoch UTC parser
+        dt_z = parse_iso_utc("2026-08-10T14:30:00Z")
+        dt_off = parse_iso_utc("2026-08-10T08:30:00-06:00")
+        self.assertEqual(dt_z, datetime(2026, 8, 10, 14, 30, tzinfo=timezone.utc))
+        self.assertEqual(dt_off, dt_z)
+        self.assertEqual(parse_iso_utc(1_786_372_200_000), dt_z)
+        self.assertEqual(parse_iso_utc("1786372200"), dt_z)
+        self.assertIsNone(parse_iso_utc(None))
+        self.assertIsNone(parse_iso_utc("not-a-timestamp"))
+        with self.assertRaises(ValueError):
+            iso_to_utc_ms("not-a-timestamp")
+
+        # US 3DEP / GNIS coverage bounds
+        self.assertTrue(coords_in_us_3dep_bounds([(36.06, -112.14), (64.84, -147.72)]))
+        self.assertTrue(coords_in_us_3dep_bounds([(20.71, -156.25)]))
+        self.assertTrue(coords_in_us_3dep_bounds([(18.22, -66.59)]))
+        self.assertFalse(coords_in_us_3dep_bounds([]))
+        self.assertFalse(coords_in_us_3dep_bounds([(46.57, 7.98)]))
+
+        # Shared Markdown section splitter & frontmatter tag parser
+        secs = split_markdown_sections("Lead line\n## Story\nTrail prose.\n## Media Captions\n- item 1")
+        self.assertEqual(secs["_preamble"], ["Lead line"])
+        self.assertEqual(secs["story"], ["Trail prose."])
+        self.assertEqual(secs["media captions"], ["- item 1"])
+        self.assertEqual(parse_frontmatter_tags({"tags": ["#alpine", " ridge ", ""]}), ["#alpine", "ridge"])
+        self.assertEqual(parse_frontmatter_tags({"tags": "canyon, desert"}), ["canyon", "desert"])
+
+        # Exact 24:00 midnight bounds on standard 24h and 25h DST fall-back days
+        denver = ZoneInfo("America/Denver")
+        end_std = parse_local_hhmm("2026-08-10", "24:00", denver)
+        self.assertEqual(end_std, datetime(2026, 8, 11, 0, 0, tzinfo=denver))
+        w0_std, w1_std = parse_local_time_window("00:00-24:00", "2026-08-10", denver)
+        self.assertEqual((w1_std - w0_std).total_seconds(), 24 * 3600.0)
+        w0_dst, w1_dst = parse_local_time_window("00:00-24:00", "2026-11-01", denver)
+        self.assertEqual((w1_dst - w0_dst).total_seconds(), 25 * 3600.0)
+
+        # Date-aware summer MDT vs. autumn/winter MST timezone abbreviations
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copy2(REPO_ROOT / "config.yml", root / "config.yml")
+            aug_dir = root / "trips" / "2026-08_alpine-loop"
+            nov_dir = root / "trips" / "2026-11-22_canyon-trek"
+            aug_dir.mkdir(parents=True)
+            nov_dir.mkdir(parents=True)
+            (aug_dir / "trip.yml").write_text('trip:\n  timezone: "America/Denver"\n', encoding="utf-8")
+            (nov_dir / "trip.yml").write_text('trip:\n  timezone: "America/Denver"\n', encoding="utf-8")
+
+            aug_cfg = load_config(root / "config.yml", trip="2026-08_alpine-loop", require_trip=True)
+            nov_cfg = load_config(root / "config.yml", trip="2026-11-22_canyon-trek", require_trip=True)
+            self.assertEqual(aug_cfg.trip.tz_label, "MDT")
+            self.assertEqual(nov_cfg.trip.tz_label, "MST")
 
 
 if __name__ == "__main__":

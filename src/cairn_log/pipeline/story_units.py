@@ -24,7 +24,7 @@ from cairn_log.core.descriptions import (
     StoryUnitDescription,
     bundle_descriptions_text,
     discover_description_files,
-    parse_description_file,
+    load_descriptions_map,
     unbundle_descriptions_text,
 )
 from cairn_log.core.energy import TripEnergyReport, analyze_trip_energy
@@ -34,7 +34,7 @@ from cairn_log.core.summaries import bundle_existing_summaries_text, unbundle_su
 from cairn_log.core.trip_plan import (
     build_trip_plan,
     select_target_days,
-    sync_day_units_from_output_folders,
+    sync_day_plan_with_output,
 )
 from cairn_log.core.weather import TripWeatherReport, analyze_trip_weather
 from cairn_log.renderers.contact_sheets import render_unit_contact_sheet
@@ -59,7 +59,7 @@ def add_units_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--notes", action=argparse.BooleanOptionalAction, default=None, help="Include field_notes.md bullets in manifests.")
     parser.add_argument("--private-notes", action=argparse.BooleanOptionalAction, default=None, help="Include [private] field notes.")
     parser.add_argument("--copy-review", action=argparse.BooleanOptionalAction, default=None, help="Copy existing unit descriptions into _review/.")
-    parser.add_argument("--summary-input", action="store_true", help="Compile trip_summary_input.md across all trip days and exit.")
+    parser.add_argument("--summary-input", action="store_true", help="Compile trip_summary_input.md across selected trip days and exit.")
     parser.add_argument("--force", action="store_true", help="Rebuild and overwrite existing output/<date>/DayXX_YY/ unit folders.")
 
 
@@ -122,6 +122,7 @@ def _write_day_review_artifacts(
     notes_book: FieldNotesBook | None,
     inc_private_notes: bool,
     copy_review: bool,
+    desc_map: dict[str, StoryUnitDescription] | None = None,
 ) -> None:
     """Write ``output/<date>/DayXX_YY/`` copies, contact sheets, and ``_review/manifest.md``."""
     date_str = dp["date_str"]
@@ -150,11 +151,11 @@ def _write_day_review_artifacts(
             sheet_out = review_dir / f"{u['unit_id']}_sheet.jpg"
             render_unit_contact_sheet(u["unit_id"], date_str, u["items"], sheet_out, cfg)
 
-    if copy_review and cfg.paths.descriptions_dir.is_dir():
+    if copy_review and desc_map:
         for u in dp["units"]:
-            matches = sorted(cfg.paths.descriptions_dir.glob(f"{u['unit_id']}_description*.md"))
-            if matches:
-                shutil.copy2(matches[0], review_dir / matches[0].name)
+            d_obj = desc_map.get(u["unit_id"].lower())
+            if d_obj is not None and d_obj.path.is_file():
+                shutil.copy2(d_obj.path, review_dir / d_obj.path.name)
 
     resolved_notes = (
         resolve_day_field_notes(
@@ -206,24 +207,22 @@ def run_units(args: argparse.Namespace, cfg: CairnConfig) -> int:
         return 0
 
     if args.summary_input:
+        shared_wpts = load_optional_waypoints(active_cfg.paths.waypoints_csv)
+        synced_plans = [sync_day_plan_with_output(dp, shared_wpts, active_cfg)[0] for dp in day_plans]
+        targets = select_target_days(synced_plans, args.day, bool(args.all), active_cfg)
         wx_rep, bio_rep, en_rep, notes_book = _load_manifest_telemetry(
-            active_cfg, day_plans, inc_wx=inc_wx, inc_bio=inc_bio, inc_en=inc_en, inc_notes=inc_notes
+            active_cfg, targets, inc_wx=inc_wx, inc_bio=inc_bio, inc_en=inc_en, inc_notes=inc_notes
         )
-        desc_map: dict[str, StoryUnitDescription] = {}
-        for md in discover_description_files(active_cfg.paths.descriptions_dir):
-            try:
-                parsed = parse_description_file(md)
-                desc_map[parsed.unit.lower()] = parsed
-            except (OSError, ValueError):
-                continue
+        desc_map = load_descriptions_map(active_cfg.paths.descriptions_dir)
         text = format_trip_summary_input_markdown(
             active_cfg,
-            day_plans,
+            targets,
             desc_map,
             weather_rep=wx_rep,
             bio_rep=bio_rep,
             energy_rep=en_rep,
             notes_book=notes_book,
+            include_private_notes=inc_priv,
         )
         out_md = Path(args.out).resolve() if args.out else (active_cfg.paths.output_dir / "_bundles" / "trip_summary_input.md")
         out_md.parent.mkdir(parents=True, exist_ok=True)
@@ -236,6 +235,7 @@ def run_units(args: argparse.Namespace, cfg: CairnConfig) -> int:
     wx_rep, bio_rep, en_rep, notes_book = _load_manifest_telemetry(
         active_cfg, targets, inc_wx=inc_wx, inc_bio=inc_bio, inc_en=inc_en, inc_notes=inc_notes
     )
+    desc_map = load_descriptions_map(active_cfg.paths.descriptions_dir) if copy_rev else None
 
     total_units = 0
     for dp in targets:
@@ -251,6 +251,7 @@ def run_units(args: argparse.Namespace, cfg: CairnConfig) -> int:
             notes_book=notes_book,
             inc_private_notes=inc_priv,
             copy_review=copy_rev,
+            desc_map=desc_map,
         )
         total_units += len(dp["units"])
         print(f"  [Day {dp['day_num']:02d} | {dp['date_str']}] {len(dp['units'])} story unit(s), {len(dp['items'])} media item(s)")
@@ -271,6 +272,7 @@ def run_sync_splits(args: argparse.Namespace, cfg: CairnConfig) -> int:
     inc_en = active_cfg.energy.include_in_manifest if args.energy is None else bool(args.energy)
     inc_notes = active_cfg.story_units.include_field_notes if args.notes is None else bool(args.notes)
     inc_priv = active_cfg.story_units.include_private_notes if args.private_notes is None else bool(args.private_notes)
+    copy_rev = active_cfg.story_units.copy_descriptions_to_review
 
     day_plans, _ = build_trip_plan(active_cfg)
     targets = select_target_days(day_plans, args.day, bool(args.all), active_cfg)
@@ -278,13 +280,12 @@ def run_sync_splits(args: argparse.Namespace, cfg: CairnConfig) -> int:
     wx_rep, bio_rep, en_rep, notes_book = _load_manifest_telemetry(
         active_cfg, targets, inc_wx=inc_wx, inc_bio=inc_bio, inc_en=inc_en, inc_notes=inc_notes
     )
+    desc_map = load_descriptions_map(active_cfg.paths.descriptions_dir) if copy_rev else None
 
     for dp in targets:
-        synced_units, found_disk, _ = sync_day_units_from_output_folders(dp, waypoints, active_cfg)
-        if found_disk and synced_units:
-            dp = {**dp, "units": synced_units}
+        dp_synced, _, _ = sync_day_plan_with_output(dp, waypoints, active_cfg)
         _write_day_review_artifacts(
-            dp,
+            dp_synced,
             active_cfg,
             render_sheets=bool(args.sheets),
             copy_media=False,
@@ -294,9 +295,10 @@ def run_sync_splits(args: argparse.Namespace, cfg: CairnConfig) -> int:
             en_rep=en_rep,
             notes_book=notes_book,
             inc_private_notes=inc_priv,
-            copy_review=active_cfg.story_units.copy_descriptions_to_review,
+            copy_review=copy_rev,
+            desc_map=desc_map,
         )
-        print(f"  [Day {dp['day_num']:02d} | {dp['date_str']}] Re-synced {len(dp['units'])} unit folder(s)")
+        print(f"  [Day {dp_synced['day_num']:02d} | {dp_synced['date_str']}] Re-synced {len(dp_synced['units'])} unit folder(s)")
 
     save_resolved_config(active_cfg, "sync-splits")
     return 0

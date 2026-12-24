@@ -4,8 +4,8 @@ cairn-log :: Tall UTC Telemetry Slice & Wide Resampled CSV Helpers
 
 Centralizes reading and writing standalone trip-local tall UTC CSV slices
 (``trips/<slug>/weather/weather_samples.csv`` and
-``trips/<slug>/biometrics/biometrics_*.csv``) plus wide time-grid CSV exports
-shared across ``weather.py`` and ``biometrics.py``.
+``trips/<slug>/biometrics/biometrics_*.csv``) shared across ``weather.py`` and
+``biometrics.py``.
 """
 
 from __future__ import annotations
@@ -16,12 +16,12 @@ from typing import Any
 
 from cairn_log.config import CairnConfig
 from cairn_log.core.gpx_io import load_gpx_dir_resolved
-from cairn_log.core.telemetry_db import (
+from cairn_log.core.telemetry_db import TelemetryDB
+from cairn_log.domain.telemetry_models import (
     BioActivityRow,
     BioSampleRow,
     BioSleepRow,
     BioStepRow,
-    TelemetryDB,
     WeatherRow,
     dt_to_utc_ms,
     iso_to_utc_ms,
@@ -39,6 +39,18 @@ def _csv_col(row: dict[str, Any], *candidates: str) -> str:
         if val is not None:
             return str(val).strip()
     return ""
+
+
+def _opt_float(row: dict[str, Any], *candidates: str) -> float | None:
+    """Parse an optional floating-point column value from ``row``."""
+    raw = _csv_col(row, *candidates)
+    return float(raw) if raw else None
+
+
+def _opt_int(row: dict[str, Any], *candidates: str) -> int | None:
+    """Parse an optional integer column value from ``row``."""
+    raw = _csv_col(row, *candidates)
+    return int(round(float(raw))) if raw else None
 
 
 def load_weather_slice_csv(slice_csv: Path) -> list[WeatherRow]:
@@ -146,9 +158,6 @@ def load_biometrics_slices_dir(
                 src = _csv_col(row, "Source", "source")
                 s_utc = _csv_col(row, "Start_UTC", "start_time_utc")
                 e_utc = _csv_col(row, "End_UTC", "end_time_utc")
-                sport = _csv_col(row, "Sport", "sport")
-                kcal_s = _csv_col(row, "Active_kcal", "active_kcal")
-                pk_s = _csv_col(row, "Pack_Weight_kg", "pack_weight_kg")
                 if act_id and src and s_utc and e_utc:
                     acts.append(
                         BioActivityRow(
@@ -156,12 +165,33 @@ def load_biometrics_slices_dir(
                             source=src,
                             start_ms=iso_to_utc_ms(s_utc),
                             end_ms=iso_to_utc_ms(e_utc),
-                            sport=sport or None,
-                            pack_weight_kg=float(pk_s) if pk_s else None,
-                            active_kcal=int(float(kcal_s)) if kcal_s else None,
+                            sport=_csv_col(row, "Sport", "sport") or None,
+                            sub_sport=_csv_col(row, "Sub_Sport", "sub_sport") or None,
+                            pack_weight_kg=_opt_float(row, "Pack_Weight_kg", "pack_weight_kg"),
+                            distance_m=_opt_float(row, "Distance_m", "distance_m"),
+                            ascent_m=_opt_float(row, "Ascent_m", "ascent_m"),
+                            descent_m=_opt_float(row, "Descent_m", "descent_m"),
+                            active_kcal=_opt_int(row, "Active_kcal", "active_kcal"),
+                            avg_hr=_opt_int(row, "Avg_HR", "avg_hr"),
+                            max_hr=_opt_int(row, "Max_HR", "max_hr"),
+                            avg_cadence_spm=_opt_float(row, "Avg_Cadence_spm", "avg_cadence_spm"),
+                            avg_power_w=_opt_float(row, "Avg_Power_W", "avg_power_w"),
+                            aerobic_te=_opt_float(row, "Aerobic_TE", "aerobic_te"),
+                            anaerobic_te=_opt_float(row, "Anaerobic_TE", "anaerobic_te"),
+                            training_load=_opt_float(row, "Training_Load", "training_load"),
+                            gpx_exported=_csv_col(row, "GPX_Exported", "gpx_exported") or None,
                         )
                     )
     return steps, samples, sleep, acts
+
+
+def _fmt_opt_num(val: float | int | None, decimals: int | None = None) -> str:
+    """Format an optional numeric value for CSV output."""
+    if val is None:
+        return ""
+    if decimals is None:
+        return str(int(val))
+    return f"{float(val):.{decimals}f}"
 
 
 def write_biometrics_slices_dir(
@@ -171,42 +201,68 @@ def write_biometrics_slices_dir(
     sleep: list[BioSleepRow],
     activities: list[BioActivityRow],
 ) -> list[Path]:
-    """Write standalone tall UTC CSV slices into ``trips/<slug>/biometrics/``."""
+    """Write standalone tall UTC CSV slices into ``trips/<slug>/biometrics/``, removing stale empty slices."""
     bdir.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
 
+    p_st = bdir / "biometrics_steps.csv"
     if steps:
-        p_st = bdir / "biometrics_steps.csv"
         with p_st.open("w", encoding="utf-8", newline="") as f:
             w = csv.writer(f)
             w.writerow(["Start_UTC", "End_UTC", "Source", "Steps"])
             for r in steps:
                 w.writerow([utc_ms_to_iso(r.start_ms), utc_ms_to_iso(r.end_ms), r.source, r.steps])
         written.append(p_st)
+    elif p_st.is_file():
+        p_st.unlink()
 
+    p_sm = bdir / "biometrics_samples.csv"
     if samples:
-        p_sm = bdir / "biometrics_samples.csv"
         with p_sm.open("w", encoding="utf-8", newline="") as f:
             w = csv.writer(f)
             w.writerow(["Timestamp_UTC", "Source", "Metric", "Value"])
             for r in samples:
                 w.writerow([utc_ms_to_iso(r.ts_ms), r.source, r.metric, f"{r.value:.2f}"])
         written.append(p_sm)
+    elif p_sm.is_file():
+        p_sm.unlink()
 
+    p_sl = bdir / "biometrics_sleep.csv"
     if sleep:
-        p_sl = bdir / "biometrics_sleep.csv"
         with p_sl.open("w", encoding="utf-8", newline="") as f:
             w = csv.writer(f)
             w.writerow(["Start_UTC", "End_UTC", "Source", "Stage"])
             for r in sleep:
                 w.writerow([utc_ms_to_iso(r.start_ms), utc_ms_to_iso(r.end_ms), r.source, r.stage])
         written.append(p_sl)
+    elif p_sl.is_file():
+        p_sl.unlink()
 
+    p_ac = bdir / "biometrics_activities.csv"
     if activities:
-        p_ac = bdir / "biometrics_activities.csv"
         with p_ac.open("w", encoding="utf-8", newline="") as f:
             w = csv.writer(f)
-            w.writerow(["Activity_ID", "Source", "Start_UTC", "End_UTC", "Sport", "Pack_Weight_kg", "Active_kcal"])
+            w.writerow([
+                "Activity_ID",
+                "Source",
+                "Start_UTC",
+                "End_UTC",
+                "Sport",
+                "Sub_Sport",
+                "Pack_Weight_kg",
+                "Distance_m",
+                "Ascent_m",
+                "Descent_m",
+                "Active_kcal",
+                "Avg_HR",
+                "Max_HR",
+                "Avg_Cadence_spm",
+                "Avg_Power_W",
+                "Aerobic_TE",
+                "Anaerobic_TE",
+                "Training_Load",
+                "GPX_Exported",
+            ])
             for a in activities:
                 w.writerow([
                     a.activity_id,
@@ -214,9 +270,23 @@ def write_biometrics_slices_dir(
                     utc_ms_to_iso(a.start_ms),
                     utc_ms_to_iso(a.end_ms),
                     a.sport or "",
-                    f"{a.pack_weight_kg:.2f}" if a.pack_weight_kg is not None else "",
-                    str(a.active_kcal) if a.active_kcal is not None else "",
+                    a.sub_sport or "",
+                    _fmt_opt_num(a.pack_weight_kg, 2),
+                    _fmt_opt_num(a.distance_m, 2),
+                    _fmt_opt_num(a.ascent_m, 2),
+                    _fmt_opt_num(a.descent_m, 2),
+                    _fmt_opt_num(a.active_kcal),
+                    _fmt_opt_num(a.avg_hr),
+                    _fmt_opt_num(a.max_hr),
+                    _fmt_opt_num(a.avg_cadence_spm, 1),
+                    _fmt_opt_num(a.avg_power_w, 1),
+                    _fmt_opt_num(a.aerobic_te, 2),
+                    _fmt_opt_num(a.anaerobic_te, 2),
+                    _fmt_opt_num(a.training_load, 1),
+                    a.gpx_exported or "",
                 ])
         written.append(p_ac)
+    elif p_ac.is_file():
+        p_ac.unlink()
 
     return written

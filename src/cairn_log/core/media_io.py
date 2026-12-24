@@ -11,6 +11,7 @@ modifying source media files.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone, tzinfo
+import io
 from pathlib import Path
 import re
 import struct
@@ -102,26 +103,87 @@ def _parse_filename_datetime(filename: str, local_tz: tzinfo) -> datetime | None
         return None
 
 
-def _extract_quicktime_creation_utc(video_path: Path) -> datetime | None:
-    """Scan ISO-BMFF / QuickTime ``moov -> mvhd`` box headers for creation timestamp."""
-    try:
-        raw = video_path.read_bytes()[: 2 * 1024 * 1024]
-    except OSError:
+def _read_isobmff_box_header(handle: io.BufferedReader, offset: int, limit: int) -> tuple[bytes, int, int] | None:
+    """Read an ISO-BMFF / QuickTime box header at ``offset``, returning ``(fourcc, header_len, box_end)``."""
+    if offset + 8 > limit:
         return None
-    idx = raw.find(b"mvhd")
-    if idx < 4 or idx + 20 > len(raw):
+    handle.seek(offset)
+    head = handle.read(8)
+    if len(head) < 8:
         return None
-    version = raw[idx + 4]
-    if version == 0 and idx + 16 <= len(raw):
-        (ctime,) = struct.unpack(">I", raw[idx + 8 : idx + 12])
-    elif version == 1 and idx + 24 <= len(raw):
-        (ctime,) = struct.unpack(">Q", raw[idx + 8 : idx + 16])
+    size32, box_type = struct.unpack(">I4s", head)
+    if size32 == 1:
+        if offset + 16 > limit:
+            return None
+        ext = handle.read(8)
+        if len(ext) < 8:
+            return None
+        (size64,) = struct.unpack(">Q", ext)
+        if size64 < 16 or offset + size64 > limit:
+            return None
+        return box_type, 16, offset + int(size64)
+    if size32 == 0:
+        return box_type, 8, limit
+    if size32 < 8 or offset + size32 > limit:
+        return None
+    return box_type, 8, offset + int(size32)
+
+
+def _decode_mvhd_payload(payload: bytes) -> datetime | None:
+    """Decode a QuickTime ``mvhd`` payload (version 0 or 1) into a UTC ``datetime``."""
+    if len(payload) < 8:
+        return None
+    version = payload[0]
+    if version == 0 and len(payload) >= 8:
+        (ctime,) = struct.unpack(">I", payload[4:8])
+    elif version == 1 and len(payload) >= 12:
+        (ctime,) = struct.unpack(">Q", payload[4:12])
     else:
         return None
-    unix_sec = ctime - QT_EPOCH_OFFSET_SEC
+    unix_sec = int(ctime) - QT_EPOCH_OFFSET_SEC
     if not (946_684_800 <= unix_sec <= 4_102_444_800):
         return None
     return datetime.fromtimestamp(unix_sec, tz=timezone.utc)
+
+
+def _extract_quicktime_creation_utc(video_path: Path) -> datetime | None:
+    """Stream ISO-BMFF / QuickTime atom headers via file seeks to locate ``moov -> mvhd`` creation time."""
+    try:
+        file_size = video_path.stat().st_size
+        if file_size < 16:
+            return None
+        with video_path.open("rb") as handle:
+            pos = 0
+            guard = 0
+            while pos + 8 <= file_size and guard < 4096:
+                guard += 1
+                hdr = _read_isobmff_box_header(handle, pos, file_size)
+                if hdr is None:
+                    break
+                box_type, header_len, box_end = hdr
+                if box_type == b"moov":
+                    c_pos = pos + header_len
+                    c_guard = 0
+                    while c_pos + 8 <= box_end and c_guard < 1024:
+                        c_guard += 1
+                        c_hdr = _read_isobmff_box_header(handle, c_pos, box_end)
+                        if c_hdr is None:
+                            break
+                        c_type, c_hlen, c_end = c_hdr
+                        if c_type == b"mvhd":
+                            handle.seek(c_pos + c_hlen)
+                            payload = handle.read(min(32, c_end - (c_pos + c_hlen)))
+                            return _decode_mvhd_payload(payload)
+                        c_pos = c_end
+                    return None
+                if box_type == b"mvhd":
+                    handle.seek(pos + header_len)
+                    payload = handle.read(min(32, box_end - (pos + header_len)))
+                    return _decode_mvhd_payload(payload)
+                pos = box_end
+    except OSError:
+        return None
+    return None
 
 
 def extract_media_item(

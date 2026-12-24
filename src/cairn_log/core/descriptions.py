@@ -2,8 +2,9 @@
 cairn-log :: Story-Unit Description Markdown Parser & Bundler (`descriptions.py`)
 =================================================================================
 
-Parses, validates, bundles, and unbundles ``DayXX_YY_descriptions.md`` narrative
-files (YAML frontmatter + ``## Story`` + ``## Media`` bulleted per-file captions).
+Parses, validates, bundles, and unbundles ``DayXX_YY_description.md`` (and
+``DayXX_YY_descriptions.md``) narrative files containing YAML frontmatter,
+``## Story``, and ``## Media`` bulleted per-file captions.
 """
 
 from __future__ import annotations
@@ -17,15 +18,19 @@ from cairn_log.domain.constants import (
     BUNDLE_END_RE,
     DEFAULT_INSTAGRAM_MAX_CHARS,
     DEFAULT_IPTC_MAX_BYTES,
-    SECTION_HEADING_RE,
     UNIT_FOLDER_RE,
 )
-from cairn_log.domain.yaml_io import split_frontmatter
+from cairn_log.domain.yaml_io import (
+    parse_frontmatter_tags,
+    split_frontmatter,
+    split_markdown_sections,
+)
 
 MEDIA_BULLET_RE = re.compile(
     r"^\s*(?:[-*]\s*(?:\*\*#?(\d+)\*\*\s*)?|(\d+)[.)]\s*)\(?`([^`]+)`\)?\s*(?::|—|--|-)\s*(.+?)\s*$"
 )
 UNIT_DESC_FILENAME_RE = re.compile(r"^Day(\d+)_(\d+)_descriptions?\.md$", re.IGNORECASE)
+WIN_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
 
 @dataclass(frozen=True)
@@ -61,7 +66,7 @@ class StoryUnitDescription:
 
 
 def discover_description_files(descriptions_dir: Path) -> list[Path]:
-    """Recursively discover sorted ``DayXX_YY_descriptions.md`` files under ``descriptions_dir``."""
+    """Recursively discover sorted ``DayXX_YY_description[s].md`` files under ``descriptions_dir``."""
     if not descriptions_dir.is_dir():
         return []
     matched: list[tuple[int, int, Path]] = []
@@ -73,23 +78,8 @@ def discover_description_files(descriptions_dir: Path) -> list[Path]:
     return [item[2] for item in matched]
 
 
-def _extract_markdown_sections(body: str) -> dict[str, list[str]]:
-    """Split Markdown body text into ``{lowercased_heading: [lines]}`` blocks."""
-    sections: dict[str, list[str]] = {}
-    current_key = "_preamble"
-    sections[current_key] = []
-    for line in body.splitlines():
-        m = SECTION_HEADING_RE.match(line)
-        if m:
-            current_key = m.group(1).strip().lower()
-            sections.setdefault(current_key, [])
-        else:
-            sections[current_key].append(line)
-    return sections
-
-
 def parse_description_file(path: Path) -> StoryUnitDescription:
-    """Parse a ``DayXX_YY_descriptions.md`` file into a ``StoryUnitDescription``."""
+    """Parse a ``DayXX_YY_description[s].md`` file into a ``StoryUnitDescription``."""
     raw = path.read_text(encoding="utf-8-sig")
     fm, body = split_frontmatter(raw)
 
@@ -98,11 +88,10 @@ def parse_description_file(path: Path) -> StoryUnitDescription:
     if not UNIT_FOLDER_RE.match(unit):
         raise ValueError(f"Invalid story-unit identifier {unit!r} in {path}.")
 
-    raw_tags = fm.get("tags") or []
-    tags = [str(t).strip() for t in raw_tags if str(t).strip()] if isinstance(raw_tags, list) else []
+    tags = parse_frontmatter_tags(fm)
     exp_cnt = int(fm["expected_count"]) if fm.get("expected_count") is not None else None
 
-    sections = _extract_markdown_sections(body)
+    sections = split_markdown_sections(body)
     story_lines = sections.get("story", [])
     story_text = "\n".join(story_lines).strip()
 
@@ -135,6 +124,23 @@ def parse_description_file(path: Path) -> StoryUnitDescription:
         story=story_text,
         media_entries=media_entries,
     )
+
+
+def load_descriptions_map(
+    descriptions_dir: Path,
+    *,
+    strict: bool = False,
+) -> dict[str, StoryUnitDescription]:
+    """Load all unit descriptions under ``descriptions_dir`` keyed by lowercase unit ID."""
+    out: dict[str, StoryUnitDescription] = {}
+    for md in discover_description_files(descriptions_dir):
+        try:
+            parsed = parse_description_file(md)
+            out[parsed.unit.lower()] = parsed
+        except (OSError, ValueError):
+            if strict:
+                raise
+    return out
 
 
 def validate_unit_description(
@@ -205,8 +211,24 @@ def bundle_descriptions_text(files: list[Path], base_dir: Path) -> str:
     return "\n\n".join(chunks) + ("\n" if chunks else "")
 
 
+def _validate_bundle_relpath(raw_rel: str) -> str:
+    """Ensure a bundled ``BEGIN FILE`` target is a safe relative POSIX path without ``..`` traversal."""
+    norm = raw_rel.strip().replace("\\", "/")
+    parts = [part for part in norm.split("/") if part]
+    if (
+        not norm
+        or not parts
+        or norm.startswith("/")
+        or WIN_DRIVE_PREFIX_RE.match(norm)
+        or ".." in parts
+        or "." in parts
+    ):
+        raise ValueError(f"Refusing path traversal outside descriptions_dir: {raw_rel!r}")
+    return "/".join(parts)
+
+
 def unbundle_descriptions_text(bundle_text: str) -> list[tuple[str, str]]:
-    """Split a delimiter-wrapped bundle back into ``(relative_posix_path, content)`` pairs."""
+    """Split a delimiter-wrapped bundle back into validated ``(relative_posix_path, content)`` pairs."""
     extracted: list[tuple[str, str]] = []
     cur_rel: str | None = None
     buf: list[str] = []
@@ -216,13 +238,15 @@ def unbundle_descriptions_text(bundle_text: str) -> list[tuple[str, str]]:
         if m_beg:
             if cur_rel is not None:
                 raise ValueError(f"Nested BEGIN FILE marker before END FILE for '{cur_rel}'.")
-            cur_rel = m_beg.group(1).strip().replace("\\", "/")
+            cur_rel = _validate_bundle_relpath(m_beg.group(1))
             buf = []
             continue
         m_end = BUNDLE_END_RE.match(line.strip())
         if m_end:
-            end_rel = m_end.group(1).strip().replace("\\", "/")
-            if cur_rel is None or end_rel != cur_rel:
+            if cur_rel is None:
+                raise ValueError(f"Mismatched END FILE '{m_end.group(1).strip()}' (expected None).")
+            end_rel = _validate_bundle_relpath(m_end.group(1))
+            if end_rel != cur_rel:
                 raise ValueError(f"Mismatched END FILE '{end_rel}' (expected '{cur_rel}').")
             extracted.append((cur_rel, "\n".join(buf).strip() + "\n"))
             cur_rel = None

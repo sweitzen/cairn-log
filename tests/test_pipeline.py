@@ -116,6 +116,44 @@ class TestPipelineEndToEnd(unittest.TestCase):
             self.assertIn("Removed", cc_out)
             self.assertFalse(cache_tile.exists())
 
+            # Remove broken trip and verify `cairn init` starter food_catalog.yml + fuel_log.yml keys work in `cairn energy`
+            shutil.rmtree(broken_dir)
+            init_trip = root / "trips" / "2026-07_basin-trek"
+            write_synthetic_gpx(
+                init_trip / "gpx" / "onx-20260715-basin.gpx",
+                datetime(2026, 7, 15, 14, 0, tzinfo=timezone.utc),
+                [(37.750 + i * 0.002, -107.650 + i * 0.002, 2600.0 + i * 30.0) for i in range(5)],
+                step_minutes=20.0,
+            )
+            fuel_p = init_trip / "fuel_log.yml"
+            fuel_p.write_text(
+                fuel_p.read_text(encoding="utf-8").replace(
+                    "days: {}",
+                    "days:\n  \"2026-07-15\":\n    intake:\n      - item: \"trail_meal_pouch\"\n        qty: 1.0\n",
+                ),
+                encoding="utf-8",
+            )
+            en_init_c, _, en_init_e = run_cli_quiet([
+                "energy", "--config", str(root / "config.yml"), "--trip", "2026-07_basin-trek",
+            ])
+            self.assertEqual(en_init_c, 0, en_init_e)
+            en_md_txt = (init_trip / "output" / "_energy_log.md").read_text(encoding="utf-8")
+            # Starter pack: 18.0 base + 0.5 container + 2.0L water (~4.41 lb) + 163g pouch (~0.36 lb) > 22.5 lb
+            self.assertIn("650 kcal", en_md_txt)
+            self.assertIn("23.27 lb", en_md_txt)
+
+            # Nested subcommands accept --trip and --config AFTER the nested subcommand token
+            sc_nest_c, _, sc_nest_e = run_cli_quiet([
+                "energy", "scenario", "--pack-delta-lb", "4.0",
+                "--config", str(root / "config.yml"), "--trip", "2026-07_basin-trek",
+            ])
+            self.assertEqual(sc_nest_c, 0, sc_nest_e)
+            sw_nest_c, _, sw_nest_e = run_cli_quiet([
+                "energy", "sweep", "--param", "pack_delta_lb=-4:4:4",
+                "--config", str(root / "config.yml"), "--trip", "2026-07_basin-trek",
+            ])
+            self.assertEqual(sw_nest_c, 0, sw_nest_e)
+
     def test_synth_and_check_day_filtering_with_spatial_outlier(self) -> None:
         """Verify cairn synth --offline and cairn check --day outlier reporting."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -133,11 +171,31 @@ class TestPipelineEndToEnd(unittest.TestCase):
                 "--source-folder", str(photos),
             ])
 
+            synth_trip = root / "trips" / "2026-08_synth-check"
+            (synth_trip / "trip.yml").write_text(
+                'trip:\n  timezone: "UTC"\nphoto_gpx:\n  include_stop_waypoints: true\n',
+                encoding="utf-8",
+            )
             s_code, s_out, s_err = run_cli_quiet([
                 "synth", "--config", str(root / "config.yml"), "--offline", "--day", "2026-08-10",
             ])
             self.assertEqual(s_code, 0, s_err)
             self.assertIn("synth-20260810-synthesized-route.gpx", s_out)
+            gpx_txt = (synth_trip / "gpx" / "synth-20260810-synthesized-route.gpx").read_text(encoding="utf-8")
+            self.assertIn("Stop 01", gpx_txt)
+
+            # Second synth run with pre-existing GPX files in gpx/ (both synth and recorded watch GPX) succeeds cleanly
+            write_synthetic_gpx(
+                synth_trip / "gpx" / "garmin-20260811-watch.gpx",
+                datetime(2026, 8, 11, 9, 45, tzinfo=timezone.utc),
+                [(37.7600, -107.6400, 2900.0), (37.7620, -107.6380, 2920.0)],
+                creator="Garmin Connect",
+            )
+            s2_code, s2_out, s2_err = run_cli_quiet([
+                "synth", "--config", str(root / "config.yml"), "--offline",
+            ])
+            self.assertEqual(s2_code, 0, s2_err)
+            self.assertIn("Skipping: authentic recorded GPX track already exists", s2_out)
 
             # Add an outlier photo 3 miles away on 2026-08-10 to exercise outlier nearest_gap_sec formatting
             make_geotagged_jpg(photos / "IMG_OUTLIER.jpg", "2026:08:10 09:15:00", 37.8100, -107.6000, tz_offset="+00:00")
@@ -222,17 +280,27 @@ class TestPipelineEndToEnd(unittest.TestCase):
             en_c, _, en_e = run_cli_quiet(["energy", "--config", str(root / "config.yml")])
             self.assertEqual(en_c, 0, en_e)
 
-            with patch("cairn_log.pipeline.gpx_excel.upload_workbook_to_google_sheet") as mock_upload:
-                ex_c, _, ex_e = run_cli_quiet(["excel", "--config", str(root / "config.yml")])
+            with patch(
+                "cairn_log.pipeline.gpx_excel.upload_workbook_to_google_sheet",
+                return_value=("sheet_123", "https://docs.google.com/spreadsheets/d/sheet_123"),
+            ) as mock_upload:
+                ex_c, _, ex_e = run_cli_quiet(["excel", "--config", str(root / "config.yml"), "--hourly"])
                 self.assertEqual(ex_c, 0, ex_e)
                 mock_upload.assert_not_called()
+
+                up_c, up_out, up_e = run_cli_quiet(["excel", "--config", str(root / "config.yml"), "--upload-only"])
+                self.assertEqual(up_c, 0, up_e)
+                self.assertIn("https://docs.google.com/spreadsheets/d/sheet_123", up_out)
+                self.assertNotIn("('sheet_123'", up_out)
 
             xlsx_path = trip_dir / "output" / "gpx_tracks.xlsx"
             self.assertTrue(xlsx_path.is_file())
             wb = openpyxl.load_workbook(xlsx_path, read_only=True)
             self.assertIn("Summary", wb.sheetnames)
             self.assertIn("Weather_Summary", wb.sheetnames)
+            self.assertIn("Weather_Hourly", wb.sheetnames)
             self.assertIn("Biometrics_Summary", wb.sheetnames)
+            self.assertIn("Biometrics_Hourly", wb.sheetnames)
             self.assertIn("Energy_Summary", wb.sheetnames)
             wb.close()
 
@@ -292,16 +360,34 @@ class TestPipelineEndToEnd(unittest.TestCase):
             self.assertEqual(evil_code, 2)
             self.assertIn("outside descriptions_dir", evil_err)
 
-            # Offline topographic map cards + annotated GPX export
+            # Offline topographic map cards (testing both opentopo alias and offline_grid) + annotated GPX export
             mp_c, _, mp_e = run_cli_quiet([
-                "maps", "--config", str(root / "config.yml"), "--offline", "--export-gpx",
+                "maps", "--config", str(root / "config.yml"), "--offline", "--basemap", "opentopo", "--export-gpx",
             ])
             self.assertEqual(mp_c, 0, mp_e)
+            mp_grid_c, _, mp_grid_e = run_cli_quiet([
+                "maps", "--config", str(root / "config.yml"), "--offline", "--basemap", "offline_grid", "--unit", "Day01_01",
+            ])
+            self.assertEqual(mp_grid_c, 0, mp_grid_e)
             maps_out = trip_dir / "output" / "2026-08-10" / "_maps"
             self.assertTrue((maps_out / "Day01_overview_map.jpg").is_file())
             self.assertTrue((maps_out / "Day01_01_map.jpg").is_file())
             self.assertTrue((maps_out / "Day01_02_map.jpg").is_file())
             self.assertTrue((maps_out / "Day01_annotated.gpx").is_file())
+
+            # Verify cairn tag returns exit code 1 and blocks ExifTool when expected_count is violated
+            orig_d2_md = (trip_dir / "descriptions" / "Day01_02_description.md").read_text(encoding="utf-8")
+            (trip_dir / "descriptions" / "Day01_02_description.md").write_text(
+                orig_d2_md.replace("title: Upper Basin", "title: Upper Basin\nexpected_count: 9"),
+                encoding="utf-8",
+            )
+            bad_val_c, bad_val_out, _ = run_cli_quiet([
+                "tag", "--config", str(root / "config.yml"), "--validate-only",
+            ])
+            self.assertEqual(bad_val_c, 1)
+            self.assertIn("[ERROR]", bad_val_out)
+            self.assertNotIn("Day01_02: Day01_02:", bad_val_out)
+            (trip_dir / "descriptions" / "Day01_02_description.md").write_text(orig_d2_md, encoding="utf-8")
 
             # ExifTool batch tagging (mocking binary execution to capture batch records)
             captured_records: list[dict] = []

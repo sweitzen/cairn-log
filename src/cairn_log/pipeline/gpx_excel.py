@@ -18,6 +18,7 @@ from cairn_log.config import CairnConfig, save_resolved_config
 from cairn_log.core.biometrics import analyze_trip_biometrics
 from cairn_log.core.energy import analyze_trip_energy
 from cairn_log.core.gpx_io import load_gpx_dir_resolved, load_optional_waypoints
+from cairn_log.core.trip_plan import select_date_strings
 from cairn_log.core.weather import analyze_trip_weather
 from cairn_log.renderers.excel_workbook import build_trip_excel_workbook
 from cairn_log.services.google_drive import upload_workbook_to_google_sheet
@@ -47,6 +48,12 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
         help="Include or omit Energy Summary & Hourly tabs.",
     )
     parser.add_argument(
+        "--hourly",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Include or omit hourly Weather, Biometrics, and Energy worksheet tabs.",
+    )
+    parser.add_argument(
         "--upload",
         action="store_true",
         help="Upload the generated .xlsx workbook to Google Drive as a Google Sheet.",
@@ -73,6 +80,9 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
         tracks = load_gpx_dir_resolved(active_cfg.paths.gpx_dir, active_cfg)
         if not tracks:
             raise FileNotFoundError(f"No GPX files found in {active_cfg.paths.gpx_dir}")
+        if active_cfg.trip.default_days:
+            keep_dates = set(select_date_strings(sorted({str(t["date_local"]) for t in tracks}), None, False, active_cfg))
+            tracks = [t for t in tracks if str(t["date_local"]) in keep_dates]
 
         wp_path = Path(args.waypoints).resolve() if args.waypoints else active_cfg.paths.waypoints_csv
         waypoints = (
@@ -85,6 +95,10 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
         inc_bio = active_cfg.biometrics.include_in_excel if args.biometrics is None else bool(args.biometrics)
         inc_en = active_cfg.energy.include_in_excel if args.energy is None else bool(args.energy)
 
+        inc_wx_hr = active_cfg.weather.include_hourly_sheet if args.hourly is None else bool(args.hourly)
+        inc_bio_hr = active_cfg.biometrics.include_hourly_sheet if args.hourly is None else bool(args.hourly)
+        inc_en_hr = active_cfg.energy.include_hourly_sheet if args.hourly is None else bool(args.hourly)
+
         wx_rep = analyze_trip_weather(active_cfg, gpx_tracks=tracks) if inc_wx else None
         bio_rep = analyze_trip_biometrics(active_cfg, gpx_tracks=tracks) if (inc_bio or inc_en) else None
         en_rep = analyze_trip_energy(active_cfg, gpx_tracks=tracks, bio_report=bio_rep) if inc_en else None
@@ -95,11 +109,11 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
             out_xlsx,
             waypoints=waypoints,
             weather_rep=wx_rep if inc_wx else None,
-            include_weather_hourly=active_cfg.weather.include_hourly_sheet,
+            include_weather_hourly=inc_wx_hr,
             bio_rep=bio_rep if inc_bio else None,
-            include_bio_hourly=active_cfg.biometrics.include_hourly_sheet,
+            include_bio_hourly=inc_bio_hr,
             energy_rep=en_rep if inc_en else None,
-            include_energy_hourly=active_cfg.energy.include_hourly_sheet,
+            include_energy_hourly=inc_en_hr,
         )
         save_resolved_config(active_cfg, "excel")
         print(f"Wrote Excel workbook: {out_xlsx}")
@@ -109,13 +123,13 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     if args.upload or args.upload_only:
         sheet_title = args.title or active_cfg.excel_upload.drive_sheet_title
         folder_id = args.folder_id if args.folder_id is not None else active_cfg.excel_upload.drive_folder_id
-        url = upload_workbook_to_google_sheet(
+        file_id, web_url = upload_workbook_to_google_sheet(
             out_xlsx,
             sheet_title=sheet_title,
             credentials_path=active_cfg.paths.credentials_path,
             token_path=active_cfg.paths.token_path,
             folder_id=folder_id,
         )
-        print(f"Uploaded Google Sheet: {url}")
+        print(f"Uploaded Google Sheet ({file_id}): {web_url or file_id}")
 
     return 0

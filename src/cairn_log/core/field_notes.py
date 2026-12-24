@@ -2,14 +2,14 @@
 cairn-log :: Persistent Trip Field Notes Parser & Unit Resolver (`field_notes.py`)
 ==================================================================================
 
-Parses human-authored ``trips/<slug>/field_notes.md`` bullets across ``## Trip``
-and ``## YYYY-MM-DD`` sections, supporting:
+Parses human-authored ``trips/<slug>/field_notes.md`` bullets across
+``## Trip`` / ``## Trip Notes`` and ``## YYYY-MM-DD`` sections, supporting:
   - Plain day/trip observations (``- Cool, crystal-clear morning.``)
-  - Timestamped trail notes (``- [14:07] Loose cobbles on switchbacks.``)
+  - Bracketed or leading trail timestamps (``- [14:07] Loose cobbles.`` or ``- 14:07 Loose cobbles.``)
   - Geo- and tag-annotated notes (``- [15:10 | 36.0599, -112.2200 | audio] ...``)
   - Frame-linked notes (``- [20261122_160500.jpg | retro] ...``)
-  - Privacy tags (``[private]``) excluded from manifests, bundles, and journals
-    unless explicitly requested.
+  - Privacy tags (``[private]``, leading or inline) excluded from manifests,
+    bundles, and journals unless explicitly requested.
 """
 
 from __future__ import annotations
@@ -22,13 +22,20 @@ import re
 from typing import Any
 
 from cairn_log.core.gpx_io import interpolate_gpx
-from cairn_log.domain.constants import ISO_DATE_RE, SECTION_HEADING_RE
+from cairn_log.domain.constants import (
+    DEFAULT_IMAGE_EXTS,
+    DEFAULT_VIDEO_EXTS,
+    ISO_DATE_RE,
+    SECTION_HEADING_RE,
+)
 from cairn_log.domain.time_windows import parse_local_hhmm
 
 BULLET_RE = re.compile(r"^\s*[-*]\s+(?:\[([^\]]+)\]\s*)?(.+?)\s*$")
 HHMM_TOKEN_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?$")
+LEADING_HHMM_BODY_RE = re.compile(r"^(\d{1,2}:\d{2}(?::\d{2})?)\s+(.+?)\s*$")
+INLINE_PRIVATE_TAG_RE = re.compile(r"\[\s*(?:private|secret|personal)\s*\]", re.IGNORECASE)
 LATLON_TOKEN_RE = re.compile(r"^([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)$")
-FILENAME_TOKEN_RE = re.compile(r"^[^/\\]+\.(?:jpg|jpeg|png|heic|heif|webp|tif|tiff|mp4|mov|m4v)$", re.IGNORECASE)
+SUPPORTED_NOTE_MEDIA_EXTS: frozenset[str] = frozenset(ext.lower() for ext in (*DEFAULT_IMAGE_EXTS, *DEFAULT_VIDEO_EXTS))
 
 
 @dataclass(frozen=True)
@@ -83,6 +90,13 @@ class ResolvedDayFieldNotes:
     omitted_private_count: int = 0
 
 
+def _is_media_filename_token(token: str) -> bool:
+    """Return ``True`` if ``token`` is a bare filename with a supported image or video extension."""
+    if "/" in token or "\\" in token:
+        return False
+    return Path(token).suffix.lower() in SUPPORTED_NOTE_MEDIA_EXTS
+
+
 def _parse_bracket_meta(
     raw_meta: str | None,
 ) -> tuple[str | None, str | None, float | None, float | None, tuple[str, ...], bool]:
@@ -110,12 +124,45 @@ def _parse_bracket_meta(
             m = LATLON_TOKEN_RE.match(part)
             if m:
                 lat, lon = float(m.group(1)), float(m.group(2))
-        elif FILENAME_TOKEN_RE.match(part):
+        elif _is_media_filename_token(part):
             target_fn = part
         else:
             tags.append(part)
 
     return time_hhmm, target_fn, lat, lon, tuple(tags), is_priv
+
+
+def _normalize_body_time_and_privacy(
+    body_txt: str,
+    time_hhmm: str | None,
+    is_priv: bool,
+) -> tuple[str, str | None, bool]:
+    """Extract optional leading ``HH:MM`` and inline ``[private]`` markers from ``body_txt``."""
+    cleaned = body_txt
+    eff_time = time_hhmm
+    eff_priv = is_priv
+
+    m_lead = LEADING_HHMM_BODY_RE.match(cleaned)
+    if m_lead and eff_time is None:
+        eff_time = m_lead.group(1)
+        cleaned = m_lead.group(2).strip()
+
+    if INLINE_PRIVATE_TAG_RE.search(cleaned):
+        eff_priv = True
+        cleaned = INLINE_PRIVATE_TAG_RE.sub("", cleaned)
+        cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+
+    # Re-check leading bracketed meta if leading HH:MM preceded `[private] ...`
+    if cleaned.startswith("[") and "]" in cleaned:
+        inner, rem = cleaned[1:].split("]", 1)
+        p_time, _, _, _, _, p_priv = _parse_bracket_meta(inner)
+        if p_priv:
+            eff_priv = True
+            if eff_time is None and p_time is not None:
+                eff_time = p_time
+            cleaned = rem.strip()
+
+    return cleaned, eff_time, eff_priv
 
 
 def load_field_notes(path: Path | None) -> FieldNotesBook:
@@ -151,9 +198,13 @@ def load_field_notes(path: Path | None) -> FieldNotesBook:
             continue
 
         time_hhmm, target_fn, lat, lon, tags, is_priv = _parse_bracket_meta(meta_raw)
+        clean_body, time_hhmm, is_priv = _normalize_body_time_and_privacy(body_txt, time_hhmm, is_priv)
+        if not clean_body:
+            continue
+
         entry = FieldNoteEntry(
             section=cur_sec,
-            text=body_txt,
+            text=clean_body,
             time_hhmm=time_hhmm,
             target_filename=target_fn,
             lat=lat,

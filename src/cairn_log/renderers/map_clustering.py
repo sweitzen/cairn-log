@@ -15,6 +15,7 @@ import math
 from typing import Any
 
 from cairn_log.core.bearings import BearingSample
+from cairn_log.renderers.map_decorations import build_hud_avoid_boxes_px
 from cairn_log.domain.geo import (
     angular_diff_deg,
     boxes_overlap,
@@ -199,26 +200,21 @@ def place_unit_pin_badges(
     span_x = max(1e-6, xmax - xmin)
     span_y = max(1e-6, ymax - ymin)
 
-    obstacles: list[tuple[float, float, float, float]] = []
+    endpoint_boxes: list[tuple[float, float, float, float]] = []
     if start_px is not None:
-        obstacles.append((start_px[0] - 13.0, start_px[1] - 13.0, start_px[0] + 13.0, start_px[1] + 13.0))
+        endpoint_boxes.append((start_px[0] - 13.0, start_px[1] - 13.0, start_px[0] + 13.0, start_px[1] + 13.0))
     if end_px is not None:
-        obstacles.append((end_px[0] - 13.0, end_px[1] - 13.0, end_px[0] + 13.0, end_px[1] + 13.0))
-    for cl in clusters:
-        obstacles.append((cl.px - 9.5, cl.py - 9.5, cl.px + 9.5, cl.py + 9.5))
+        endpoint_boxes.append((end_px[0] - 13.0, end_px[1] - 13.0, end_px[0] + 13.0, end_px[1] + 13.0))
+    pin_boxes = [(cl.px - 9.5, cl.py - 9.5, cl.px + 9.5, cl.py + 9.5) for cl in clusters]
+    placed_badge_boxes: list[tuple[float, float, float, float]] = []
 
-    hud_boxes = [
-        (0.0, panel_h_px - 88.0, min(panel_w_px * 0.30, 340.0), float(panel_h_px)),
-        (panel_w_px - 96.0, 0.0, float(panel_w_px), 106.0),
-        (panel_w_px - 420.0, panel_h_px - 34.0, float(panel_w_px), float(panel_h_px)),
-    ]
-
+    hud_boxes = build_hud_avoid_boxes_px(panel_w_px, panel_h_px)
     sampled_track = track_pts_px[:: max(1, len(track_pts_px) // 100)] if len(track_pts_px) > 100 else track_pts_px
     placements: list[tuple[float, float, bool, bool]] = []
     placed_leaders: list[tuple[tuple[float, float], tuple[float, float]]] = []
     margin_x, margin_y = 24.0, 20.0
 
-    for cl, (wedges, _) in zip(clusters, cluster_wedges):
+    for cl_idx, (cl, (wedges, is_halo)) in enumerate(zip(clusters, cluster_wedges)):
         lbl = cl.label
         is_single = len(cl.indices) == 1 and len(lbl) <= 2
         hw, hh = estimate_badge_half_size_px(lbl, is_single)
@@ -231,48 +227,71 @@ def place_unit_pin_badges(
         best_score = float("inf")
         best_px = (cl.px, cl.py)
         base_r = max(34.0, hw + 17.0)
+        other_pin_boxes = [box for idx_p, box in enumerate(pin_boxes) if idx_p != cl_idx]
+        active_obstacles = [*endpoint_boxes, *other_pin_boxes, *placed_badge_boxes]
 
-        for r_idx, rad in enumerate((base_r, base_r + 18.0, base_r + 38.0)):
-            for k in range(16):
-                compass_deg = k * 22.5
-                ang_rad = math.radians(compass_deg)
-                cx = cl.px + math.sin(ang_rad) * rad
-                cy = cl.py - math.cos(ang_rad) * rad
-                cand_box = (cx - hw, cy - hh, cx + hw, cy + hh)
+        # Allow in-place centered badge when free of wedges/halo, endpoints, HUD, and nearby pins
+        if not on_endpoint and not wedges and not is_halo:
+            center_box = (cl.px - hw, cl.py - hh, cl.px + hw, cl.py + hh)
+            in_bounds = (
+                center_box[0] >= margin_x
+                and center_box[2] <= panel_w_px - margin_x
+                and center_box[1] >= margin_y
+                and center_box[3] <= panel_h_px - margin_y
+            )
+            if (
+                in_bounds
+                and not any(boxes_overlap(center_box, ob, pad=4.0) for ob in active_obstacles)
+                and not any(boxes_overlap(center_box, hb, pad=3.0) for hb in hud_boxes)
+            ):
+                best_score = 0.0
+                best_px = (cl.px, cl.py)
 
-                score = r_idx * 6.0
-                if (
-                    cand_box[0] < margin_x
-                    or cand_box[2] > panel_w_px - margin_x
-                    or cand_box[1] < margin_y
-                    or cand_box[3] > panel_h_px - margin_y
-                ):
-                    score += 5000.0
-                for ob in obstacles:
-                    if boxes_overlap(cand_box, ob, pad=4.0):
-                        score += 2000.0
-                for hb in hud_boxes:
-                    if boxes_overlap(cand_box, hb, pad=3.0):
-                        score += 1200.0
-                for l_start, l_end in placed_leaders:
-                    if segments_intersect((cl.px, cl.py), (cx, cy), l_start, l_end):
-                        score += 650.0
-                if sampled_track:
-                    min_edge_d = min(point_to_box_dist_px(tx0, ty0, cand_box) for tx0, ty0 in sampled_track)
-                    if min_edge_d < 12.0:
-                        score += (12.0 - min_edge_d) * 14.0
-                for w_center, w_sweep in wedges:
-                    if angular_diff_deg(compass_deg, w_center) < (w_sweep / 2.0 + 20.0):
-                        score += 55.0
+        if best_score > 0.0:
+            all_obstacles = [*endpoint_boxes, *pin_boxes, *placed_badge_boxes]
+            for r_idx, rad in enumerate((base_r, base_r + 18.0, base_r + 38.0)):
+                for k in range(16):
+                    compass_deg = k * 22.5
+                    ang_rad = math.radians(compass_deg)
+                    cx = cl.px + math.sin(ang_rad) * rad
+                    cy = cl.py - math.cos(ang_rad) * rad
+                    cand_box = (cx - hw, cy - hh, cx + hw, cy + hh)
 
-                if score < best_score:
-                    best_score = score
-                    best_px = (cx, cy)
+                    score = (r_idx + 1) * 6.0
+                    if (
+                        cand_box[0] < margin_x
+                        or cand_box[2] > panel_w_px - margin_x
+                        or cand_box[1] < margin_y
+                        or cand_box[3] > panel_h_px - margin_y
+                    ):
+                        score += 5000.0
+                    for ob in all_obstacles:
+                        if boxes_overlap(cand_box, ob, pad=4.0):
+                            score += 2000.0
+                    for hb in hud_boxes:
+                        if boxes_overlap(cand_box, hb, pad=3.0):
+                            score += 1200.0
+                    for l_start, l_end in placed_leaders:
+                        if segments_intersect((cl.px, cl.py), (cx, cy), l_start, l_end):
+                            score += 650.0
+                    if sampled_track:
+                        min_edge_d = min(point_to_box_dist_px(tx0, ty0, cand_box) for tx0, ty0 in sampled_track)
+                        if min_edge_d < 12.0:
+                            score += (12.0 - min_edge_d) * 14.0
+                    for w_center, w_sweep in wedges:
+                        if angular_diff_deg(compass_deg, w_center) < (w_sweep / 2.0 + 20.0):
+                            score += 55.0
 
+                    if score < best_score:
+                        best_score = score
+                        best_px = (cx, cy)
+
+        displaced = math.hypot(best_px[0] - cl.px, best_px[1] - cl.py) > 2.0
         bx = xmin + (best_px[0] / panel_w_px) * span_x
         by = ymax - (best_px[1] / panel_h_px) * span_y
-        obstacles.append((best_px[0] - hw, best_px[1] - hh, best_px[0] + hw, best_px[1] + hh))
-        placed_leaders.append(((cl.px, cl.py), best_px))
-        placements.append((bx, by, True, on_endpoint))
+        placed_badge_boxes.append((best_px[0] - hw, best_px[1] - hh, best_px[0] + hw, best_px[1] + hh))
+        if displaced:
+            placed_leaders.append(((cl.px, cl.py), best_px))
+        placements.append((bx, by, displaced, on_endpoint))
 
     return placements

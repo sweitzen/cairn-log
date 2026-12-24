@@ -2,10 +2,10 @@
 cairn-log :: Timezone Resolution & DST-Safe UTC Window Primitives
 =================================================================
 
-Provides IANA and fixed-offset ``tzinfo`` resolution, local calendar-day UTC
-bounds, strictly monotonic 3,600,000 ms UTC hourly bin generation across 23-hour
-spring-forward and 25-hour fall-back DST transitions, and travel timezone window
-parsing.
+Provides IANA and fixed-offset ``tzinfo`` resolution, date-aware timezone
+abbreviations, local calendar-day UTC bounds, strictly monotonic 3,600,000 ms
+UTC hourly bin generation across 23-hour spring-forward and 25-hour fall-back
+DST transitions, and travel timezone window parsing.
 """
 
 from __future__ import annotations
@@ -21,9 +21,11 @@ DAY_MS = 86_400_000
 
 UTC_OFFSET_RE = re.compile(r"^UTC([+-])(\d{1,2})(?::(\d{2}))?$", re.IGNORECASE)
 TIME_WINDOW_RE = re.compile(
-    r"^\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(?:-|–|to)\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*$",
+    r"^\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*(?:-|–|to)\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*$",
     re.IGNORECASE,
 )
+YEAR_MONTH_DAY_RE = re.compile(r"(20\d{2})[-_]?(0[1-9]|1[0-2])[-_]?([0-2]\d|3[01])")
+YEAR_MONTH_RE = re.compile(r"(20\d{2})[-_](0[1-9]|1[0-2])")
 
 
 @dataclass(frozen=True)
@@ -37,13 +39,27 @@ class TravelTzWindow:
     snappable: bool = False
 
 
-def format_utc_offset(tz: tzinfo, ref_dt: datetime | None = None) -> str:
+def _coerce_reference_dt(tz: tzinfo, ref_dt: datetime | str | None) -> datetime:
+    """Resolve an optional ``datetime``, ISO date, or trip slug token into an aware probe ``datetime``."""
+    if isinstance(ref_dt, datetime):
+        return ref_dt.replace(tzinfo=tz) if ref_dt.tzinfo is None else ref_dt.astimezone(tz)
+    if isinstance(ref_dt, str) and ref_dt.strip():
+        text = ref_dt.strip()
+        m_ymd = YEAR_MONTH_DAY_RE.search(text)
+        if m_ymd:
+            try:
+                return datetime(int(m_ymd.group(1)), int(m_ymd.group(2)), int(m_ymd.group(3)), 12, 0, tzinfo=tz)
+            except ValueError:
+                pass
+        m_ym = YEAR_MONTH_RE.search(text)
+        if m_ym:
+            return datetime(int(m_ym.group(1)), int(m_ym.group(2)), 15, 12, 0, tzinfo=tz)
+    return datetime(2026, 1, 15, 12, 0, tzinfo=timezone.utc).astimezone(tz)
+
+
+def format_utc_offset(tz: tzinfo, ref_dt: datetime | str | None = None) -> str:
     """Format a timezone's UTC offset at ``ref_dt`` as ``'UTC+HH:MM'`` or ``'UTC-HH:MM'``."""
-    probe = ref_dt or datetime(2026, 1, 15, 12, 0, tzinfo=timezone.utc)
-    if probe.tzinfo is None:
-        probe = probe.replace(tzinfo=tz)
-    else:
-        probe = probe.astimezone(tz)
+    probe = _coerce_reference_dt(tz, ref_dt)
     offset = probe.utcoffset() or timedelta(0)
     total_min = int(round(offset.total_seconds() / 60.0))
     if total_min == 0:
@@ -51,6 +67,25 @@ def format_utc_offset(tz: tzinfo, ref_dt: datetime | None = None) -> str:
     sign = "+" if total_min >= 0 else "-"
     hrs, mins = divmod(abs(total_min), 60)
     return f"UTC{sign}{hrs:02d}:{mins:02d}"
+
+
+def format_tz_label(
+    tz_name: str | None,
+    tz_obj: tzinfo,
+    *,
+    explicit_label: str | None = None,
+    ref_dt: datetime | str | None = None,
+) -> str:
+    """Return a date-aware human-readable timezone abbreviation (e.g. ``MDT`` vs. ``MST``) or UTC offset."""
+    if explicit_label and explicit_label.strip():
+        return explicit_label.strip()
+    if (tz_name or "UTC").strip().upper() in ("UTC", "Z", "ETC/UTC"):
+        return "UTC"
+    probe = _coerce_reference_dt(tz_obj, ref_dt)
+    sample_name = probe.tzname()
+    if sample_name and not sample_name.startswith(("UTC", "+", "-")):
+        return sample_name
+    return format_utc_offset(tz_obj, probe)
 
 
 def resolve_timezone(tz_name: str | None, fallback_offset_hours: float = 0.0) -> tzinfo:
@@ -108,7 +143,7 @@ def iter_utc_hour_bins(date_str: str, local_tz: tzinfo) -> list[tuple[int, int, 
 
 
 def parse_local_hhmm(date_str: str, hhmm: str, local_tz: tzinfo) -> datetime:
-    """Parse ``'HH:MM'`` or ``'HH:MM:SS'`` on ``date_str`` in ``local_tz`` and return aware local datetime."""
+    """Parse ``'HH:MM'`` or ``'HH:MM:SS'`` on ``date_str`` in ``local_tz`` (``'24:00'`` -> next-day midnight)."""
     cleaned = hhmm.strip()
     parts = cleaned.split(":")
     if len(parts) not in (2, 3):
@@ -118,10 +153,10 @@ def parse_local_hhmm(date_str: str, hhmm: str, local_tz: tzinfo) -> datetime:
     second = int(parts[2]) if len(parts) == 3 else 0
     base = datetime.strptime(date_str, "%Y-%m-%d")
     if hour == 24 and minute == 0 and second == 0:
-        return (base + timedelta(days=1)).replace(tzinfo=local_tz) - timedelta(seconds=1)
+        return (base + timedelta(days=1)).replace(tzinfo=local_tz, fold=0)
     if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
         raise ValueError(f"Out-of-range time token {hhmm!r} on {date_str}.")
-    return base.replace(hour=hour, minute=minute, second=second, tzinfo=local_tz)
+    return base.replace(hour=hour, minute=minute, second=second, tzinfo=local_tz, fold=0)
 
 
 def parse_local_time_window(
@@ -129,29 +164,20 @@ def parse_local_time_window(
     date_str: str,
     local_tz: tzinfo,
 ) -> tuple[datetime, datetime]:
-    """Parse a local time window like ``'08:30-16:30'`` on ``date_str`` into ``(start_utc, end_utc)``."""
+    """Parse a local time window like ``'08:30-16:30'`` or ``'00:00-24:00'`` into ``(start_utc, end_utc)``."""
     match = TIME_WINDOW_RE.match(spec or "")
     if not match:
         raise ValueError(
             f"Invalid --time-window value '{spec}'. Expected 'HH:MM-HH:MM' (e.g., '08:30-16:30')."
         )
-    h1, m1, s1, h2, m2, s2 = (int(x) if x is not None else 0 for x in match.groups())
-    base_day = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=local_tz)
-
-    if not (0 <= h1 <= 23 and 0 <= m1 <= 59 and 0 <= s1 <= 59):
+    start_tok, end_tok = match.group(1), match.group(2)
+    if start_tok.split(":", 1)[0] == "24":
         raise ValueError(f"Invalid start time in --time-window '{spec}'.")
-    t0_loc = base_day.replace(hour=h1, minute=m1, second=s1)
-
-    if h2 == 24 and m2 == 0 and s2 == 0:
-        t1_loc = base_day + timedelta(days=1) - timedelta(seconds=1)
-    elif 0 <= h2 <= 23 and 0 <= m2 <= 59 and 0 <= s2 <= 59:
-        t1_loc = base_day.replace(hour=h2, minute=m2, second=s2)
-    else:
-        raise ValueError(f"Invalid end time in --time-window '{spec}'.")
-
-    if t1_loc <= t0_loc:
+    t0_utc = parse_local_hhmm(date_str, start_tok, local_tz).astimezone(timezone.utc)
+    t1_utc = parse_local_hhmm(date_str, end_tok, local_tz).astimezone(timezone.utc)
+    if t1_utc <= t0_utc:
         raise ValueError(f"--time-window end must be after start: '{spec}'.")
-    return t0_loc.astimezone(timezone.utc), t1_loc.astimezone(timezone.utc)
+    return t0_utc, t1_utc
 
 
 def parse_window_bound(raw: str, is_end: bool = False) -> datetime:

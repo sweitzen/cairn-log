@@ -16,6 +16,7 @@ from pathlib import Path
 
 from cairn_log.config import CairnConfig, save_resolved_config
 from cairn_log.core.gpx_io import load_gpx_dir_resolved
+from cairn_log.core.trip_plan import select_date_strings
 from cairn_log.core.weather import (
     analyze_trip_weather,
     archive_weather_slice,
@@ -52,6 +53,10 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
         active_cfg = replace(active_cfg, paths=replace(active_cfg.paths, gpx_dir=Path(args.gpx_dir).resolve()))
 
     tracks = load_gpx_dir_resolved(active_cfg.paths.gpx_dir, active_cfg)
+    if tracks and active_cfg.trip.default_days:
+        keep_dates = set(select_date_strings(sorted({str(t["date_local"]) for t in tracks}), None, False, active_cfg))
+        tracks = [t for t in tracks if str(t["date_local"]) in keep_dates]
+
     report = analyze_trip_weather(active_cfg, gpx_tracks=tracks)
     if report is None:
         print("No weather telemetry found for this trip (run 'cairn ingest' or check trips/<slug>/weather/).")

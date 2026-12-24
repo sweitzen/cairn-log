@@ -44,7 +44,7 @@ def render_unit_contact_sheet(
     t1 = items[-1]["time_local"].strftime("%H:%M") if items else ""
     header_txt = (
         f"{unit_id}  |  {date_str}  |  {len(items)} items  |  "
-        f"{t0}–{t1} {cfg.trip.tz_label}"
+        f"{t0}–{t1} {cfg.trip.tz_label_for(date_str)}"
     )
     draw.text((pad + 4, (cs.header_height - 14) // 2), header_txt, fill=(241, 245, 249))
 

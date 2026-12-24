@@ -12,8 +12,10 @@ Idempotently imports weather and biometrics vendor exports into
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+import fnmatch
 from pathlib import Path
 
 from cairn_log.adapters.garmin_fit import (
@@ -37,12 +39,9 @@ from cairn_log.adapters.libreview import (
     parse_libreview_csv,
 )
 from cairn_log.config import CairnConfig
-from cairn_log.core.telemetry_db import (
-    IngestLogRecord,
-    TelemetryDB,
-    compute_file_sha256,
-)
+from cairn_log.core.telemetry_db import TelemetryDB
 from cairn_log.core.tz_history import resolve_combined_tz_windows
+from cairn_log.domain.telemetry_models import IngestLogRecord, compute_file_sha256
 
 
 @dataclass
@@ -77,8 +76,28 @@ class IngestSummary:
         return sum(1 for it in self.items if it.status == "skipped")
 
 
+def _matches_configured_ingest_glob(path: Path, cfg: CairnConfig) -> bool:
+    """Return ``True`` if ``path.name`` matches any configured weather or biometrics filename glob."""
+    low = path.name.lower()
+    if cfg.weather.enabled:
+        for sensor in cfg.weather.sensors:
+            if low == sensor.file.lower() or fnmatch.fnmatch(low, sensor.zip_glob.lower()):
+                return True
+        if fnmatch.fnmatch(low, "thermo_hygro*"):
+            return True
+    if cfg.biometrics.enabled:
+        if fnmatch.fnmatch(low, cfg.biometrics.takeout_zip_glob.lower()):
+            return True
+        if fnmatch.fnmatch(low, cfg.biometrics.garmin_fit_glob.lower()):
+            return True
+        if cfg.biometrics.libreview.enabled and fnmatch.fnmatch(low, cfg.biometrics.libreview.file_glob.lower()):
+            return True
+    return False
+
+
 def _discover_candidate_files(sources: list[Path] | None, cfg: CairnConfig) -> list[Path]:
-    """Expand explicit file/directory ``sources`` (or default ``shared/`` directories) into sorted files."""
+    """Expand explicit file/directory ``sources`` (or default ``shared/`` directory) into sorted files."""
+    explicit_sources = bool(sources)
     roots = list(sources) if sources else [cfg.paths.shared_dir]
     seen: set[Path] = set()
     candidates: list[Path] = []
@@ -95,6 +114,8 @@ def _discover_candidate_files(sources: list[Path] | None, cfg: CairnConfig) -> l
                 if not child.is_file() or child.name.startswith("."):
                     continue
                 if child.suffix.lower() not in (".zip", ".csv", ".fit"):
+                    continue
+                if not explicit_sources and not _matches_configured_ingest_glob(child, cfg):
                     continue
                 rp = child.resolve()
                 if rp not in seen:
@@ -116,27 +137,28 @@ def _resolve_govee_sensor_meta(
                 return dev_id, s.label
         return dev_id, f"Sensor {dev_id.upper()}"
 
+    low_name = path.name.lower()
     for s in cfg.weather.sensors:
-        if path.match(s.zip_glob) or path.name.lower() == s.file.lower():
+        if fnmatch.fnmatch(low_name, s.zip_glob.lower()) or low_name == s.file.lower():
             return s.id.lower(), s.label
     dev_id = infer_govee_device_id(path)
     return dev_id, f"Sensor {dev_id.upper()}"
 
 
-def _classify_source_adapter(path: Path) -> str | None:
-    """Detect which vendor adapter handles ``path``, or return ``None`` if unrecognized."""
+def _classify_source_adapter(path: Path, cfg: CairnConfig) -> str | None:
+    """Detect which enabled vendor adapter handles ``path``, or return ``None`` if unrecognized."""
     ext = path.suffix.lower()
-    if ext == ".fit" and is_garmin_fit_file(path):
+    if ext == ".fit" and cfg.biometrics.enabled and is_garmin_fit_file(path):
         return "garmin_fit"
     if ext == ".zip":
-        if is_google_fit_takeout_zip(path):
+        if cfg.biometrics.enabled and is_google_fit_takeout_zip(path):
             return "google_fit"
-        if is_govee_zip_file(path):
+        if cfg.weather.enabled and is_govee_zip_file(path):
             return "govee_zip"
     if ext == ".csv":
-        if is_libreview_glucose_csv(path):
+        if cfg.biometrics.enabled and cfg.biometrics.libreview.enabled and is_libreview_glucose_csv(path):
             return "libreview_cgm"
-        if is_govee_csv_file(path):
+        if cfg.weather.enabled and is_govee_csv_file(path):
             return "govee_csv"
     return None
 
@@ -162,7 +184,7 @@ def ingest_telemetry_sources(
     candidates = _discover_candidate_files(sources, cfg)
     matched_files: list[tuple[Path, str]] = []
     for cand in candidates:
-        adapter = _classify_source_adapter(cand)
+        adapter = _classify_source_adapter(cand, cfg)
         if adapter is not None:
             matched_files.append((cand, adapter))
 
@@ -172,16 +194,12 @@ def ingest_telemetry_sources(
     existing_hashes: set[str] = set()
     if not force and db_path.is_file():
         with TelemetryDB(db_path, create=False) as ro_db:
-            existing_hashes = {
-                str(r[0]) for r in ro_db.conn.execute("SELECT file_sha256 FROM ingest_log").fetchall()
-            }
+            existing_hashes = ro_db.get_ingested_sha256s()
 
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    db_ctx = TelemetryDB(db_path, create=True) if not dry_run else None
-    if db_ctx is not None:
-        db_ctx.__enter__()
+    with ExitStack() as stack:
+        db_ctx = stack.enter_context(TelemetryDB(db_path, create=True)) if not dry_run else None
 
-    try:
         for path, adapter in matched_files:
             sha = compute_file_sha256(path)
             if not force and sha in existing_hashes:
@@ -199,11 +217,12 @@ def ingest_telemetry_sources(
                 )
                 n_rows = len(parsed_wx.rows)
                 if db_ctx is not None:
-                    db_ctx.register_device(parsed_wx.device)
-                    db_ctx.upsert_weather_samples(parsed_wx.rows)
-                    db_ctx.record_ingest(
-                        IngestLogRecord(sha, path.name, adapter, now_iso, n_rows, parsed_wx.min_ts_ms, parsed_wx.max_ts_ms)
-                    )
+                    with db_ctx.conn:
+                        db_ctx.register_device(parsed_wx.device)
+                        db_ctx.upsert_weather_samples(parsed_wx.rows)
+                        db_ctx.record_ingest(
+                            IngestLogRecord(sha, path.name, adapter, now_iso, n_rows, parsed_wx.min_ts_ms, parsed_wx.max_ts_ms)
+                        )
                 summary.items.append(
                     IngestItemReport(
                         path=path,
@@ -218,14 +237,15 @@ def ingest_telemetry_sources(
                 parsed_gf = parse_google_fit_takeout_zip(path)
                 n_rows = len(parsed_gf.steps) + len(parsed_gf.samples) + len(parsed_gf.sleep)
                 if db_ctx is not None:
-                    for dev in parsed_gf.devices:
-                        db_ctx.register_device(dev)
-                    db_ctx.upsert_bio_steps(parsed_gf.steps)
-                    db_ctx.upsert_bio_samples(parsed_gf.samples)
-                    db_ctx.upsert_bio_sleep(parsed_gf.sleep)
-                    db_ctx.record_ingest(
-                        IngestLogRecord(sha, path.name, adapter, now_iso, n_rows, parsed_gf.min_ts_ms, parsed_gf.max_ts_ms)
-                    )
+                    with db_ctx.conn:
+                        for dev in parsed_gf.devices:
+                            db_ctx.register_device(dev)
+                        db_ctx.upsert_bio_steps(parsed_gf.steps)
+                        db_ctx.upsert_bio_samples(parsed_gf.samples)
+                        db_ctx.upsert_bio_sleep(parsed_gf.sleep)
+                        db_ctx.record_ingest(
+                            IngestLogRecord(sha, path.name, adapter, now_iso, n_rows, parsed_gf.min_ts_ms, parsed_gf.max_ts_ms)
+                        )
                 summary.items.append(
                     IngestItemReport(
                         path=path,
@@ -249,11 +269,12 @@ def ingest_telemetry_sources(
                 )
                 n_rows = len(parsed_lr.samples)
                 if db_ctx is not None:
-                    db_ctx.register_device(parsed_lr.device)
-                    db_ctx.upsert_bio_samples(parsed_lr.samples)
-                    db_ctx.record_ingest(
-                        IngestLogRecord(sha, path.name, adapter, now_iso, n_rows, parsed_lr.min_ts_ms, parsed_lr.max_ts_ms)
-                    )
+                    with db_ctx.conn:
+                        db_ctx.register_device(parsed_lr.device)
+                        db_ctx.upsert_bio_samples(parsed_lr.samples)
+                        db_ctx.record_ingest(
+                            IngestLogRecord(sha, path.name, adapter, now_iso, n_rows, parsed_lr.min_ts_ms, parsed_lr.max_ts_ms)
+                        )
                 summary.items.append(
                     IngestItemReport(
                         path=path,
@@ -286,17 +307,18 @@ def ingest_telemetry_sources(
                     + len(parsed_fit.daily)
                 )
                 if db_ctx is not None:
-                    for dev in parsed_fit.devices:
-                        db_ctx.register_device(dev)
-                    db_ctx.upsert_bio_steps(parsed_fit.steps)
-                    db_ctx.upsert_bio_samples(parsed_fit.samples)
-                    db_ctx.upsert_bio_sleep(parsed_fit.sleep)
-                    db_ctx.upsert_bio_activities(activities_to_save)
-                    db_ctx.upsert_bio_activity_records(parsed_fit.activity_records)
-                    db_ctx.upsert_bio_daily(parsed_fit.daily)
-                    db_ctx.record_ingest(
-                        IngestLogRecord(sha, path.name, adapter, now_iso, n_rows, parsed_fit.min_ts_ms, parsed_fit.max_ts_ms)
-                    )
+                    with db_ctx.conn:
+                        for dev in parsed_fit.devices:
+                            db_ctx.register_device(dev)
+                        db_ctx.upsert_bio_steps(parsed_fit.steps)
+                        db_ctx.upsert_bio_samples(parsed_fit.samples)
+                        db_ctx.upsert_bio_sleep(parsed_fit.sleep)
+                        db_ctx.upsert_bio_activities(activities_to_save)
+                        db_ctx.upsert_bio_activity_records(parsed_fit.activity_records)
+                        db_ctx.upsert_bio_daily(parsed_fit.daily)
+                        db_ctx.record_ingest(
+                            IngestLogRecord(sha, path.name, adapter, now_iso, n_rows, parsed_fit.min_ts_ms, parsed_fit.max_ts_ms)
+                        )
                 summary.items.append(
                     IngestItemReport(
                         path=path,
@@ -307,8 +329,5 @@ def ingest_telemetry_sources(
                         exported_gpx=gpx_written,
                     )
                 )
-    finally:
-        if db_ctx is not None:
-            db_ctx.__exit__(None, None, None)
 
     return summary

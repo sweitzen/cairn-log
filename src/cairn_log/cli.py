@@ -3,7 +3,7 @@ cairn-log :: Unified Command-Line Interface (`cairn_log.cli`)
 =============================================================
 
 Single top-level CLI entrypoint dispatching all 18 ``cairn`` subcommands across
-the refactored 7-layer DAG. Exposes ``iter_cli_command_specs()`` for zero-private-access
+the 7-layer DAG. Exposes ``iter_cli_command_specs()`` for zero-private-access
 documentation drift verification in ``tests/test_architecture.py``.
 """
 
@@ -53,15 +53,28 @@ class TrackingArgumentParser(argparse.ArgumentParser):
         return action
 
     def add_subparsers(self, **kwargs: object) -> argparse.Action:
-        """Default nested subparsers to ``TrackingArgumentParser`` and record child subcommands."""
+        """Default nested subparsers to ``TrackingArgumentParser`` and propagate ``--config`` / ``--trip``."""
         kwargs.setdefault("parser_class", TrackingArgumentParser)
         sub_action = super().add_subparsers(**kwargs)  # type: ignore[arg-type]
         orig_add_parser = sub_action.add_parser
 
         def _tracked_add_parser(name: str, **p_kwargs: object) -> TrackingArgumentParser:
-            """Create and record a child ``TrackingArgumentParser`` by subcommand name."""
+            """Create and record a child ``TrackingArgumentParser`` inheriting suppressed global selectors."""
             child = orig_add_parser(name, **p_kwargs)  # type: ignore[arg-type]
             if isinstance(child, TrackingArgumentParser):
+                if "--config" not in child.registered_flags:
+                    child.add_argument(
+                        "--config",
+                        type=Path,
+                        default=argparse.SUPPRESS,
+                        help="Override root project config.yml path.",
+                    )
+                if "--trip" not in child.registered_flags:
+                    child.add_argument(
+                        "--trip",
+                        default=argparse.SUPPRESS,
+                        help="Active trip slug or directory path.",
+                    )
                 self.nested_subcommands[name] = child
             return child  # type: ignore[return-value]
 
@@ -103,8 +116,6 @@ def build_cli_parser() -> tuple[TrackingArgumentParser, dict[str, HandlerFn]]:
     ) -> None:
         """Register a top-level ``cairn`` subcommand and its handler function."""
         sub_p = sub.add_parser(name, help=help_text, description=help_text)
-        sub_p.add_argument("--config", type=Path, default=argparse.SUPPRESS, help="Override root project config.yml path.")
-        sub_p.add_argument("--trip", default=argparse.SUPPRESS, help="Active trip slug or directory path.")
         configure_fn(sub_p)
         handlers[name] = handler_fn
 
@@ -177,6 +188,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             require_trip=require_trip,
         )
         return int(handlers[cmd](args, cfg))
-    except (FileNotFoundError, FileExistsError, ValueError, RuntimeError) as exc:
-        print(f"cairn {cmd}: error: {exc}", file=sys.stderr)
+    except (
+        FileNotFoundError,
+        FileExistsError,
+        PermissionError,
+        ImportError,
+        KeyError,
+        ValueError,
+        RuntimeError,
+        OSError,
+    ) as exc:
+        msg = str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
+        print(f"cairn {cmd}: error: {msg}", file=sys.stderr)
         return 2

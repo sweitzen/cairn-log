@@ -14,6 +14,7 @@ from typing import Any
 
 from cairn_log.config import CairnConfig
 from cairn_log.domain.geo import boxes_overlap, point_to_box_dist_px
+from cairn_log.renderers.map_decorations import build_hud_avoid_boxes_px
 
 
 def _choose_contour_interval_ft(ele_span_ft: float, is_overview: bool) -> tuple[int, int]:
@@ -155,9 +156,7 @@ def draw_dynamic_contour_labels(
     fg_color = "#E0F2FE" if mp.contour_color.lower() == "original" else mp.contour_color
 
     occupied: list[tuple[float, float, float, float]] = [
-        (0.0, panel_h_px - 92.0, min(panel_w_px * 0.32, 360.0), float(panel_h_px)),
-        (panel_w_px - 105.0, 0.0, float(panel_w_px), 115.0),
-        (panel_w_px - 440.0, panel_h_px - 38.0, float(panel_w_px), float(panel_h_px)),
+        *build_hud_avoid_boxes_px(panel_w_px, panel_h_px),
         *avoid_boxes_px,
     ]
 

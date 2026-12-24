@@ -4,19 +4,19 @@ All pipeline stages run through the unified `cairn` executable (`python cairn.py
 
 ## Normalized Flag Conventions
 
-- **Global Selection:** `--config <path>` and `--trip <slug-or-path>` work either before or after the subcommand name.
-- **Trip Workspace Requirement:** Trip-scoped commands require an active trip under `trips/<slug>/` (auto-selected when exactly one trip exists, or selected via `--trip`). Global commands (`init`, `status`, `ingest`, `clean-cache`) run with `require_trip=False`.
-- **Output Paths:** `--out` always names a single output file; `--out-dir` always names an output directory.
-- **Input Overrides:** `--photos-dir`, `--gpx-dir`, `--descriptions-dir`, `--fuel-log`, and `--source` use uniform names across all commands.
-- **Boolean Feature Toggles:** Paired `--<feature>` / `--no-<feature>` switches use Python's `argparse.BooleanOptionalAction` so any config default can be overridden in either direction.
+- **Global Selection:** `--config <path>` and `--trip <slug-or-path>` work either before or after any subcommand (including nested `cairn energy scenario` and `cairn energy sweep`).
+- **Trip Workspace Requirement:** Trip-scoped commands require an active trip under `trips/<slug>/` (auto-selected when a single trip exists, or selected via `--trip`). Global commands (`init`, `status`, `ingest`, `clean-cache`) run with `require_trip=False`.
+- **Output Paths:** `--out` names a single output file; `--out-dir` names an output directory.
+- **Input Overrides:** `--photos-dir`, `--gpx-dir`, `--descriptions-dir`, `--fuel-log`, and `--source` use uniform names across stages.
+- **Boolean Feature Toggles:** Paired `--<feature>` / `--no-<feature>` switches use `argparse.BooleanOptionalAction` so config defaults can be overridden in either direction.
 
 ## Global Flags
 
 | Flag | Description |
 | :--- | :--- |
 | `--version` | Print the `cairn-log` package version and exit. |
-| `--config` | Override path to the root project `config.yml`. |
-| `--trip` | Select active trip slug under `trips/<slug>/` or pass an explicit trip directory path. |
+| `--config` | Override root project config.yml path. |
+| `--trip` | Active trip slug under trips/<slug>/ or explicit trip directory path. |
 
 ## Subcommands
 
@@ -26,16 +26,18 @@ All pipeline stages run through the unified `cairn` executable (`python cairn.py
 
 | Flag | Description |
 | :--- | :--- |
-| `--config` | Override path to the root project `config.yml`. |
-| `--trip` | Select active trip slug under `trips/<slug>/` or pass an explicit trip directory path. |
-| `--title` | Human-readable title applied to starter `trip.yml` or uploaded Google Sheet. |
-| `--timezone` | IANA timezone identifier for local day slicing (default: `UTC`). |
-| `--start-date` | Inclusive `YYYY-MM-DD` start date written to starter `sources.yml`. |
-| `--end-date` | Inclusive `YYYY-MM-DD` end date written to starter `sources.yml`. |
-| `--source-folder` | External camera/media directory added to starter `sources.yml` (repeatable). |
-| `--trips-dir` | Override parent directory containing trip workspaces (default: `trips/`). |
-| `--force` | Allow non-destructive populate on `init`, re-ingest cached SHA-256 on `ingest`, synthesize over recorded GPX on `synth`, rebuild unit folders on `units`, or re-encode WebP media on `journal`. |
-| `--overwrite` | Replace existing `trip.yml`, `sources.yml`, `fuel_log.yml`, and `field_notes.md` during `cairn init`. |
+| `--config` | Override root project config.yml path. |
+| `--trip` | Active trip slug or directory path. |
+| `--title` | Human-readable trip title comment/sheet title for trip.yml. |
+| `--timezone` | IANA timezone for local day slicing (default: UTC). |
+| `--timezone-label` | Optional fixed timezone abbreviation for trip.yml (e.g. MDT or MST). |
+| `--fallback-utc-offset` | Fixed UTC offset in hours when host tzdata is unavailable. |
+| `--start-date` | Optional inclusive start date (YYYY-MM-DD) for sources.yml. |
+| `--end-date` | Optional inclusive end date (YYYY-MM-DD) for sources.yml. |
+| `--source-folder` | External photo source directory for sources.yml. |
+| `--trips-dir` | Override parent directory for trip workspaces. |
+| `--force` | Initialize missing template files inside an existing non-empty trip directory without overwriting existing YAML. |
+| `--overwrite` | Overwrite existing trip.yml, sources.yml, fuel_log.yml, and field_notes.md templates. |
 
 ### `cairn status`
 
@@ -43,9 +45,9 @@ All pipeline stages run through the unified `cairn` executable (`python cairn.py
 
 | Flag | Description |
 | :--- | :--- |
-| `--config` | Override path to the root project `config.yml`. |
-| `--trip` | Select active trip slug under `trips/<slug>/` or pass an explicit trip directory path. |
-| `--trips-dir` | Override parent directory containing trip workspaces (default: `trips/`). |
+| `--config` | Override root project config.yml path. |
+| `--trip` | Active trip slug or directory path. |
+| `--trips-dir` | Override parent directory scanned for trips. |
 
 ### `cairn ingest`
 
@@ -53,17 +55,17 @@ All pipeline stages run through the unified `cairn` executable (`python cairn.py
 
 | Flag | Description |
 | :--- | :--- |
-| `--config` | Override path to the root project `config.yml`. |
-| `--trip` | Select active trip slug under `trips/<slug>/` or pass an explicit trip directory path. |
-| `--device` | Explicit sensor/source identifier override for single-device CSV or `.fit` ingestion. |
-| `--tz-window` | Travel timezone window `START..END=IANA_TZ` for naive-clock sensor CSVs (repeatable). |
-| `--timeline` | Path to Google Maps `Timeline.json` / `location-history.json` / `Records.json`. |
-| `--timeline-tz` | Enable automatic travel timezone window extraction from Timeline JSON during `ingest`. |
+| `--config` | Override root project config.yml path. |
+| `--trip` | Active trip slug or directory path. |
+| `--device` | Explicit device/source ID override for single-sensor CSV or FIT imports. |
+| `--tz-window` | Timezone window override for naive-local sensor CSVs (repeatable). |
+| `--timeline` | Optional Google Timeline JSON path for automatic travel timezone window extraction. |
+| `--timeline-tz` | Enable automatic travel timezone window extraction from Timeline JSON. |
 | `--no-timeline-tz` | Disable automatic travel timezone window extraction from Timeline JSON. |
-| `--export-gpx-dir` | Export GPS-bearing Garmin `.fit` activities as GPX 1.1 files into this directory. |
-| `--delete-weather-device` | Delete all `weather_samples` rows for `DEVICE_ID` from `shared/telemetry.sqlite`. |
-| `--force` | Allow non-destructive populate on `init`, re-ingest cached SHA-256 on `ingest`, synthesize over recorded GPX on `synth`, rebuild unit folders on `units`, or re-encode WebP media on `journal`. |
-| `--dry-run` | Simulate execution and print planned changes without modifying SQLite, disk slices, caches, or XMP tags. |
+| `--export-gpx-dir` | Optional directory where GPS-bearing Garmin .fit activities are exported as GPX 1.1. |
+| `--delete-weather-device` | Remove all weather_samples rows for DEVICE_ID from shared/telemetry.sqlite. |
+| `--force` | Re-import files even if SHA-256 is already logged. |
+| `--dry-run` | Parse and validate files without mutating SQLite. |
 
 ### `cairn archive`
 
@@ -71,17 +73,17 @@ All pipeline stages run through the unified `cairn` executable (`python cairn.py
 
 | Flag | Description |
 | :--- | :--- |
-| `--config` | Override path to the root project `config.yml`. |
-| `--trip` | Select active trip slug under `trips/<slug>/` or pass an explicit trip directory path. |
-| `--weather` | Include weather telemetry slice, Excel tabs, `manifest.md` block, or web journal rollups. |
-| `--no-weather` | Omit weather telemetry from the target command output. |
-| `--biometrics` | Include biometrics telemetry slice, Excel tabs, `manifest.md` block, or opt-in web journal rollups. |
-| `--no-biometrics` | Omit biometrics telemetry from the target command output. |
-| `--energy` | Include Looney LCDA energy snapshot, Excel tabs, `manifest.md` block, or opt-in web journal rollups. |
-| `--no-energy` | Omit metabolic energy & pack-weight telemetry from the target command output. |
-| `--lock` | Write workstation-path-free `trips/<slug>/trip.lock.yml` during `cairn archive`. |
-| `--no-lock` | Skip writing `trip.lock.yml` during `cairn archive`. |
-| `--dry-run` | Simulate execution and print planned changes without modifying SQLite, disk slices, caches, or XMP tags. |
+| `--config` | Override root project config.yml path. |
+| `--trip` | Active trip slug or directory path. |
+| `--weather` | Include tall UTC weather_samples.csv slice under trips/<slug>/weather/. |
+| `--no-weather` | Omit tall UTC weather_samples.csv slice under trips/<slug>/weather/. |
+| `--biometrics` | Include tall UTC biometrics_*.csv slices under trips/<slug>/biometrics/. |
+| `--no-biometrics` | Omit tall UTC biometrics_*.csv slices under trips/<slug>/biometrics/. |
+| `--energy` | Include durable energy/resolved_energy.yml snapshot under trips/<slug>/energy/. |
+| `--no-energy` | Omit durable energy/resolved_energy.yml snapshot under trips/<slug>/energy/. |
+| `--lock` | Write portable workstation-path-free trips/<slug>/trip.lock.yml. |
+| `--no-lock` | Skip writing portable workstation-path-free trips/<slug>/trip.lock.yml. |
+| `--dry-run` | Inspect archival slices that would be snapshotted without writing files. |
 
 ### `cairn synth`
 
@@ -89,20 +91,20 @@ All pipeline stages run through the unified `cairn` executable (`python cairn.py
 
 | Flag | Description |
 | :--- | :--- |
-| `--config` | Override path to the root project `config.yml`. |
-| `--trip` | Select active trip slug under `trips/<slug>/` or pass an explicit trip directory path. |
-| `--photos-dir` | Override photo directory or `sources.yml` manifest path. |
-| `--out-dir` | Explicit output directory path (`gpx/`, `output/`, `output/_journal/`, etc.). |
-| `--day` | Filter execution to one or more 1-based day numbers (`1`, `Day02`) or `YYYY-MM-DD` dates. |
-| `--all` | Process all discovered trip days (`synth`, `check`, `units`, `sync-splits`, `tag`, `maps`, `journal`), all named scenarios (`energy scenario`), or all cache categories (`clean-cache`). |
-| `--timeline` | Path to Google Maps `Timeline.json` / `location-history.json` / `Records.json`. |
-| `--api-key` | OpenRouteService v2 API key override for `cairn synth`. |
-| `--mode` | GPX synthesis mode: `breadcrumb` (straight stop-to-stop) or `routed` (OpenRouteService v2). |
-| `--profile` | GPX routing profile override: `auto`, `hike`, or `drive`. |
-| `--raw-signals` | Include Google Timeline `rawSignals` GPS breadcrumbs / vehicle screening. |
-| `--no-raw-signals` | Ignore Google Timeline `rawSignals` records. |
-| `--offline` | Disable live HTTP requests (use cached tiles/DEM/GNIS/ORS data and offline coordinate graticules). |
-| `--force` | Allow non-destructive populate on `init`, re-ingest cached SHA-256 on `ingest`, synthesize over recorded GPX on `synth`, rebuild unit folders on `units`, or re-encode WebP media on `journal`. |
+| `--config` | Override root project config.yml path. |
+| `--trip` | Active trip slug or directory path. |
+| `--photos-dir` | Override photos directory or sources.yml path. |
+| `--out-dir` | Output directory for synthesized GPX files. |
+| `--day` | Specific day number(s) or YYYY-MM-DD date(s) to synthesize. |
+| `--all` | Synthesize tracks for all discovered photo/Timeline dates. |
+| `--timeline` | Google Maps Timeline JSON path. |
+| `--api-key` | OpenRouteService v2 API key override. |
+| `--mode` | Synthesis geometry mode (breadcrumb straight legs vs. routed ORS trail/road legs). |
+| `--profile` | Routing profile override (default: config photo_gpx.profile). |
+| `--raw-signals` | Include Google Timeline rawSignals GPS breadcrumbs. |
+| `--no-raw-signals` | Omit Google Timeline rawSignals GPS breadcrumbs. |
+| `--offline` | Disable live ORS/USGS HTTP calls (use cache + straight legs). |
+| `--force` | Synthesize even when an authentic recorded GPX exists for a date. |
 
 ### `cairn check`
 
@@ -110,14 +112,14 @@ All pipeline stages run through the unified `cairn` executable (`python cairn.py
 
 | Flag | Description |
 | :--- | :--- |
-| `--config` | Override path to the root project `config.yml`. |
-| `--trip` | Select active trip slug under `trips/<slug>/` or pass an explicit trip directory path. |
-| `--photos-dir` | Override photo directory or `sources.yml` manifest path. |
-| `--gpx-dir` | Override trip `gpx/` directory. |
-| `--out` | Explicit output file path (`.md`, `.xlsx`, etc.). |
-| `--day` | Filter execution to one or more 1-based day numbers (`1`, `Day02`) or `YYYY-MM-DD` dates. |
-| `--all` | Process all discovered trip days (`synth`, `check`, `units`, `sync-splits`, `tag`, `maps`, `journal`), all named scenarios (`energy scenario`), or all cache categories (`clean-cache`). |
-| `--outlier-ft` | Spatial distance threshold in feet for flagging photo-to-GPX outliers in `cairn check`. |
+| `--config` | Override root project config.yml path. |
+| `--trip` | Active trip slug or directory path. |
+| `--photos-dir` | Override photos directory or sources.yml path. |
+| `--gpx-dir` | Override GPX directory. |
+| `--out` | Optional Markdown alignment report output file path. |
+| `--day` | Filter diagnostics to specific day number(s) or YYYY-MM-DD date(s). |
+| `--all` | Inspect all discovered dates. |
+| `--outlier-ft` | Spatial error threshold in feet for flagging outliers. |
 
 ### `cairn excel`
 
@@ -125,21 +127,23 @@ All pipeline stages run through the unified `cairn` executable (`python cairn.py
 
 | Flag | Description |
 | :--- | :--- |
-| `--config` | Override path to the root project `config.yml`. |
-| `--trip` | Select active trip slug under `trips/<slug>/` or pass an explicit trip directory path. |
-| `--gpx-dir` | Override trip `gpx/` directory. |
-| `--out` | Explicit output file path (`.md`, `.xlsx`, etc.). |
-| `--waypoints` | Optional `waypoints.csv` file path for `cairn excel`. |
-| `--weather` | Include weather telemetry slice, Excel tabs, `manifest.md` block, or web journal rollups. |
-| `--no-weather` | Omit weather telemetry from the target command output. |
-| `--biometrics` | Include biometrics telemetry slice, Excel tabs, `manifest.md` block, or opt-in web journal rollups. |
-| `--no-biometrics` | Omit biometrics telemetry from the target command output. |
-| `--energy` | Include Looney LCDA energy snapshot, Excel tabs, `manifest.md` block, or opt-in web journal rollups. |
-| `--no-energy` | Omit metabolic energy & pack-weight telemetry from the target command output. |
-| `--upload` | Upload the generated `.xlsx` workbook to Google Drive as a Google Sheet (off by default). |
-| `--upload-only` | Upload an existing `.xlsx` workbook to Google Drive without rebuilding it locally. |
-| `--title` | Human-readable title applied to starter `trip.yml` or uploaded Google Sheet. |
-| `--folder-id` | Destination Google Drive folder ID for `cairn excel --upload`. |
+| `--config` | Override root project config.yml path. |
+| `--trip` | Active trip slug or directory path. |
+| `--gpx-dir` | Override GPX directory. |
+| `--out` | Output .xlsx workbook file path. |
+| `--waypoints` | Optional waypoints CSV file path. |
+| `--weather` | Include Weather Summary & Hourly tabs. |
+| `--no-weather` | Omit Weather Summary & Hourly tabs. |
+| `--biometrics` | Include Biometrics Summary & Hourly tabs. |
+| `--no-biometrics` | Omit Biometrics Summary & Hourly tabs. |
+| `--energy` | Include Energy Summary & Hourly tabs. |
+| `--no-energy` | Omit Energy Summary & Hourly tabs. |
+| `--hourly` | Include hourly Weather, Biometrics, and Energy worksheet tabs. |
+| `--no-hourly` | Omit hourly Weather, Biometrics, and Energy worksheet tabs. |
+| `--upload` | Upload the generated .xlsx workbook to Google Drive as a Google Sheet. |
+| `--upload-only` | Upload an existing local .xlsx workbook to Google Drive without rebuilding. |
+| `--title` | Override Google Sheet title when uploading. |
+| `--folder-id` | Override destination Google Drive folder ID when uploading. |
 
 ### `cairn weather`
 
@@ -147,16 +151,16 @@ All pipeline stages run through the unified `cairn` executable (`python cairn.py
 
 | Flag | Description |
 | :--- | :--- |
-| `--config` | Override path to the root project `config.yml`. |
-| `--trip` | Select active trip slug under `trips/<slug>/` or pass an explicit trip directory path. |
-| `--gpx-dir` | Override trip `gpx/` directory. |
-| `--out` | Explicit output file path (`.md`, `.xlsx`, etc.). |
-| `--csv-out` | Export regular-grid wide telemetry CSV to this file path. |
-| `--chart-out` | Explicit PNG chart output file path. |
-| `--chart` | Enable Matplotlib PNG chart generation. |
-| `--no-chart` | Disable Matplotlib PNG chart generation. |
-| `--archive-slice` | Snapshot standalone tall UTC CSV slice or `energy/resolved_energy.yml` into `trips/<slug>/`. |
-| `--no-archive-slice` | Skip updating standalone archival slice files under `trips/<slug>/`. |
+| `--config` | Override root project config.yml path. |
+| `--trip` | Active trip slug or directory path. |
+| `--gpx-dir` | Override GPX directory. |
+| `--out` | Output Markdown weather report path. |
+| `--csv-out` | Optional wide minute-grid ambient weather CSV path. |
+| `--chart-out` | Output PNG weather chart path. |
+| `--chart` | Enable 3-panel weather PNG chart rendering. |
+| `--no-chart` | Disable 3-panel weather PNG chart rendering. |
+| `--archive-slice` | Snapshot tall UTC weather_samples.csv into trips/<slug>/weather/. |
+| `--no-archive-slice` | Skip snapshotting tall UTC weather_samples.csv into trips/<slug>/weather/. |
 
 ### `cairn biometrics`
 
@@ -164,19 +168,17 @@ All pipeline stages run through the unified `cairn` executable (`python cairn.py
 
 | Flag | Description |
 | :--- | :--- |
-| `--config` | Override path to the root project `config.yml`. |
-| `--trip` | Select active trip slug under `trips/<slug>/` or pass an explicit trip directory path. |
-| `--gpx-dir` | Override trip `gpx/` directory. |
-| `--out` | Explicit output file path (`.md`, `.xlsx`, etc.). |
-| `--csv-out` | Export regular-grid wide telemetry CSV to this file path. |
-| `--freq` | Resampling grid interval for `cairn biometrics --csv-out` (default: `5min`). |
-| `--chart-out` | Explicit PNG chart output file path. |
-| `--chart` | Enable Matplotlib PNG chart generation. |
-| `--no-chart` | Disable Matplotlib PNG chart generation. |
-| `--raw-signals` | Include Google Timeline `rawSignals` GPS breadcrumbs / vehicle screening. |
-| `--no-raw-signals` | Ignore Google Timeline `rawSignals` records. |
-| `--archive-slice` | Snapshot standalone tall UTC CSV slice or `energy/resolved_energy.yml` into `trips/<slug>/`. |
-| `--no-archive-slice` | Skip updating standalone archival slice files under `trips/<slug>/`. |
+| `--config` | Override root project config.yml path. |
+| `--trip` | Active trip slug or directory path. |
+| `--gpx-dir` | Override GPX directory. |
+| `--out` | Output Markdown biometrics report path. |
+| `--csv-out` | Optional regular-grid wide biometrics CSV path. |
+| `--freq` | Time-grid interval for --csv-out (e.g. 5min, 30min, 1h). |
+| `--chart-out` | Output PNG biometrics chart path. |
+| `--chart` | Enable multi-panel biometrics PNG chart rendering. |
+| `--no-chart` | Disable multi-panel biometrics PNG chart rendering. |
+| `--archive-slice` | Snapshot tall UTC biometrics_*.csv slices into trips/<slug>/biometrics/. |
+| `--no-archive-slice` | Skip snapshotting tall UTC biometrics_*.csv slices into trips/<slug>/biometrics/. |
 
 ### `cairn energy`
 
@@ -184,53 +186,57 @@ All pipeline stages run through the unified `cairn` executable (`python cairn.py
 
 | Flag | Description |
 | :--- | :--- |
-| `--config` | Override path to the root project `config.yml`. |
-| `--trip` | Select active trip slug under `trips/<slug>/` or pass an explicit trip directory path. |
-| `--gpx-dir` | Override trip `gpx/` directory. |
-| `--fuel-log` | Override trip `fuel_log.yml` ration and pack ledger path. |
-| `--out` | Explicit output file path (`.md`, `.xlsx`, etc.). |
-| `--csv-out` | Export regular-grid wide telemetry CSV to this file path. |
-| `--chart-out` | Explicit PNG chart output file path. |
-| `--chart` | Enable Matplotlib PNG chart generation. |
-| `--no-chart` | Disable Matplotlib PNG chart generation. |
-| `--tef` | Include Thermic Effect of Food (`tef_fraction`, default 10%) in TDEE calculations. |
-| `--no-tef` | Exclude Thermic Effect of Food from TDEE calculations. |
-| `--archive-slice` | Snapshot standalone tall UTC CSV slice or `energy/resolved_energy.yml` into `trips/<slug>/`. |
-| `--no-archive-slice` | Skip updating standalone archival slice files under `trips/<slug>/`. |
+| `--config` | Override root project config.yml path. |
+| `--trip` | Active trip slug or directory path. |
+| `--gpx-dir` | Override GPX directory. |
+| `--fuel-log` | Override fuel_log.yml path. |
+| `--out` | Output Markdown energy report path. |
+| `--csv-out` | Optional wide hourly energy CSV path. |
+| `--chart-out` | Output PNG energy chart path. |
+| `--chart` | Enable 3-panel energy PNG chart rendering. |
+| `--no-chart` | Disable 3-panel energy PNG chart rendering. |
+| `--tef` | Include Thermic Effect of Food (~10% of intake kcal) in TDEE. |
+| `--no-tef` | Omit Thermic Effect of Food (~10% of intake kcal) in TDEE. |
+| `--archive-slice` | Write durable resolved energy snapshot to trips/<slug>/energy/resolved_energy.yml. |
+| `--no-archive-slice` | Skip writing durable resolved energy snapshot to trips/<slug>/energy/resolved_energy.yml. |
 
 #### `cairn energy scenario`
 
 | Flag | Description |
 | :--- | :--- |
-| `--name` | Named scenario key from `fuel_log.yml` to include in `cairn energy scenario` (repeatable). |
-| `--all` | Process all discovered trip days (`synth`, `check`, `units`, `sync-splits`, `tag`, `maps`, `journal`), all named scenarios (`energy scenario`), or all cache categories (`clean-cache`). |
-| `--pack-weight-lb` | Counterfactual dry base pack weight override in pounds. |
-| `--pack-delta-lb` | Additive delta in pounds applied to dry base pack weight. |
-| `--body-weight-lb` | Counterfactual athlete body weight override in pounds. |
-| `--terrain-factor` | Counterfactual Pandolf / Looney LCDA surface terrain factor (`eta`). |
-| `--intake-scale` | Multiplicative scale factor applied to daily ration calorie and mass intake. |
-| `--water-carry-l` | Counterfactual initial carried water volume in liters. |
-| `--label` | Custom display label for an ad-hoc CLI counterfactual scenario. |
-| `--fuel-log` | Override trip `fuel_log.yml` ration and pack ledger path. |
-| `--tef` | Include Thermic Effect of Food (`tef_fraction`, default 10%) in TDEE calculations. |
-| `--no-tef` | Exclude Thermic Effect of Food from TDEE calculations. |
-| `--out` | Explicit output file path (`.md`, `.xlsx`, etc.). |
-| `--chart-out` | Explicit PNG chart output file path. |
-| `--chart` | Enable Matplotlib PNG chart generation. |
-| `--no-chart` | Disable Matplotlib PNG chart generation. |
+| `--config` | Override root project config.yml path. |
+| `--trip` | Active trip slug or directory path. |
+| `--name` | Named scenario key from fuel_log.yml (repeatable). |
+| `--all` | Compare all named scenarios defined in fuel_log.yml. |
+| `--pack-weight-lb` | Override dry base pack weight in lb. |
+| `--pack-delta-lb` | Additive delta to dry base pack weight in lb. |
+| `--body-weight-lb` | Counterfactual athlete body weight in lb. |
+| `--terrain-factor` | Counterfactual Pandolf/LCDA terrain factor eta. |
+| `--intake-scale` | Multiplicative scale factor on daily ration intake. |
+| `--water-carry-l` | Override initial carried water in liters. |
+| `--label` | Custom display label for ad-hoc CLI counterfactual overlay. |
+| `--fuel-log` | Override fuel_log.yml path. |
+| `--tef` | Include TEF. |
+| `--no-tef` | Omit TEF. |
+| `--out` | Output Markdown scenario comparison report path. |
+| `--chart-out` | Output PNG scenario comparison chart path. |
+| `--chart` | Render scenario comparison chart. |
+| `--no-chart` | Skip rendering scenario comparison chart. |
 
 #### `cairn energy sweep`
 
 | Flag | Description |
 | :--- | :--- |
-| `--param` | 1-D sensitivity sweep specification `PARAM=START:STOP:STEP` (e.g. `pack_delta_lb=-10:15:5`). |
-| `--fuel-log` | Override trip `fuel_log.yml` ration and pack ledger path. |
-| `--tef` | Include Thermic Effect of Food (`tef_fraction`, default 10%) in TDEE calculations. |
-| `--no-tef` | Exclude Thermic Effect of Food from TDEE calculations. |
-| `--out` | Explicit output file path (`.md`, `.xlsx`, etc.). |
-| `--chart-out` | Explicit PNG chart output file path. |
-| `--chart` | Enable Matplotlib PNG chart generation. |
-| `--no-chart` | Disable Matplotlib PNG chart generation. |
+| `--config` | Override root project config.yml path. |
+| `--trip` | Active trip slug or directory path. |
+| `--param` | Parameter sweep specification (base_weight_lb/pack_weight_lb, pack_delta_lb, body_weight_lb, terrain_factor, intake_scale, initial_water_l/water_carry_l, food_container_lb). |
+| `--fuel-log` | Override fuel_log.yml path. |
+| `--tef` | Include TEF. |
+| `--no-tef` | Omit TEF. |
+| `--out` | Output Markdown sweep report path. |
+| `--chart-out` | Output PNG sweep chart path. |
+| `--chart` | Render parameter sweep chart. |
+| `--no-chart` | Skip rendering parameter sweep chart. |
 
 ### `cairn units`
 
@@ -238,30 +244,30 @@ All pipeline stages run through the unified `cairn` executable (`python cairn.py
 
 | Flag | Description |
 | :--- | :--- |
-| `--config` | Override path to the root project `config.yml`. |
-| `--trip` | Select active trip slug under `trips/<slug>/` or pass an explicit trip directory path. |
-| `--day` | Filter execution to one or more 1-based day numbers (`1`, `Day02`) or `YYYY-MM-DD` dates. |
-| `--all` | Process all discovered trip days (`synth`, `check`, `units`, `sync-splits`, `tag`, `maps`, `journal`), all named scenarios (`energy scenario`), or all cache categories (`clean-cache`). |
-| `--photos-dir` | Override photo directory or `sources.yml` manifest path. |
-| `--gpx-dir` | Override trip `gpx/` directory. |
-| `--out-dir` | Explicit output directory path (`gpx/`, `output/`, `output/_journal/`, etc.). |
-| `--out` | Explicit output file path (`.md`, `.xlsx`, etc.). |
-| `--sheets` | Render Pillow thumbnail contact sheet JPEGs (`DayXX_YY_sheet.jpg`). |
-| `--no-sheets` | Skip rendering thumbnail contact sheet JPEGs. |
-| `--weather` | Include weather telemetry slice, Excel tabs, `manifest.md` block, or web journal rollups. |
-| `--no-weather` | Omit weather telemetry from the target command output. |
-| `--biometrics` | Include biometrics telemetry slice, Excel tabs, `manifest.md` block, or opt-in web journal rollups. |
-| `--no-biometrics` | Omit biometrics telemetry from the target command output. |
-| `--energy` | Include Looney LCDA energy snapshot, Excel tabs, `manifest.md` block, or opt-in web journal rollups. |
-| `--no-energy` | Omit metabolic energy & pack-weight telemetry from the target command output. |
-| `--notes` | Include structured `field_notes.md` entries in `manifest.md` or web journal output. |
-| `--no-notes` | Omit `field_notes.md` entries. |
-| `--private-notes` | Include `[private]`-tagged field notes in `manifest.md` or web journal output. |
-| `--no-private-notes` | Strip `[private]`-tagged field notes (default). |
-| `--copy-review` | Copy authored `DayXX_YY_description.md` files into `output/<date>/_review/`. |
-| `--no-copy-review` | Do not copy description Markdown files into `_review/`. |
-| `--summary-input` | Compile `output/_bundles/trip_summary_input.md` synthesis context across all days and exit. |
-| `--force` | Allow non-destructive populate on `init`, re-ingest cached SHA-256 on `ingest`, synthesize over recorded GPX on `synth`, rebuild unit folders on `units`, or re-encode WebP media on `journal`. |
+| `--config` | Override root project config.yml path. |
+| `--trip` | Active trip slug or directory path. |
+| `--day` | Specific day number(s) or YYYY-MM-DD date(s). |
+| `--all` | Segment all discovered trip days. |
+| `--photos-dir` | Override photos directory or sources.yml path. |
+| `--gpx-dir` | Override GPX directory. |
+| `--out-dir` | Override output directory. |
+| `--out` | Override output path when --summary-input is set. |
+| `--sheets` | Render unit contact sheet JPEGs. |
+| `--no-sheets` | Skip rendering unit contact sheet JPEGs. |
+| `--weather` | Include weather metrics in manifests. |
+| `--no-weather` | Omit weather metrics in manifests. |
+| `--biometrics` | Include biometrics metrics in manifests. |
+| `--no-biometrics` | Omit biometrics metrics in manifests. |
+| `--energy` | Include energy & pack metrics in manifests. |
+| `--no-energy` | Omit energy & pack metrics in manifests. |
+| `--notes` | Include field_notes.md bullets in manifests. |
+| `--no-notes` | Omit field_notes.md bullets in manifests. |
+| `--private-notes` | Include [private] field notes. |
+| `--no-private-notes` | Omit [private] field notes. |
+| `--copy-review` | Copy existing unit descriptions into _review/. |
+| `--no-copy-review` | Do not copy existing unit descriptions into _review/. |
+| `--summary-input` | Compile trip_summary_input.md across selected trip days and exit. |
+| `--force` | Rebuild and overwrite existing output/<date>/DayXX_YY/ unit folders. |
 
 ### `cairn sync-splits`
 
@@ -269,23 +275,23 @@ All pipeline stages run through the unified `cairn` executable (`python cairn.py
 
 | Flag | Description |
 | :--- | :--- |
-| `--config` | Override path to the root project `config.yml`. |
-| `--trip` | Select active trip slug under `trips/<slug>/` or pass an explicit trip directory path. |
-| `--day` | Filter execution to one or more 1-based day numbers (`1`, `Day02`) or `YYYY-MM-DD` dates. |
-| `--all` | Process all discovered trip days (`synth`, `check`, `units`, `sync-splits`, `tag`, `maps`, `journal`), all named scenarios (`energy scenario`), or all cache categories (`clean-cache`). |
-| `--out-dir` | Explicit output directory path (`gpx/`, `output/`, `output/_journal/`, etc.). |
-| `--sheets` | Render Pillow thumbnail contact sheet JPEGs (`DayXX_YY_sheet.jpg`). |
-| `--no-sheets` | Skip rendering thumbnail contact sheet JPEGs. |
-| `--weather` | Include weather telemetry slice, Excel tabs, `manifest.md` block, or web journal rollups. |
-| `--no-weather` | Omit weather telemetry from the target command output. |
-| `--biometrics` | Include biometrics telemetry slice, Excel tabs, `manifest.md` block, or opt-in web journal rollups. |
-| `--no-biometrics` | Omit biometrics telemetry from the target command output. |
-| `--energy` | Include Looney LCDA energy snapshot, Excel tabs, `manifest.md` block, or opt-in web journal rollups. |
-| `--no-energy` | Omit metabolic energy & pack-weight telemetry from the target command output. |
-| `--notes` | Include structured `field_notes.md` entries in `manifest.md` or web journal output. |
-| `--no-notes` | Omit `field_notes.md` entries. |
-| `--private-notes` | Include `[private]`-tagged field notes in `manifest.md` or web journal output. |
-| `--no-private-notes` | Strip `[private]`-tagged field notes (default). |
+| `--config` | Override root project config.yml path. |
+| `--trip` | Active trip slug or directory path. |
+| `--day` | Specific day number(s) or YYYY-MM-DD date(s) to re-sync. |
+| `--all` | Re-sync all days in output/. |
+| `--out-dir` | Override output directory. |
+| `--sheets` | Regenerate unit contact sheet JPEGs. |
+| `--no-sheets` | Skip regenerating unit contact sheet JPEGs. |
+| `--weather` | Include weather metrics in manifests. |
+| `--no-weather` | Omit weather metrics in manifests. |
+| `--biometrics` | Include biometrics metrics in manifests. |
+| `--no-biometrics` | Omit biometrics metrics in manifests. |
+| `--energy` | Include energy & pack metrics in manifests. |
+| `--no-energy` | Omit energy & pack metrics in manifests. |
+| `--notes` | Include field_notes.md bullets in manifests. |
+| `--no-notes` | Omit field_notes.md bullets in manifests. |
+| `--private-notes` | Include [private] field notes. |
+| `--no-private-notes` | Omit [private] field notes. |
 
 ### `cairn bundle`
 
@@ -293,11 +299,11 @@ All pipeline stages run through the unified `cairn` executable (`python cairn.py
 
 | Flag | Description |
 | :--- | :--- |
-| `--config` | Override path to the root project `config.yml`. |
-| `--trip` | Select active trip slug under `trips/<slug>/` or pass an explicit trip directory path. |
-| `--descriptions-dir` | Override trip `descriptions/` directory. |
-| `--out` | Explicit output file path (`.md`, `.xlsx`, etc.). |
-| `--summaries` | Target `trip_summary.md` and `DayXX_summary.md` instead of `DayXX_YY_description.md` in `bundle`/`unbundle`. |
+| `--config` | Override root project config.yml path. |
+| `--trip` | Active trip slug or directory path. |
+| `--descriptions-dir` | Override descriptions directory. |
+| `--out` | Output bundled Markdown file path. |
+| `--summaries` | Bundle trip_summary.md and DayXX_summary.md instead of unit descriptions. |
 
 ### `cairn unbundle`
 
@@ -305,12 +311,12 @@ All pipeline stages run through the unified `cairn` executable (`python cairn.py
 
 | Flag | Description |
 | :--- | :--- |
-| `--config` | Override path to the root project `config.yml`. |
-| `--trip` | Select active trip slug under `trips/<slug>/` or pass an explicit trip directory path. |
-| `--source` | Input combined Markdown bundle file to unpack during `cairn unbundle`. |
-| `--descriptions-dir` | Override trip `descriptions/` directory. |
-| `--summaries` | Target `trip_summary.md` and `DayXX_summary.md` instead of `DayXX_YY_description.md` in `bundle`/`unbundle`. |
-| `--dry-run` | Simulate execution and print planned changes without modifying SQLite, disk slices, caches, or XMP tags. |
+| `--config` | Override root project config.yml path. |
+| `--trip` | Active trip slug or directory path. |
+| `--source` | Input combined Markdown bundle file to unpack. |
+| `--descriptions-dir` | Target descriptions directory. |
+| `--summaries` | Unbundle trip_summary.md and DayXX_summary.md files. |
+| `--dry-run` | Preview files that would be unpacked without writing. |
 
 ### `cairn tag`
 
@@ -318,26 +324,26 @@ All pipeline stages run through the unified `cairn` executable (`python cairn.py
 
 | Flag | Description |
 | :--- | :--- |
-| `--config` | Override path to the root project `config.yml`. |
-| `--trip` | Select active trip slug under `trips/<slug>/` or pass an explicit trip directory path. |
-| `--day` | Filter execution to one or more 1-based day numbers (`1`, `Day02`) or `YYYY-MM-DD` dates. |
-| `--all` | Process all discovered trip days (`synth`, `check`, `units`, `sync-splits`, `tag`, `maps`, `journal`), all named scenarios (`energy scenario`), or all cache categories (`clean-cache`). |
-| `--unit` | Filter `tag` or `maps` to specific Story Unit IDs (e.g. `Day01_02`). |
-| `--descriptions-dir` | Override trip `descriptions/` directory. |
-| `--out-dir` | Explicit output directory path (`gpx/`, `output/`, `output/_journal/`, etc.). |
-| `--exiftool` | Explicit path to the `exiftool` binary for `cairn tag`. |
-| `--copy-review` | Copy authored `DayXX_YY_description.md` files into `output/<date>/_review/`. |
-| `--no-copy-review` | Do not copy description Markdown files into `_review/`. |
-| `--tag-overview-maps` | Embed `DayXX_summary.md` narratives into `DayXX_overview_map.jpg` files. |
-| `--no-tag-overview-maps` | Skip tagging `DayXX_overview_map.jpg` files. |
-| `--write-title` | Write `XMP-dc:Title` / `IPTC:ObjectName` headers during `cairn tag`. |
-| `--no-write-title` | Omit title fields during `cairn tag`. |
-| `--write-tags` | Write `XMP-dc:Subject` / `IPTC:Keywords` tag lists during `cairn tag`. |
-| `--no-write-tags` | Omit keyword/subject tag lists during `cairn tag`. |
-| `--verify` | Read back written XMP metadata via ExifTool to verify UTF-8 round-trip integrity. |
-| `--no-verify` | Skip post-write ExifTool XMP readback verification. |
-| `--validate-only` | Validate caption byte/character caps and disk filename parity without invoking ExifTool. |
-| `--dry-run` | Simulate execution and print planned changes without modifying SQLite, disk slices, caches, or XMP tags. |
+| `--config` | Override root project config.yml path. |
+| `--trip` | Active trip slug or directory path. |
+| `--day` | Filter tagging to day number(s) or YYYY-MM-DD date(s). |
+| `--all` | Tag all discovered unit folders in output/. |
+| `--unit` | Filter tagging to specific unit IDs (e.g. Day01_02). |
+| `--descriptions-dir` | Override descriptions directory. |
+| `--out-dir` | Override output directory containing <date>/<unit>/ copies. |
+| `--exiftool` | Explicit path to exiftool executable. |
+| `--copy-review` | Copy description Markdown files into output/<date>/_review/. |
+| `--no-copy-review` | Do not copy description Markdown files into output/<date>/_review/. |
+| `--tag-overview-maps` | Embed DayXX_summary.md narratives into DayXX_overview_map.jpg files. |
+| `--no-tag-overview-maps` | Skip embedding DayXX_summary.md narratives into DayXX_overview_map.jpg files. |
+| `--write-title` | Write XMP-dc:Title / IPTC:ObjectName headers onto tagged files. |
+| `--no-write-title` | Skip writing XMP-dc:Title / IPTC:ObjectName headers onto tagged files. |
+| `--write-tags` | Write XMP-dc:Subject / IPTC:Keywords hashtag lists onto tagged files. |
+| `--no-write-tags` | Skip writing XMP-dc:Subject / IPTC:Keywords hashtag lists onto tagged files. |
+| `--verify` | Read back XMP fields via ExifTool after writing to verify round-trip fidelity. |
+| `--no-verify` | Skip reading back XMP fields via ExifTool after writing to verify round-trip fidelity. |
+| `--validate-only` | Validate description/summary lengths and disk matches without running ExifTool. |
+| `--dry-run` | Build ExifTool JSON payload and report counts without modifying files. |
 
 ### `cairn maps`
 
@@ -345,30 +351,30 @@ All pipeline stages run through the unified `cairn` executable (`python cairn.py
 
 | Flag | Description |
 | :--- | :--- |
-| `--config` | Override path to the root project `config.yml`. |
-| `--trip` | Select active trip slug under `trips/<slug>/` or pass an explicit trip directory path. |
-| `--day` | Filter execution to one or more 1-based day numbers (`1`, `Day02`) or `YYYY-MM-DD` dates. |
-| `--all` | Process all discovered trip days (`synth`, `check`, `units`, `sync-splits`, `tag`, `maps`, `journal`), all named scenarios (`energy scenario`), or all cache categories (`clean-cache`). |
-| `--unit` | Filter `tag` or `maps` to specific Story Unit IDs (e.g. `Day01_02`). |
-| `--out-dir` | Explicit output directory path (`gpx/`, `output/`, `output/_journal/`, etc.). |
-| `--basemap` | Basemap preset override (`usgs_imagery_topo`, `usgs_topo`, `esri_hybrid`, `opentopo`, `offline_grid` for `maps`; `Esri.Hybrid`, `USGS.USTopo`, `USGS.USImagery`, `OpenTopoMap`, `Offline.Grid` for `journal`). |
-| `--contour-mode` | 3DEP DEM contour density mode for `cairn maps` (`auto`, `index`, `full`, `off`). |
-| `--overview` | Render daily `DayXX_overview_map.jpg` route overview cards. |
-| `--no-overview` | Skip daily `DayXX_overview_map.jpg` route overview cards. |
-| `--elevation-profile` | Include the lower elevation profile panel on static map cards. |
-| `--no-elevation-profile` | Render map-only cards without the lower elevation profile strip. |
-| `--directions` | Parse natural-language compass directions from photo captions into map FOV wedges. |
-| `--no-directions` | Use EXIF `GPSImgDirection` only and disable caption compass parsing. |
-| `--features` | Overlay USGS GNIS summits, canyons, springs, and landmarks on static maps. |
-| `--no-features` | Disable USGS GNIS feature overlays on static maps. |
-| `--sync-output` | Sync unit photo lists against culled/split `output/<date>/DayXX_YY/` folders. |
-| `--no-sync-output` | Use raw `build_trip_plan` unit lists without consulting `output/` folders. |
+| `--config` | Override root project config.yml path. |
+| `--trip` | Active trip slug or directory path. |
+| `--day` | Specific day number(s) or YYYY-MM-DD date(s) to render. |
+| `--all` | Render maps for all discovered trip days. |
+| `--unit` | Render only specific Story Unit IDs (e.g. Day01_02). |
+| `--out-dir` | Override base output directory. |
+| `--basemap` | Basemap preset override (usgs_imagery_topo, usgs_topo, esri_hybrid, opentopomap/opentopo, offline_grid). |
+| `--contour-mode` | DEM contour density mode override. |
+| `--overview` | Render DayXX_overview_map.jpg cards. |
+| `--no-overview` | Skip DayXX_overview_map.jpg cards. |
+| `--elevation-profile` | Include the lower elevation profile strip on map cards. |
+| `--no-elevation-profile` | Omit the lower elevation profile strip on map cards. |
+| `--directions` | Enable caption-parsed camera viewing direction wedges. |
+| `--no-directions` | Disable caption-parsed camera viewing direction wedges. |
+| `--features` | Show USGS GNIS summits, canyons, springs, and landmarks. |
+| `--no-features` | Hide USGS GNIS summits, canyons, springs, and landmarks. |
+| `--sync-output` | Sync unit items against culled/split folders in output/<date>/<unit>/. |
+| `--no-sync-output` | Disable `--sync-output` (Sync unit items against culled/split folders in output/<date>/<unit>/). |
 | `--export-gpx` | Export annotated onX Backcountry GPX 1.1 files alongside map cards. |
-| `--no-export-gpx` | Disable annotated GPX 1.1 export during `cairn maps`. |
+| `--no-export-gpx` | Disable exporting annotated onX Backcountry GPX 1.1 files alongside map cards. |
 | `--gpx-only` | Export annotated GPX 1.1 files without rendering JPEG map cards. |
-| `--archive-gpx` | Copy each day's source `.gpx` file into `output/<date>/_maps/`. |
-| `--no-archive-gpx` | Do not copy source `.gpx` files into `output/<date>/_maps/`. |
-| `--offline` | Disable live HTTP requests (use cached tiles/DEM/GNIS/ORS data and offline coordinate graticules). |
+| `--archive-gpx` | Copy each day's source GPX file into output/<date>/_maps/. |
+| `--no-archive-gpx` | Do not copy each day's source GPX file into output/<date>/_maps/. |
+| `--offline` | Disable network tile/DEM/GNIS fetches (use local cache + graticule fallback). |
 
 ### `cairn journal`
 
@@ -376,27 +382,27 @@ All pipeline stages run through the unified `cairn` executable (`python cairn.py
 
 | Flag | Description |
 | :--- | :--- |
-| `--config` | Override path to the root project `config.yml`. |
-| `--trip` | Select active trip slug under `trips/<slug>/` or pass an explicit trip directory path. |
-| `--day` | Filter execution to one or more 1-based day numbers (`1`, `Day02`) or `YYYY-MM-DD` dates. |
-| `--all` | Process all discovered trip days (`synth`, `check`, `units`, `sync-splits`, `tag`, `maps`, `journal`), all named scenarios (`energy scenario`), or all cache categories (`clean-cache`). |
-| `--out-dir` | Explicit output directory path (`gpx/`, `output/`, `output/_journal/`, etc.). |
-| `--media-mode` | Journal media packaging mode: `web` (EXIF-stripped WebP copies) or `link-local` (relative links to local files). |
-| `--basemap` | Basemap preset override (`usgs_imagery_topo`, `usgs_topo`, `esri_hybrid`, `opentopo`, `offline_grid` for `maps`; `Esri.Hybrid`, `USGS.USTopo`, `USGS.USImagery`, `OpenTopoMap`, `Offline.Grid` for `journal`). |
-| `--base-url` | Canonical site URL prefix used to build OpenGraph / Twitter Card meta tags. |
-| `--weather` | Include weather telemetry slice, Excel tabs, `manifest.md` block, or web journal rollups. |
-| `--no-weather` | Omit weather telemetry from the target command output. |
-| `--biometrics` | Include biometrics telemetry slice, Excel tabs, `manifest.md` block, or opt-in web journal rollups. |
-| `--no-biometrics` | Omit biometrics telemetry from the target command output. |
-| `--energy` | Include Looney LCDA energy snapshot, Excel tabs, `manifest.md` block, or opt-in web journal rollups. |
-| `--no-energy` | Omit metabolic energy & pack-weight telemetry from the target command output. |
-| `--notes` | Include structured `field_notes.md` entries in `manifest.md` or web journal output. |
-| `--no-notes` | Omit `field_notes.md` entries. |
-| `--private-notes` | Include `[private]`-tagged field notes in `manifest.md` or web journal output. |
-| `--no-private-notes` | Strip `[private]`-tagged field notes (default). |
-| `--gps-status-default` | Show `GPS Status` telemetry screenshots by default when the web journal loads. |
-| `--no-gps-status-default` | Hide `GPS Status` telemetry screenshots by default until toggled in the UI. |
-| `--force` | Allow non-destructive populate on `init`, re-ingest cached SHA-256 on `ingest`, synthesize over recorded GPX on `synth`, rebuild unit folders on `units`, or re-encode WebP media on `journal`. |
+| `--config` | Override root project config.yml path. |
+| `--trip` | Active trip slug or directory path. |
+| `--day` | Include only specific day number(s) or YYYY-MM-DD date(s). |
+| `--all` | Include all discovered trip days. |
+| `--out-dir` | Override destination journal directory (default: output/_journal). |
+| `--media-mode` | Transcode EXIF-stripped WebP copies ('web') or link relative local files ('link-local'). |
+| `--basemap` | Default interactive CairnMap basemap key (e.g. Esri.Hybrid, USGS.USTopo, Offline.Grid). |
+| `--base-url` | Canonical site URL prefix for OpenGraph social preview metadata. |
+| `--weather` | Include ambient weather & microclimate rollups. |
+| `--no-weather` | Omit ambient weather & microclimate rollups. |
+| `--biometrics` | Include personal biometrics (steps, stride, HR, sleep, CGM) in the web bundle. |
+| `--no-biometrics` | Omit personal biometrics (steps, stride, HR, sleep, CGM) in the web bundle. |
+| `--energy` | Include metabolic energy & pack-mass telemetry in the web bundle. |
+| `--no-energy` | Omit metabolic energy & pack-mass telemetry in the web bundle. |
+| `--notes` | Include non-private field notes in the web bundle. |
+| `--no-notes` | Omit non-private field notes in the web bundle. |
+| `--private-notes` | Include [private] field notes in the web bundle. |
+| `--no-private-notes` | Omit [private] field notes in the web bundle. |
+| `--gps-status-default` | Show GPS Status telemetry screenshots by default when the journal loads. |
+| `--no-gps-status-default` | Hide GPS Status telemetry screenshots by default when the journal loads. |
+| `--force` | Force re-encoding of all WebP thumbnails and lightbox images. |
 
 ### `cairn clean-cache`
 
@@ -404,11 +410,11 @@ All pipeline stages run through the unified `cairn` executable (`python cairn.py
 
 | Flag | Description |
 | :--- | :--- |
-| `--config` | Override path to the root project `config.yml`. |
-| `--trip` | Select active trip slug under `trips/<slug>/` or pass an explicit trip directory path. |
-| `--tiles` | Target cached XYZ/ArcGIS slippy-map basemap PNG tiles in `cairn clean-cache`. |
-| `--dem` | Target cached USGS 3DEP 10 m GeoTIFF elevation rasters in `cairn clean-cache`. |
-| `--gnis` | Target cached USGS GNIS feature JSON responses in `cairn clean-cache`. |
-| `--ors` | Target cached OpenRouteService routed leg & elevation JSON files in `cairn clean-cache`. |
-| `--all` | Process all discovered trip days (`synth`, `check`, `units`, `sync-splits`, `tag`, `maps`, `journal`), all named scenarios (`energy scenario`), or all cache categories (`clean-cache`). |
-| `--dry-run` | Simulate execution and print planned changes without modifying SQLite, disk slices, caches, or XMP tags. |
+| `--config` | Override root project config.yml path. |
+| `--trip` | Active trip slug or directory path. |
+| `--tiles` | Purge cached slippy-map basemap PNG tiles. |
+| `--dem` | Purge cached USGS 3DEP 10 m DEM GeoTIFF grids. |
+| `--gnis` | Purge cached USGS GNIS geographic feature JSON files. |
+| `--ors` | Purge cached OpenRouteService routed leg JSON files. |
+| `--all` | Purge all cache subdirectories. |
+| `--dry-run` | Report cached files and byte totals without deleting. |

@@ -7,13 +7,13 @@ Thin launcher that prepends ``src/`` to ``sys.path`` and dispatches directly to
 without requiring an editable install::
 
     python cairn.py --help
-    python cairn.py init 2026-11-21-canyon-trek --tz America/Denver --tz-label MST
+    python cairn.py init 2026-11-21-canyon-trek --timezone America/Denver --timezone-label MST
     python cairn.py ingest
-    python cairn.py synth --mode routed --clip-to-photos
+    python cairn.py synth --mode routed
     python cairn.py check
     python cairn.py units
     python cairn.py tag --day 1 --verify
-    python cairn.py maps --gpx
+    python cairn.py maps --export-gpx
     python cairn.py journal
     python cairn.py archive
 
