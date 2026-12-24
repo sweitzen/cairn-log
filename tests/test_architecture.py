@@ -3,21 +3,21 @@ cairn-log :: Architecture, Hygiene, Schema & Documentation Zero-Drift Tests
 ===========================================================================
 
 Enforces all structural and static-hygiene invariants across the repository:
-  1. Strict 7-layer one-way acyclic DAG (``domain`` -> ``config`` ->
+1. Strict 7-layer one-way acyclic DAG (``domain`` -> ``config`` ->
      ``adapters``/``services`` -> ``core`` -> ``renderers`` -> ``pipeline`` -> ``cli``)
-  2. ``< 700`` lines per Python module across ``src/cairn_log/`` and ``tests/``
-  3. Zero unused imports, zero unused function parameters, zero production
+2. ``< 700`` lines per Python module across ``src/cairn_log/`` and ``tests/``
+3. Zero unused imports, zero unused function parameters, zero production
      ``assert`` statements, zero broad ``except Exception`` handlers, zero
      cross-object/cross-module ``_private`` accesses, substantive docstrings,
      zero evolutionary comments, and zero leaked personal IDs/timezones/stats
-  4. ``DEFAULT_CONFIG == config.yml``, 100% CLI flag coverage in
-     ``docs/cli-reference.md``, 100% file-tree coverage in
-     ``docs/configuration-and-schemas.md``, valid ``examples/*.example.yml``,
-     and ES6 + JSDoc hygiene on ``assets/journal/*.js``
-  5. Configuration precedence, portable ``trip.lock.yml`` isolation across
+4. ``DEFAULT_CONFIG == config.yml``, all four ``docs/*.md`` guides linked from
+     ``README.md``, 100% CLI flag coverage in ``docs/cli-reference.md``, 100%
+     file-tree coverage in ``docs/configuration-and-schemas.md``, valid
+     ``examples/*.example.yml``, and ES6 + JSDoc hygiene on ``assets/journal/*.js``
+5. Configuration precedence, portable ``trip.lock.yml`` isolation across
      workstations, unknown-key/boolean validation, and active-trip workspace
      enforcement on trip-scoped commands
-  6. Layer 0 domain primitives: DST-aware timezone labels, exact ``24:00``
+6. Layer 0 domain primitives: DST-aware timezone labels, exact ``24:00``
      midnight bounds, ISO-8601 UTC parsing, US 3DEP bounds, and Markdown helpers
 """
 
@@ -85,8 +85,6 @@ FORBIDDEN_PERSONAL_TOKENS: tuple[str, ...] = (
     "garmin_" + "fenix9",
     "America/" + "Chicago",
     "America/" + "Phoenix",
-    "Rec" + "Pak",
-    "win" + "get",
 )
 
 EVOLUTIONARY_RE = re.compile(
@@ -222,7 +220,7 @@ class TestArchitectureAndDrift(unittest.TestCase):
         self.assertEqual(violations, [], "\n".join(violations))
 
     def test_zero_personal_hardware_timezones_or_stats_in_tracked_files(self) -> None:
-        """Verify zero personal device IDs, personal home timezones, or Windows-only hints in tracked files."""
+        """Verify zero personal device IDs, personal home timezones, or personal brand tokens in tracked files."""
         tracked_files: list[Path] = [
             REPO_ROOT / "README.md",
             REPO_ROOT / "config.yml",
@@ -246,7 +244,7 @@ class TestArchitectureAndDrift(unittest.TestCase):
         self.assertEqual(leaks, [], "\n".join(leaks))
 
     def test_schema_cli_examples_and_docs_zero_drift(self) -> None:
-        """Verify config.yml == DEFAULT_CONFIG, valid examples/*.yml, and 100% CLI & file-tree docs coverage."""
+        """Verify config.yml == DEFAULT_CONFIG, valid examples/*.yml, README doc links, and CLI & file-tree coverage."""
         disk_cfg = load_yaml_file(REPO_ROOT / "config.yml")
         self.assertEqual(disk_cfg, DEFAULT_CONFIG)
         self.assertEqual(disk_cfg["trip"]["timezone"], "UTC")
@@ -273,6 +271,25 @@ class TestArchitectureAndDrift(unittest.TestCase):
             self.assertEqual(ex_cfg.trip_slug, "2026-08_example")
 
         readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        expected_doc_guides = (
+            "cli-reference.md",
+            "configuration-and-schemas.md",
+            "storytelling-workflow.md",
+            "telemetry-and-energy.md",
+        )
+        doc_files = sorted((REPO_ROOT / "docs").glob("*.md"))
+        self.assertEqual(
+            tuple(doc_path.name for doc_path in doc_files),
+            expected_doc_guides,
+            "Expected all four Markdown guides under docs/",
+        )
+        for doc_path in doc_files:
+            rel_doc = doc_path.relative_to(REPO_ROOT).as_posix()
+            self.assertIsNotNone(
+                re.search(rf"\]\((?:\./)?{re.escape(rel_doc)}(?:#[^)\s]+)?\)", readme_text),
+                f"Documentation guide {rel_doc} is not linked from README.md",
+            )
+
         cli_doc_text = (REPO_ROOT / "docs" / "cli-reference.md").read_text(encoding="utf-8")
         cfg_doc_text = (REPO_ROOT / "docs" / "configuration-and-schemas.md").read_text(encoding="utf-8")
 
@@ -318,6 +335,31 @@ class TestArchitectureAndDrift(unittest.TestCase):
         # Verify every static basemap preset token advertised for `cairn maps` normalizes into STATIC_BASEMAP_CHOICES
         for preset_tok in ("usgs_imagery_topo", "usgs_topo", "esri_hybrid", "opentopomap", "opentopo", "offline_grid"):
             self.assertIn(normalize_static_basemap(preset_tok), STATIC_BASEMAP_CHOICES)
+
+        # Verify every `<section>.<key>` config reference across README.md and docs/*.md matches DEFAULT_CONFIG
+        valid_cfg_keys: set[str] = set()
+        for sec_k, sec_v in DEFAULT_CONFIG.items():
+            if isinstance(sec_v, dict):
+                for fld_k, fld_v in sec_v.items():
+                    valid_cfg_keys.add(f"{sec_k}.{fld_k}")
+                    if isinstance(fld_v, dict):
+                        for sub_k in fld_v:
+                            valid_cfg_keys.add(f"{sec_k}.{fld_k}.{sub_k}")
+        file_exts = (".py", ".yml", ".yaml", ".md", ".csv", ".json", ".js", ".css", ".sqlite", ".xlsx", ".jpg", ".png", ".webp", ".gpx", ".lock")
+        bad_doc_keys: list[str] = []
+        for md_path in (REPO_ROOT / "README.md", *doc_files):
+            md_rel = md_path.relative_to(REPO_ROOT).as_posix()
+            for code_span in re.findall(r"`([^`]+)`", md_path.read_text(encoding="utf-8")):
+                if "/" in code_span or " " in code_span:
+                    continue
+                for match in re.finditer(r"\b([a-z_]+)\.([a-z_][a-z0-9_.*]*)\b", code_span):
+                    sec_tok, rest_tok = match.group(1), match.group(2)
+                    if sec_tok not in DEFAULT_CONFIG or rest_tok == "*" or any(code_span.endswith(ext) for ext in file_exts):
+                        continue
+                    cand_key = f"{sec_tok}.{rest_tok}"
+                    if cand_key not in valid_cfg_keys:
+                        bad_doc_keys.append(f"{md_rel}: unknown config key `{cand_key}`")
+        self.assertEqual(bad_doc_keys, [], "\n".join(bad_doc_keys))
 
     def test_frontend_cairn_map_naming_es6_and_jsdoc_coverage(self) -> None:
         """Verify vendor/leaflet.* is gone and cairn_map.js + app.js use ES6 const/let and 100% JSDoc."""
@@ -365,11 +407,13 @@ class TestArchitectureAndDrift(unittest.TestCase):
             self.assertEqual(global_cfg.trip.timezone, "UTC")
 
             # Tier 2: shared/user.yml overrides config.yml and normalizes 'opentopo' alias
+            host1_exif = (root / "custom_workstation" / "exiftool").resolve()
+            host2_exif = (root / "second_host" / "exiftool").resolve()
             user_yml = root / "shared" / "user.yml"
             user_yml.write_text(
                 "trip:\n  timezone: \"America/Denver\"\nmaps:\n  basemap: \"opentopo\"\n"
                 "journal:\n  default_basemap: \"usgs_topo\"\n"
-                "paths:\n  exiftool_path: \"/custom/workstation/exiftool\"\n",
+                f"paths:\n  exiftool_path: \"{host1_exif.as_posix()}\"\n",
                 encoding="utf-8",
             )
             alias_cfg = load_config(root / "config.yml", require_trip=False)
@@ -394,7 +438,7 @@ class TestArchitectureAndDrift(unittest.TestCase):
             lock_path = save_trip_lock(resolved, "archive")
             self.assertTrue(lock_path.is_file())
             lock_text = lock_path.read_text(encoding="utf-8")
-            self.assertNotIn("/custom/workstation/exiftool", lock_text)
+            self.assertNotIn("custom_workstation", lock_text)
             self.assertNotIn("credentials_path", lock_text)
             self.assertNotIn("shared_telemetry_db", lock_text)
 
@@ -402,12 +446,12 @@ class TestArchitectureAndDrift(unittest.TestCase):
             # trip.lock.yml must preserve the archived trip's timezone while retaining the host's exiftool_path!
             user_yml.write_text(
                 "trip:\n  timezone: \"America/New_York\"\n"
-                "paths:\n  exiftool_path: \"/second/host/exiftool\"\n",
+                f"paths:\n  exiftool_path: \"{host2_exif.as_posix()}\"\n",
                 encoding="utf-8",
             )
             on_second_host = load_config(root / "config.yml", trip="2026-09_ridge-walk", require_trip=True)
             self.assertEqual(on_second_host.trip.timezone, "America/Denver")
-            self.assertEqual(on_second_host.paths.exiftool_path, Path("/second/host/exiftool"))
+            self.assertEqual(on_second_host.paths.exiftool_path, host2_exif)
 
             # Remove shared/user.yml (standalone NAS archive on a clean machine)
             user_yml.unlink()

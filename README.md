@@ -54,7 +54,7 @@ pip install -r requirements.txt
 pip install -e .
 ```
 
-Optional external binary for `cairn tag`: install [ExifTool](https://exiftool.org) (`brew install exiftool` on macOS or `apt install libimage-exiftool-perl` on Debian/Ubuntu).
+Optional extras: install [ExifTool](https://exiftool.org) for `cairn tag` (`brew install exiftool` on macOS, `apt install libimage-exiftool-perl` on Debian/Ubuntu, or `winget install OliverBetz.ExifTool` on Windows), `pip install garmin-fit-sdk` for binary Garmin `.fit` ingestion, and `pip install tzdata` on Windows when host IANA timezone data is absent.
 
 ### 2. Initialize a Trip Workspace & Import Telemetry
 
@@ -112,9 +112,10 @@ cairn archive --trip 2026-08_alpine-loop
 
 ## Documentation Guides
 
-- **[CLI Reference (`docs/cli-reference.md`)](docs/cli-reference.md):** Exhaustive reference for every `cairn` subcommand, nested subcommand, and normalized CLI flag.
-- **[Configuration & Schemas (`docs/configuration-and-schemas.md`)](docs/configuration-and-schemas.md):** Full 16-section `config.yml` reference, gitignored YAML file schemas, and complete 7-layer module inventory.
-- **[Storytelling & Archival Workflow (`docs/storytelling-workflow.md`)](docs/storytelling-workflow.md):** Step-by-step expedition workflow from raw memory cards and sensor exports to tagged media, static web journals, and standalone NAS archives.
+- **[CLI Reference (`docs/cli-reference.md`)](docs/cli-reference.md):** Exhaustive reference for every `cairn` subcommand, nested subcommand, positional synopsis, default artifact path, and normalized CLI flag.
+- **[Configuration & Schemas (`docs/configuration-and-schemas.md`)](docs/configuration-and-schemas.md):** Full 16-section `config.yml` reference, gitignored YAML schemas, authoring Markdown/CSV contracts (`descriptions/`, `field_notes.md`, `waypoints.csv`), credential setup, and 7-layer module inventory.
+- **[Telemetry, Biometrics & Energy Modeling (`docs/telemetry-and-energy.md`)](docs/telemetry-and-energy.md):** Deep dive into SQLite ingestion, travel timezone windows, Govee tent psychrometrics, multi-source biometrics pro-rating, the 5-state Looney LCDA metabolic & pack-weight engine (`scenario` / `sweep`), and multi-tab Excel workbooks.
+- **[Storytelling, Cartography & Web Journal Workflow (`docs/storytelling-workflow.md`)](docs/storytelling-workflow.md):** End-to-end expedition workflow covering GPX gap splicing, Story Unit authoring/bundling, 3-tier camera FOV map cards, ExifTool metadata mappings, the `CairnMap` static web journal (`web` vs. `link-local`, `?social=1`), and NAS archival.
 
 ## Running Tests
 
