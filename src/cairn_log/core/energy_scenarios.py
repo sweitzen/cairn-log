@@ -1,656 +1,425 @@
 """
-cairn-log :: Counterfactual Energy Scenarios & Sensitivity Sweeps
-=================================================================
+cairn-log :: Counterfactual Fueling Scenarios & Parameter Sweep Engine
+======================================================================
 
-Pure standard-library scenario overlay, multi-scenario comparison, and 1-D
-parameter sensitivity sweep engine built on top of ``core/energy.py``:
-  - Expands named ``scenarios:`` blocks (including ``extends:`` inheritance)
-    from ``trips/<slug>/fuel_log.yml`` alongside ad-hoc ``--what-if`` overrides.
-  - Propagates coupled physical feedback loops (re-summed carried food mass,
-    retained packaging trash, water-mix deductions, pack-weight LCDA load
-    ratios, and Thermic Effect of Food).
-  - Evaluates 1-D numeric sensitivity sweeps (``base_weight_lb``,
-    ``terrain_factor``, ``body_weight_lb``, ``initial_water_l``,
-    ``intake_scale``, ``tef_fraction``, ``food_container_lb``) and renders
-    Markdown comparison and slope tables.
-
-Strictly decoupled from ``pipeline/``, ``terrain/``, ``sqlite3``, and
-``matplotlib``.
+Evaluates named ``scenarios:`` blocks inside ``fuel_log.yml`` (supporting
+single-inheritance ``extends:`` chains), ad-hoc CLI ``what-if`` overrides,
+side-by-side baseline comparisons, and 1-D parameter sensitivity sweeps across
+pack base weight, athlete body weight, terrain factor (η), water load, and
+container weight without mutating canonical trip outputs.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass, replace
+import copy
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from cairn_log.config import CairnConfig
-from cairn_log.core.biometrics import TripBiometricsReport, analyze_trip_biometrics
-from cairn_log.core.energy import (
-    G_PER_LB,
-    AthleteProfile,
-    DayFuelPlan,
-    FuelLogSpec,
-    IntakeEvent,
-    TripEnergyReport,
-    analyze_trip_energy,
-    load_fuel_log,
-    parse_intake_entries,
-    parse_pack_event_entries,
-    parse_water_entries,
-)
+from cairn_log.core.biometrics import analyze_trip_biometrics
+from cairn_log.core.energy import TripEnergyReport, analyze_trip_energy
 from cairn_log.core.gpx_io import load_gpx_dir_resolved
+from cairn_log.core.pack_state import load_fuel_log_model
+from cairn_log.domain.yaml_io import load_yaml_file
 
-
-@dataclass(frozen=True)
-class ScenarioResult:
-    """Evaluated baseline or counterfactual scenario report for comparison."""
-
-    key: str
-    label: str
-    is_baseline: bool
-    report: TripEnergyReport
-    summary_note: str = ""
-
-
-@dataclass(frozen=True)
-class SweepPoint:
-    """Single parameter value and resulting energy report inside a numeric sweep."""
-
-    param_name: str
-    param_value: float
-    report: TripEnergyReport
-
-
-@dataclass(frozen=True)
-class SweepResult:
-    """Complete one-dimensional parameter sensitivity sweep result."""
-
-    param_name: str
-    param_unit: str
-    baseline_value: float | None
-    points: tuple[SweepPoint, ...]
-    scenario_label: str = "Baseline"
-
+SWEEP_PARAM_ALIASES: dict[str, str] = {
+    "base_weight_lb": "base_weight_lb",
+    "base_weight": "base_weight_lb",
+    "body_weight_lb": "body_weight_lb",
+    "body_weight": "body_weight_lb",
+    "terrain_factor": "terrain_factor",
+    "eta": "terrain_factor",
+    "initial_water_l": "initial_water_l",
+    "water_l": "initial_water_l",
+    "food_container_lb": "food_container_lb",
+    "pack_delta_lb": "pack_delta_lb",
+}
 
 SWEEP_PARAM_SPECS: dict[str, tuple[str, str]] = {
     "base_weight_lb": ("Base Pack Weight", "lb"),
-    "food_container_lb": ("Food Container Weight", "lb"),
-    "body_weight_lb": ("Body Weight", "lb"),
+    "body_weight_lb": ("Athlete Body Weight", "lb"),
     "terrain_factor": ("Terrain Factor (η)", ""),
-    "initial_water_l": ("Initial Water Carry", "L"),
-    "intake_scale": ("Carried Intake Scale", "×"),
-    "tef_fraction": ("TEF Fraction", ""),
-}
-
-_SWEEP_PARAM_ALIASES: dict[str, str] = {
-    "base_weight": "base_weight_lb",
-    "base_lb": "base_weight_lb",
-    "body_weight": "body_weight_lb",
-    "body_lb": "body_weight_lb",
-    "eta": "terrain_factor",
-    "terrain": "terrain_factor",
-    "water": "initial_water_l",
-    "initial_water": "initial_water_l",
-    "intake": "intake_scale",
-    "scale_intake": "intake_scale",
-    "tef": "tef_fraction",
+    "initial_water_l": ("Initial Water Load", "L"),
+    "food_container_lb": ("Food Container Weight", "lb"),
+    "pack_delta_lb": ("Base Pack Weight Delta", "lb"),
 }
 
 
-def format_param_with_unit(pretty: str, unit: str) -> str:
-    """Format a display parameter title with an optional parenthesized unit."""
-    return f"{pretty} ({unit})" if unit else pretty
+def format_param_with_unit(pretty_name: str, unit: str) -> str:
+    """Format a sweep parameter title with optional parenthesized unit."""
+    return f"{pretty_name} ({unit})" if unit else pretty_name
 
 
-def _merge_scenario_dicts(parent: dict[str, Any], child: dict[str, Any]) -> dict[str, Any]:
-    """Deep-merge a child scenario patch onto a resolved parent scenario mapping."""
-    out = dict(parent)
-    for k, v in child.items():
-        if k == "extends":
-            continue
-        if k in ("athlete", "pack", "intake_rules") and isinstance(v, dict) and isinstance(out.get(k), dict):
-            out[k] = {**out[k], **v}
-        elif k == "drop_pack_events" and isinstance(v, list) and isinstance(out.get(k), list):
-            out[k] = list(dict.fromkeys([*out[k], *v]))
-        elif k == "days" and isinstance(v, dict) and isinstance(out.get(k), dict):
-            merged_days = {dk: dict(dv) for dk, dv in out[k].items() if isinstance(dv, dict)}
-            for dk, dv in v.items():
-                if not isinstance(dv, dict):
-                    continue
-                if dk in merged_days:
-                    prev = dict(merged_days[dk])
-                    for sub_k, sub_v in dv.items():
-                        if sub_k in ("add_intake", "add_water", "add_pack_events") and isinstance(sub_v, list):
-                            prev[sub_k] = [*(prev.get(sub_k) or []), *sub_v]
-                        else:
-                            prev[sub_k] = sub_v
-                    merged_days[dk] = prev
-                else:
-                    merged_days[dk] = dict(dv)
-            out[k] = merged_days
-        else:
-            out[k] = v
-    return out
-
-
-def resolve_named_scenario_dict(
-    spec: FuelLogSpec,
-    scenario_name: str,
-    _seen: tuple[str, ...] = (),
-) -> dict[str, Any]:
-    """Resolve a named scenario in ``spec.scenarios``, expanding any ``extends:`` chain."""
-    key = scenario_name.strip()
-    if key not in spec.scenarios:
-        avail = ", ".join(sorted(spec.scenarios.keys())) or "<none>"
-        raise ValueError(f"Unknown scenario {key!r} in {spec.fuel_log_path}. Available scenarios: {avail}")
-    if key in _seen:
-        cycle = " -> ".join([*_seen, key])
-        raise ValueError(f"Circular scenario `extends:` chain detected: {cycle}")
-
-    raw = spec.scenarios[key]
-    parent_name = raw.get("extends")
-    if parent_name:
-        parent_resolved = resolve_named_scenario_dict(spec, str(parent_name), _seen=(*_seen, key))
-        return _merge_scenario_dicts(parent_resolved, raw)
-    return dict(raw)
-
-
-def _scale_intake_event(ev: IntakeEvent, factor: float) -> IntakeEvent:
-    """Return a copy of ``ev`` with quantity, mass, calories, and macros scaled by ``factor``."""
-    return replace(
-        ev,
-        qty=ev.qty * factor,
-        gross_g=ev.gross_g * factor,
-        net_g=ev.net_g * factor,
-        packaging_g=ev.packaging_g * factor,
-        kcal=ev.kcal * factor,
-        carbs_g=ev.carbs_g * factor,
-        fat_g=ev.fat_g * factor,
-        protein_g=ev.protein_g * factor,
-        sodium_mg=ev.sodium_mg * factor,
-        caffeine_mg=ev.caffeine_mg * factor,
-        water_mix_ml=ev.water_mix_ml * factor,
-        boils=ev.boils * factor,
-    )
-
-
-def apply_scenario_to_spec(
-    spec: FuelLogSpec,
-    cfg: CairnConfig,
-    scenario_dict: dict[str, Any] | None = None,
-    cli_overrides: dict[str, Any] | None = None,
-) -> tuple[FuelLogSpec, float | None]:
-    """Apply a named scenario dict and/or CLI overrides to ``spec`` non-destructively.
-
-    Returns ``(modified_spec, tef_fraction_override)``. Automatically recalculates
-    ``computed_initial_food_gross_lb`` whenever carried food inventory changes
-    unless an explicit numeric ``pack.initial_food_gross_lb`` is set.
-    """
-    sc = dict(scenario_dict or {})
-    cli = dict(cli_overrides or {})
-    local_tz = cfg.trip.tz
-    src_lbl = f"{spec.fuel_log_path} [scenario]"
-
-    # 1. Athlete overrides
-    ath = spec.athlete
-    ath_patch = dict(sc.get("athlete") or {}) if isinstance(sc.get("athlete"), dict) else {}
-    if cli.get("body_weight_lb") is not None:
-        ath_patch["body_weight_lb"] = float(cli["body_weight_lb"])
-    if ath_patch:
-        rmr_val = ath_patch["rmr_kcal_day"] if "rmr_kcal_day" in ath_patch else ath.rmr_kcal_day
-        ath = AthleteProfile(
-            body_weight_lb=float(ath_patch.get("body_weight_lb", ath.body_weight_lb)),
-            height_in=float(ath_patch.get("height_in", ath.height_in)),
-            age=int(ath_patch.get("age", ath.age)),
-            sex=str(ath_patch.get("sex", ath.sex)).strip().lower(),
-            rmr_kcal_day=float(rmr_val) if rmr_val is not None else None,
-        )
-
-    # 2. Pack overrides
-    pk = spec.pack
-    pk_patch = dict(sc.get("pack") or {}) if isinstance(sc.get("pack"), dict) else {}
-    if cli.get("base_weight_lb") is not None:
-        pk_patch["base_weight_lb"] = float(cli["base_weight_lb"])
-    if cli.get("food_container_lb") is not None:
-        pk_patch["food_container_lb"] = float(cli["food_container_lb"])
-    if cli.get("initial_water_l") is not None:
-        pk_patch["initial_water_l"] = float(cli["initial_water_l"])
-    uniform_terrain_factor: float | None = None
-    if cli.get("terrain_factor") is not None:
-        uniform_terrain_factor = max(0.5, float(cli["terrain_factor"]))
-        pk_patch["default_terrain_factor"] = uniform_terrain_factor
-    elif "terrain_factor" in sc and sc["terrain_factor"] is not None:
-        uniform_terrain_factor = max(0.5, float(sc["terrain_factor"]))
-        pk_patch["default_terrain_factor"] = uniform_terrain_factor
-
-    explicit_init_food_set = "initial_food_gross_lb" in pk_patch
-    explicit_init_food_val = (
-        float(pk_patch["initial_food_gross_lb"])
-        if (explicit_init_food_set and pk_patch["initial_food_gross_lb"] is not None)
-        else None
-    )
-
-    if pk_patch:
-        pk = replace(
-            pk,
-            base_weight_lb=max(0.0, float(pk_patch.get("base_weight_lb", pk.base_weight_lb))),
-            food_container_lb=max(0.0, float(pk_patch.get("food_container_lb", pk.food_container_lb))),
-            stove_fuel_start_g=max(0.0, float(pk_patch.get("stove_fuel_start_g", pk.stove_fuel_start_g))),
-            stove_fuel_g_per_boil=max(0.0, float(pk_patch.get("stove_fuel_g_per_boil", pk.stove_fuel_g_per_boil))),
-            initial_water_l=max(0.0, float(pk_patch.get("initial_water_l", pk.initial_water_l))),
-            max_water_capacity_l=max(0.5, float(pk_patch.get("max_water_capacity_l", pk.max_water_capacity_l))),
-            default_terrain_factor=max(0.5, float(pk_patch.get("default_terrain_factor", pk.default_terrain_factor))),
-            rest_pack_off=bool(pk_patch.get("rest_pack_off", pk.rest_pack_off)),
-            initial_food_gross_lb=explicit_init_food_val if explicit_init_food_set else pk.initial_food_gross_lb,
-            leftover_food_gross_lb=max(0.0, float(pk_patch.get("leftover_food_gross_lb", pk.leftover_food_gross_lb))),
-            drink_l_per_hr_trail=(
-                float(pk_patch["drink_l_per_hr_trail"])
-                if "drink_l_per_hr_trail" in pk_patch and pk_patch["drink_l_per_hr_trail"] is not None
-                else pk.drink_l_per_hr_trail
-            ),
-            drink_l_per_hr_camp=(
-                float(pk_patch["drink_l_per_hr_camp"])
-                if "drink_l_per_hr_camp" in pk_patch and pk_patch["drink_l_per_hr_camp"] is not None
-                else pk.drink_l_per_hr_camp
-            ),
-        )
-
-    # 3. Intake rules & pack-event drops
-    rules = dict(sc.get("intake_rules") or {}) if isinstance(sc.get("intake_rules"), dict) else {}
-    keep_items_raw = cli.get("keep_items") if cli.get("keep_items") else rules.get("keep_items")
-    drop_items_raw = list(rules.get("drop_items") or []) + list(cli.get("drop_items") or [])
-    keep_items = {str(x).strip() for x in (keep_items_raw or []) if str(x).strip()}
-    drop_items = {str(x).strip() for x in drop_items_raw if str(x).strip()}
-    keep_off_pack = bool(rules.get("keep_off_pack", True))
-    scale_qty = float(rules.get("scale_qty", 1.0) or 1.0)
-    if cli.get("intake_scale") is not None:
-        scale_qty *= float(cli["intake_scale"])
-
-    drop_pe_kinds = {
-        str(x).strip().lower()
-        for x in ([*(sc.get("drop_pack_events") or []), *(cli.get("drop_pack_events") or [])])
-        if str(x).strip()
-    }
-
-    # 4. Per-day overlays
-    days_patch = sc.get("days") if isinstance(sc.get("days"), dict) else {}
-    all_dates = sorted(set(spec.days.keys()) | {str(k).strip() for k in days_patch.keys()})
-    new_days: dict[str, DayFuelPlan] = {}
-    food_inventory_modified = bool(keep_items or drop_items or abs(scale_qty - 1.0) > 1e-9)
-
-    for date_str in all_dates:
-        base_day = spec.days.get(date_str)
-        dp = days_patch.get(date_str) if isinstance(days_patch.get(date_str), dict) else {}
-
-        day_tf = base_day.terrain_factor if base_day is not None else None
-        if "terrain_factor" in dp and dp["terrain_factor"] is not None:
-            day_tf = float(dp["terrain_factor"])
-        if uniform_terrain_factor is not None:
-            day_tf = uniform_terrain_factor
-
-        if "intake" in dp and isinstance(dp["intake"], list):
-            food_inventory_modified = True
-            intake_list = parse_intake_entries(dp["intake"], date_str, spec.catalog, local_tz, src_lbl)
-        else:
-            intake_list = []
-            for ev in (base_day.intake if base_day is not None else ()):
-                if not ev.carried:
-                    if keep_off_pack:
-                        intake_list.append(ev)
-                    continue
-                if keep_items and (ev.item_key not in keep_items):
-                    continue
-                if drop_items and (ev.item_key in drop_items):
-                    continue
-                if abs(scale_qty - 1.0) > 1e-9:
-                    intake_list.append(_scale_intake_event(ev, scale_qty))
-                else:
-                    intake_list.append(ev)
-
-        if isinstance(dp.get("add_intake"), list) and dp["add_intake"]:
-            food_inventory_modified = True
-            intake_list.extend(parse_intake_entries(dp["add_intake"], date_str, spec.catalog, local_tz, src_lbl))
-
-        if "water" in dp and isinstance(dp["water"], list):
-            water_list = parse_water_entries(dp["water"], date_str, local_tz)
-        else:
-            water_list = list(base_day.water if base_day is not None else ())
-        if isinstance(dp.get("add_water"), list) and dp["add_water"]:
-            water_list.extend(parse_water_entries(dp["add_water"], date_str, local_tz))
-
-        if "pack_events" in dp and isinstance(dp["pack_events"], list):
-            pe_list = parse_pack_event_entries(dp["pack_events"], date_str, local_tz)
-        else:
-            pe_list = [
-                pe
-                for pe in (base_day.pack_events if base_day is not None else ())
-                if ("all" not in drop_pe_kinds and pe.kind.lower() not in drop_pe_kinds)
-            ]
-        if isinstance(dp.get("add_pack_events"), list) and dp["add_pack_events"]:
-            pe_list.extend(parse_pack_event_entries(dp["add_pack_events"], date_str, local_tz))
-
-        new_days[date_str] = DayFuelPlan(
-            date_str=date_str,
-            terrain_factor=day_tf,
-            intake=tuple(intake_list),
-            water=tuple(water_list),
-            pack_events=tuple(pe_list),
-            notes=str(dp.get("notes") or (base_day.notes if base_day is not None else "")).strip(),
-        )
-
-    if explicit_init_food_val is not None:
-        computed_food_lb = max(0.0, explicit_init_food_val)
-    elif explicit_init_food_set or food_inventory_modified:
-        carried_g = sum(ev.gross_g for d in new_days.values() for ev in d.intake if ev.carried)
-        computed_food_lb = (carried_g / G_PER_LB) + pk.leftover_food_gross_lb
-    else:
-        computed_food_lb = spec.computed_initial_food_gross_lb
-
-    tef_override: float | None = None
-    if cli.get("tef_fraction") is not None:
-        tef_override = max(0.0, min(0.30, float(cli["tef_fraction"])))
-    elif "tef_fraction" in sc and sc["tef_fraction"] is not None:
-        tef_override = max(0.0, min(0.30, float(sc["tef_fraction"])))
-
-    new_spec = FuelLogSpec(
-        fuel_log_path=spec.fuel_log_path,
-        athlete_profile_path=spec.athlete_profile_path,
-        food_catalog_path=spec.food_catalog_path,
-        athlete=ath,
-        pack=pk,
-        catalog=spec.catalog,
-        days=new_days,
-        computed_initial_food_gross_lb=computed_food_lb,
-        scenarios=spec.scenarios,
-    )
-    return new_spec, tef_override
-
-
-def parse_sweep_spec(raw: str) -> tuple[str, list[float]]:
-    """Parse ``PARAM=v1,v2,v3`` or ``PARAM=start:stop:step`` into ``(canonical_param, values)``."""
-    s = (raw or "").strip()
-    if "=" not in s:
-        raise ValueError(
-            f"Invalid --sweep specification {raw!r}. Expected 'PARAM=v1,v2,v3' or 'PARAM=start:stop:step'."
-        )
-    raw_param, raw_vals = s.split("=", 1)
-    p_key = raw_param.strip().lower()
-    p_key = _SWEEP_PARAM_ALIASES.get(p_key, p_key)
-    if p_key not in SWEEP_PARAM_SPECS:
+def parse_sweep_spec(spec: str) -> tuple[str, list[float]]:
+    """Parse ``'param=v1,v2,v3'`` or ``'param=start:stop:step'`` into ``(canonical_param, values)``."""
+    if "=" not in spec:
+        raise ValueError(f"Invalid sweep specification {spec!r}; expected 'param=v1,v2,...' or 'param=start:stop:step'.")
+    raw_name, raw_vals = spec.split("=", 1)
+    key = SWEEP_PARAM_ALIASES.get(raw_name.strip().lower())
+    if key is None:
         valid = ", ".join(sorted(SWEEP_PARAM_SPECS.keys()))
-        raise ValueError(f"Unsupported --sweep parameter {raw_param!r}. Valid parameters: {valid}")
+        raise ValueError(f"Unknown sweep parameter {raw_name!r}. Supported parameters: {valid}.")
 
     val_str = raw_vals.strip()
     values: list[float] = []
-    if ":" in val_str and "," not in val_str:
-        parts = [x.strip() for x in val_str.split(":")]
-        if len(parts) != 3:
-            raise ValueError(f"Invalid range {val_str!r} in --sweep; expected 'start:stop:step'.")
-        start, stop, step = float(parts[0]), float(parts[1]), float(parts[2])
-        if step <= 0.0:
-            raise ValueError(f"Range step must be positive in --sweep {raw!r}.")
+    if ":" in val_str:
+        parts = [float(p.strip()) for p in val_str.split(":")]
+        if len(parts) != 3 or parts[2] <= 0.0 or parts[1] < parts[0]:
+            raise ValueError(f"Invalid sweep range {val_str!r}; expected 'start:stop:step' with step > 0.")
+        start, stop, step = parts
         cur = start
         guard = 0
-        while cur <= stop + 1e-9 and guard < 100:
-            values.append(round(cur, 6))
+        while cur <= stop + 1e-9 and guard < 200:
+            values.append(round(cur, 4))
             cur += step
             guard += 1
     else:
-        for tok in val_str.split(","):
-            tok_c = tok.strip()
-            if tok_c:
-                values.append(float(tok_c))
+        values = [round(float(tok.strip()), 4) for tok in val_str.split(",") if tok.strip()]
 
     if len(values) < 2:
-        raise ValueError(f"--sweep requires at least 2 numeric values; got {values!r}.")
-    return p_key, values
+        raise ValueError(f"Parameter sweep {spec!r} requires at least 2 distinct evaluation points.")
+    return key, values
 
 
-def run_energy_comparison(
+@dataclass(frozen=True)
+class ScenarioRunResult:
+    """Single evaluated baseline or counterfactual scenario result."""
+
+    key: str
+    label: str
+    report: TripEnergyReport
+    delta_tdee_kcal: float
+    delta_trail_active_kcal: float
+    delta_intake_kcal: float
+    delta_net_balance_kcal: float
+    delta_pack_start_lb: float
+
+
+@dataclass(frozen=True)
+class SweepPointResult:
+    """Single evaluated point along a 1-D parameter sensitivity sweep."""
+
+    param_value: float
+    tdee_kcal: float
+    trail_active_kcal: float
+    intake_kcal: float
+    net_balance_kcal: float
+    pack_start_lb: float
+    pack_max_lb: float
+
+
+@dataclass(frozen=True)
+class ParameterSweepReport:
+    """Complete 1-D parameter sensitivity curve and average slope metrics."""
+
+    param_key: str
+    param_label: str
+    unit: str
+    baseline_value: float
+    baseline_tdee_kcal: float
+    points: list[SweepPointResult]
+    avg_kcal_per_unit: float
+
+
+def _resolve_named_scenario_chain(
+    scenarios_map: dict[str, Any],
+    name: str,
+    seen: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Resolve ``extends:`` inheritance chain for ``name`` from root ancestor to leaf."""
+    visited = set(seen or set())
+    if name in visited:
+        raise ValueError(f"Circular scenario 'extends' inheritance detected at {name!r}.")
+    if name not in scenarios_map or not isinstance(scenarios_map[name], dict):
+        avail = ", ".join(sorted(scenarios_map.keys())) or "none"
+        raise KeyError(f"Unknown scenario {name!r}. Available scenarios in fuel_log.yml: {avail}.")
+    visited.add(name)
+    cur = scenarios_map[name]
+    parent = cur.get("extends")
+    if parent:
+        return _resolve_named_scenario_chain(scenarios_map, str(parent).strip(), visited) + [cur]
+    return [cur]
+
+
+def apply_scenario_overlay(base_fuel: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+    """Apply a single scenario patch dictionary onto a deep copy of ``base_fuel``."""
+    out = copy.deepcopy(base_fuel)
+
+    if isinstance(overlay.get("athlete"), dict):
+        out.setdefault("athlete", {})
+        for k, v in overlay["athlete"].items():
+            out["athlete"][k] = v
+
+    if isinstance(overlay.get("pack"), dict):
+        out.setdefault("pack", {})
+        for k, v in overlay["pack"].items():
+            if v is None:
+                out["pack"].pop(k, None)
+            else:
+                out["pack"][k] = v
+    if overlay.get("pack_weight_lb") is not None:
+        out.setdefault("pack", {})["base_weight_lb"] = float(overlay["pack_weight_lb"])
+    if overlay.get("pack_delta_lb") is not None:
+        cur_bw = float(out.get("pack", {}).get("base_weight_lb", 15.0))
+        out.setdefault("pack", {})["base_weight_lb"] = max(0.0, cur_bw + float(overlay["pack_delta_lb"]))
+    if overlay.get("water_carry_l") is not None:
+        out.setdefault("pack", {})["initial_water_l"] = float(overlay["water_carry_l"])
+    if overlay.get("terrain_factor") is not None:
+        out.setdefault("pack", {})["default_terrain_factor"] = float(overlay["terrain_factor"])
+    if overlay.get("body_weight_lb") is not None:
+        out.setdefault("athlete", {})["body_weight_lb"] = float(overlay["body_weight_lb"])
+    if overlay.get("intake_scale") is not None:
+        out.setdefault("intake_rules", {})["scale_qty"] = float(overlay["intake_scale"])
+
+    rules = overlay.get("intake_rules") if isinstance(overlay.get("intake_rules"), dict) else {}
+    keep_items = {str(x).strip() for x in (rules.get("keep_items") or []) if str(x).strip()}
+    drop_items = {str(x).strip() for x in (rules.get("drop_items") or []) if str(x).strip()}
+    keep_off_pack = bool(rules.get("keep_off_pack", True))
+    scale_qty = float(rules.get("scale_qty", 1.0))
+
+    drop_ev_kinds = {str(k).strip().lower() for k in (overlay.get("drop_pack_events") or []) if str(k).strip()}
+
+    raw_days = out.get("days") if isinstance(out.get("days"), dict) else {}
+    ov_days = overlay.get("days") if isinstance(overlay.get("days"), dict) else {}
+
+    for d_key, d_spec in raw_days.items():
+        if not isinstance(d_spec, dict):
+            continue
+        if keep_items or drop_items or abs(scale_qty - 1.0) > 1e-6:
+            filtered_in: list[dict[str, Any]] = []
+            for ent in d_spec.get("intake") or []:
+                if not isinstance(ent, dict):
+                    continue
+                it_name = str(ent.get("item") or "").strip()
+                is_carried = bool(ent.get("carried", str(ent.get("phase") or "trail") != "pre_hike"))
+                if not is_carried and keep_off_pack and not drop_items:
+                    filtered_in.append(ent)
+                    continue
+                if keep_items and it_name not in keep_items:
+                    if not is_carried and keep_off_pack:
+                        filtered_in.append(ent)
+                    continue
+                if drop_items and it_name in drop_items:
+                    continue
+                cloned = dict(ent)
+                if abs(scale_qty - 1.0) > 1e-6:
+                    cloned["qty"] = float(cloned.get("qty", 1.0)) * scale_qty
+                filtered_in.append(cloned)
+            d_spec["intake"] = filtered_in
+
+        if drop_ev_kinds and isinstance(d_spec.get("pack_events"), list):
+            d_spec["pack_events"] = [
+                pe for pe in d_spec["pack_events"]
+                if isinstance(pe, dict) and str(pe.get("kind") or "").strip().lower() not in drop_ev_kinds
+            ]
+
+        day_patch = ov_days.get(d_key)
+        if isinstance(day_patch, dict):
+            if "terrain_factor" in day_patch:
+                d_spec["terrain_factor"] = day_patch["terrain_factor"]
+            if isinstance(day_patch.get("replace_intake"), list):
+                d_spec["intake"] = copy.deepcopy(day_patch["replace_intake"])
+            if isinstance(day_patch.get("add_intake"), list):
+                d_spec.setdefault("intake", [])
+                d_spec["intake"].extend(copy.deepcopy(day_patch["add_intake"]))
+            if isinstance(day_patch.get("water"), list):
+                d_spec["water"] = copy.deepcopy(day_patch["water"])
+
+    return out
+
+
+def run_scenario_comparison(
     cfg: CairnConfig,
-    scenario_names: Sequence[str] | None = None,
-    cli_overrides: dict[str, Any] | None = None,
-    gpx_tracks: list[dict[str, Any]] | None = None,
-    bio_report: TripBiometricsReport | None = None,
+    *,
+    scenario_names: list[str] | None = None,
+    compare_all: bool = False,
+    adhoc_overlay: dict[str, Any] | None = None,
+    adhoc_label: str = "What-If Scenario",
     fuel_log_path: Path | None = None,
     include_tef: bool | None = None,
-) -> tuple[ScenarioResult, ...]:
-    """Evaluate baseline plus one or more named scenarios and/or an ad-hoc ``--what-if`` overlay."""
-    spec = load_fuel_log(cfg, fuel_log_path=fuel_log_path)
-    if spec is None:
-        raise FileNotFoundError(f"No fuel_log.yml found (checked {fuel_log_path or cfg.paths.fuel_log}).")
+) -> list[ScenarioRunResult]:
+    """Evaluate baseline plus named and/or ad-hoc counterfactual fueling scenarios."""
+    target_path = fuel_log_path or cfg.paths.fuel_log
+    if not target_path.is_file():
+        raise FileNotFoundError(f"Fuel log not found at {target_path}.")
 
-    if gpx_tracks is None:
-        gpx_tracks = load_gpx_dir_resolved(cfg.paths.gpx_dir, cfg)
-    if not gpx_tracks:
-        raise FileNotFoundError(f"No GPX tracks found in {cfg.paths.gpx_dir}.")
+    raw_base = load_yaml_file(target_path)
+    if not isinstance(raw_base, dict):
+        raise ValueError(f"Fuel log {target_path} must be a YAML mapping.")
 
-    if bio_report is None and cfg.biometrics.enabled:
-        bio_report = analyze_trip_biometrics(cfg, gpx_tracks=gpx_tracks)
+    tracks = load_gpx_dir_resolved(cfg.paths.gpx_dir, cfg)
+    bio = analyze_trip_biometrics(cfg, gpx_tracks=tracks)
 
+    base_model = load_fuel_log_model(cfg, fuel_log_override=raw_base, fuel_log_path=target_path)
+    if base_model is None:
+        raise ValueError(f"Could not build fuel model from {target_path}.")
     base_rep = analyze_trip_energy(
-        cfg,
-        gpx_tracks=gpx_tracks,
-        bio_report=bio_report,
-        include_tef=include_tef,
-        spec_override=spec,
+        cfg, gpx_tracks=tracks, bio_report=bio, fuel_model_override=base_model, include_tef=include_tef
     )
     if base_rep is None:
-        raise RuntimeError("Baseline energy analysis returned no data.")
+        raise ValueError("No GPX tracks available to evaluate energy scenarios.")
 
-    results: list[ScenarioResult] = [
-        ScenarioResult(key="baseline", label="Baseline (Actual)", is_baseline=True, report=base_rep)
+    results: list[ScenarioRunResult] = [
+        ScenarioRunResult(
+            key="baseline",
+            label="Baseline (Actual)",
+            report=base_rep,
+            delta_tdee_kcal=0.0,
+            delta_trail_active_kcal=0.0,
+            delta_intake_kcal=0.0,
+            delta_net_balance_kcal=0.0,
+            delta_pack_start_lb=0.0,
+        )
     ]
 
-    if scenario_names:
-        for name in scenario_names:
-            sc_dict = resolve_named_scenario_dict(spec, name)
-            mod_spec, tef_ov = apply_scenario_to_spec(spec, cfg, scenario_dict=sc_dict, cli_overrides=cli_overrides)
-            rep = analyze_trip_energy(
-                cfg,
-                gpx_tracks=gpx_tracks,
-                bio_report=bio_report,
-                include_tef=include_tef,
-                spec_override=mod_spec,
-                tef_fraction_override=tef_ov,
-            )
-            if rep is not None:
-                lbl = str(sc_dict.get("label") or name).strip()
-                results.append(ScenarioResult(key=name, label=lbl, is_baseline=False, report=rep))
-    elif cli_overrides:
-        mod_spec, tef_ov = apply_scenario_to_spec(spec, cfg, scenario_dict=None, cli_overrides=cli_overrides)
-        rep = analyze_trip_energy(
-            cfg,
-            gpx_tracks=gpx_tracks,
-            bio_report=bio_report,
-            include_tef=include_tef,
-            spec_override=mod_spec,
-            tef_fraction_override=tef_ov,
+    scenarios_map = raw_base.get("scenarios") if isinstance(raw_base.get("scenarios"), dict) else {}
+    names_to_run: list[str] = []
+    if compare_all:
+        names_to_run = list(scenarios_map.keys())
+    elif scenario_names:
+        names_to_run = list(scenario_names)
+
+    for s_name in names_to_run:
+        chain = _resolve_named_scenario_chain(scenarios_map, s_name)
+        mutated = copy.deepcopy(raw_base)
+        for link in chain:
+            mutated = apply_scenario_overlay(mutated, link)
+        if adhoc_overlay:
+            mutated = apply_scenario_overlay(mutated, adhoc_overlay)
+
+        lbl = str(chain[-1].get("label") or s_name)
+        s_model = load_fuel_log_model(cfg, fuel_log_override=mutated, fuel_log_path=target_path)
+        if s_model is None:
+            continue
+        s_rep = analyze_trip_energy(
+            cfg, gpx_tracks=tracks, bio_report=bio, fuel_model_override=s_model, include_tef=include_tef
         )
-        if rep is not None:
-            desc_bits = [f"{k}={v}" for k, v in cli_overrides.items() if v is not None]
-            lbl = "What-If (" + ", ".join(desc_bits[:3]) + (")" if len(desc_bits) <= 3 else ", ...)")
-            results.append(ScenarioResult(key="what_if", label=lbl, is_baseline=False, report=rep))
+        if s_rep is None:
+            continue
+        results.append(
+            ScenarioRunResult(
+                key=s_name,
+                label=lbl,
+                report=s_rep,
+                delta_tdee_kcal=round(s_rep.total_tdee_kcal - base_rep.total_tdee_kcal, 1),
+                delta_trail_active_kcal=round(s_rep.total_trail_active_kcal - base_rep.total_trail_active_kcal, 1),
+                delta_intake_kcal=round(s_rep.total_intake_kcal - base_rep.total_intake_kcal, 1),
+                delta_net_balance_kcal=round(s_rep.total_net_balance_kcal - base_rep.total_net_balance_kcal, 1),
+                delta_pack_start_lb=round(s_rep.pack_start_lb - base_rep.pack_start_lb, 2),
+            )
+        )
 
-    return tuple(results)
+    if adhoc_overlay and not names_to_run:
+        mutated = apply_scenario_overlay(raw_base, adhoc_overlay)
+        s_model = load_fuel_log_model(cfg, fuel_log_override=mutated, fuel_log_path=target_path)
+        if s_model is not None:
+            s_rep = analyze_trip_energy(
+                cfg, gpx_tracks=tracks, bio_report=bio, fuel_model_override=s_model, include_tef=include_tef
+            )
+            if s_rep is not None:
+                results.append(
+                    ScenarioRunResult(
+                        key="what_if",
+                        label=adhoc_label,
+                        report=s_rep,
+                        delta_tdee_kcal=round(s_rep.total_tdee_kcal - base_rep.total_tdee_kcal, 1),
+                        delta_trail_active_kcal=round(
+                            s_rep.total_trail_active_kcal - base_rep.total_trail_active_kcal, 1
+                        ),
+                        delta_intake_kcal=round(s_rep.total_intake_kcal - base_rep.total_intake_kcal, 1),
+                        delta_net_balance_kcal=round(
+                            s_rep.total_net_balance_kcal - base_rep.total_net_balance_kcal, 1
+                        ),
+                        delta_pack_start_lb=round(s_rep.pack_start_lb - base_rep.pack_start_lb, 2),
+                    )
+                )
+
+    return results
 
 
-def run_energy_sweep(
+def run_parameter_sweep(
     cfg: CairnConfig,
     sweep_spec: str,
-    base_scenario_name: str | None = None,
-    cli_overrides: dict[str, Any] | None = None,
-    gpx_tracks: list[dict[str, Any]] | None = None,
-    bio_report: TripBiometricsReport | None = None,
+    *,
     fuel_log_path: Path | None = None,
     include_tef: bool | None = None,
-) -> SweepResult:
-    """Evaluate a 1-D numeric parameter sensitivity sweep across the trip's GPX tracks."""
-    param_name, values = parse_sweep_spec(sweep_spec)
-    _pretty, unit = SWEEP_PARAM_SPECS[param_name]
+) -> ParameterSweepReport:
+    """Evaluate a 1-D parameter sensitivity curve across ``sweep_spec``."""
+    param_key, values = parse_sweep_spec(sweep_spec)
+    pretty_name, unit = SWEEP_PARAM_SPECS[param_key]
 
-    spec = load_fuel_log(cfg, fuel_log_path=fuel_log_path)
-    if spec is None:
-        raise FileNotFoundError(f"No fuel_log.yml found (checked {fuel_log_path or cfg.paths.fuel_log}).")
+    target_path = fuel_log_path or cfg.paths.fuel_log
+    if not target_path.is_file():
+        raise FileNotFoundError(f"Fuel log not found at {target_path}.")
+    raw_base = load_yaml_file(target_path)
+    if not isinstance(raw_base, dict):
+        raise ValueError(f"Fuel log {target_path} must be a YAML mapping.")
 
-    if gpx_tracks is None:
-        gpx_tracks = load_gpx_dir_resolved(cfg.paths.gpx_dir, cfg)
-    if not gpx_tracks:
-        raise FileNotFoundError(f"No GPX tracks found in {cfg.paths.gpx_dir}.")
+    tracks = load_gpx_dir_resolved(cfg.paths.gpx_dir, cfg)
+    bio = analyze_trip_biometrics(cfg, gpx_tracks=tracks)
 
-    if bio_report is None and cfg.biometrics.enabled:
-        bio_report = analyze_trip_biometrics(cfg, gpx_tracks=gpx_tracks)
-
-    sc_dict: dict[str, Any] | None = None
-    sc_label = "Baseline"
-    if base_scenario_name:
-        sc_dict = resolve_named_scenario_dict(spec, base_scenario_name)
-        sc_label = str(sc_dict.get("label") or base_scenario_name).strip()
-
-    anchor_spec, anchor_tef = apply_scenario_to_spec(spec, cfg, scenario_dict=sc_dict, cli_overrides=cli_overrides)
-    anchor_rep = analyze_trip_energy(
-        cfg,
-        gpx_tracks=gpx_tracks,
-        bio_report=bio_report,
-        include_tef=include_tef,
-        spec_override=anchor_spec,
-        tef_fraction_override=anchor_tef,
+    base_model = load_fuel_log_model(cfg, fuel_log_override=raw_base, fuel_log_path=target_path)
+    if base_model is None:
+        raise ValueError("Unable to load baseline fuel model.")
+    base_rep = analyze_trip_energy(
+        cfg, gpx_tracks=tracks, bio_report=bio, fuel_model_override=base_model, include_tef=include_tef
     )
+    if base_rep is None:
+        raise ValueError("No GPX tracks found for parameter sweep.")
 
-    eff_eta = anchor_spec.pack.default_terrain_factor
-    if anchor_rep is not None and anchor_rep.days:
-        tot_mov = sum(d.moving_min for d in anchor_rep.days)
-        if tot_mov > 0.0:
-            eff_eta = round(sum(d.terrain_factor * d.moving_min for d in anchor_rep.days) / tot_mov, 3)
+    if param_key == "base_weight_lb":
+        base_val = base_model.base_weight_lb
+    elif param_key == "body_weight_lb":
+        base_val = base_model.athlete.body_weight_lb
+    elif param_key == "terrain_factor":
+        base_val = base_model.default_terrain_factor
+    elif param_key == "initial_water_l":
+        base_val = base_model.initial_water_l
+    else:
+        base_val = base_model.food_container_lb
 
-    baseline_val_map: dict[str, float | None] = {
-        "base_weight_lb": anchor_spec.pack.base_weight_lb,
-        "food_container_lb": anchor_spec.pack.food_container_lb,
-        "body_weight_lb": anchor_spec.athlete.body_weight_lb,
-        "terrain_factor": eff_eta,
-        "initial_water_l": anchor_spec.pack.initial_water_l,
-        "intake_scale": 1.0,
-        "tef_fraction": anchor_tef if anchor_tef is not None else (cfg.energy.tef_fraction if cfg.energy.include_tef else 0.0),
-    }
-
-    points: list[SweepPoint] = []
+    points: list[SweepPointResult] = []
     for val in values:
-        ov = dict(cli_overrides or {})
-        ov[param_name] = val
-        mod_spec, tef_ov = apply_scenario_to_spec(spec, cfg, scenario_dict=sc_dict, cli_overrides=ov)
-        rep = analyze_trip_energy(
-            cfg,
-            gpx_tracks=gpx_tracks,
-            bio_report=bio_report,
-            include_tef=include_tef,
-            spec_override=mod_spec,
-            tef_fraction_override=tef_ov,
+        mutated = copy.deepcopy(raw_base)
+        if param_key == "body_weight_lb":
+            mutated.setdefault("athlete", {})["body_weight_lb"] = val
+        elif param_key == "terrain_factor":
+            mutated.setdefault("pack", {})["default_terrain_factor"] = val
+            for d_spec in (mutated.get("days") or {}).values():
+                if isinstance(d_spec, dict):
+                    d_spec["terrain_factor"] = val
+        else:
+            mutated.setdefault("pack", {})[param_key] = val
+
+        m_i = load_fuel_log_model(cfg, fuel_log_override=mutated, fuel_log_path=target_path)
+        if m_i is None:
+            continue
+        rep_i = analyze_trip_energy(
+            cfg, gpx_tracks=tracks, bio_report=bio, fuel_model_override=m_i, include_tef=include_tef
         )
-        if rep is not None:
-            points.append(SweepPoint(param_name=param_name, param_value=val, report=rep))
-
-    return SweepResult(
-        param_name=param_name,
-        param_unit=unit,
-        baseline_value=baseline_val_map.get(param_name),
-        points=tuple(points),
-        scenario_label=sc_label,
-    )
-
-
-def _worst_day_label(report: TripEnergyReport) -> str:
-    """Return a compact label identifying the lowest single-day caloric balance."""
-    if not report.days:
-        return "—"
-    worst = min(report.days, key=lambda d: d.net_balance_kcal)
-    return f"D{worst.day_num:02d} ({worst.net_balance_kcal:+,.0f})"
-
-
-def format_scenario_comparison_markdown(results: Sequence[ScenarioResult]) -> str:
-    """Render a side-by-side multi-scenario comparison Markdown report."""
-    if not results:
-        return "# Energy Scenario Comparison\n\nNo scenarios evaluated.\n"
-
-    base = results[0].report
-    lines = [
-        "# Trip Energy Scenario Comparison",
-        "",
-        f"- **Fuel Log:** `{base.spec.fuel_log_path}` | **Days:** {len(base.days)} | **Timezone:** {base.tz_label}",
-        "",
-        "## Trip-Wide Summary",
-        "",
-        "| Scenario | Start Pack | Peak Pack | Exit Pack | Trail LCDA | TEF | Total TDEE | Δ TDEE | Intake | Trip Net | Δ Net | Worst Day |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
-    ]
-    for sr in results:
-        r = sr.report
-        dtdee = r.total_tdee_kcal - base.total_tdee_kcal
-        dnet = r.total_net_balance_kcal - base.total_net_balance_kcal
-        dtdee_s = "—" if sr.is_baseline else f"{dtdee:+,.0f}"
-        dnet_s = "—" if sr.is_baseline else f"{dnet:+,.0f}"
-        trail_tot = sum(d.trail_moving_kcal + d.trail_rest_kcal for d in r.days)
-        lines.append(
-            f"| **{sr.label}** | {r.pack_start_lb:.1f} lb | {r.pack_peak_lb:.1f} lb | {r.pack_end_lb:.1f} lb | "
-            f"{trail_tot:,.0f} | {r.total_tef_kcal:,.0f} | {r.total_tdee_kcal:,.0f} | {dtdee_s} | "
-            f"{r.total_intake_kcal:,.0f} | {r.total_net_balance_kcal:+,.0f} | {dnet_s} | {_worst_day_label(r)} |"
-        )
-
-    lines.extend(["", "## Per-Day Net Caloric Balance (kcal)", ""])
-    hdr = "| Day | Date | " + " | ".join(sr.label for sr in results) + " |"
-    sep = "| ---: | :--- | " + " | ".join("---:" for _ in results) + " |"
-    lines.extend([hdr, sep])
-    for idx, bd in enumerate(base.days):
-        vals = [f"{sr.report.days[idx].net_balance_kcal:+,.0f}" for sr in results]
-        lines.append(f"| {bd.day_num:02d} | {bd.date_str} | " + " | ".join(vals) + " |")
-
-    lines.extend(["", "## Per-Day Starting Pack Weight (lb)", ""])
-    lines.extend([hdr, sep])
-    for idx, bd in enumerate(base.days):
-        vals = [f"{sr.report.days[idx].pack_start_lb:.1f} lb" for sr in results]
-        lines.append(f"| {bd.day_num:02d} | {bd.date_str} | " + " | ".join(vals) + " |")
-
-    return "\n".join(lines) + "\n"
-
-
-def format_sweep_markdown(sweep: SweepResult) -> str:
-    """Render a 1-D numeric sensitivity sweep Markdown table with linear slope diagnostics."""
-    pretty, unit = SWEEP_PARAM_SPECS.get(sweep.param_name, (sweep.param_name, sweep.param_unit))
-    unit_s = f" {unit}" if unit else ""
-    col_hdr = f"`{sweep.param_name}` ({unit})" if unit else f"`{sweep.param_name}`"
-    lines = [
-        f"# Trip Energy Sensitivity Sweep: {pretty}",
-        "",
-        f"- **Parameter:** `{sweep.param_name}`" + (f" ({unit})" if unit else "") + f" | **Anchor Scenario:** {sweep.scenario_label}",
-    ]
-    if sweep.baseline_value is not None:
-        lines.append(f"- **Baseline Value:** {sweep.baseline_value:g}{unit_s}")
-
-    if len(sweep.points) >= 2:
-        p0, p1 = sweep.points[0], sweep.points[-1]
-        dx = p1.param_value - p0.param_value
-        if abs(dx) > 1e-9:
-            slope_tdee = (p1.report.total_tdee_kcal - p0.report.total_tdee_kcal) / dx
-            slope_trail = (p1.report.total_trail_active_kcal - p0.report.total_trail_active_kcal) / dx
-            per_s = f"+1 {unit}" if unit else "+1.0"
-            lines.append(
-                f"- **Average Sensitivity:** **{slope_tdee:+,.1f} kcal TDEE** "
-                f"(**{slope_trail:+,.1f} kcal trail active**) per {per_s} of `{sweep.param_name}`"
+        if rep_i is None:
+            continue
+        points.append(
+            SweepPointResult(
+                param_value=val,
+                tdee_kcal=rep_i.total_tdee_kcal,
+                trail_active_kcal=rep_i.total_trail_active_kcal,
+                intake_kcal=rep_i.total_intake_kcal,
+                net_balance_kcal=rep_i.total_net_balance_kcal,
+                pack_start_lb=rep_i.pack_start_lb,
+                pack_max_lb=rep_i.pack_max_lb,
             )
-
-    lines.extend([
-        "",
-        f"| {col_hdr} | Start Pack | Exit Pack | Trail Active | Trail LCDA | TEF | Total TDEE | Intake | Trip Net | Worst Day |",
-        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
-    ])
-    for pt in sweep.points:
-        r = pt.report
-        trail_tot = sum(d.trail_moving_kcal + d.trail_rest_kcal for d in r.days)
-        lines.append(
-            f"| {pt.param_value:g} | {r.pack_start_lb:.1f} lb | {r.pack_end_lb:.1f} lb | "
-            f"{r.total_trail_active_kcal:,.0f} | {trail_tot:,.0f} | {r.total_tef_kcal:,.0f} | "
-            f"{r.total_tdee_kcal:,.0f} | {r.total_intake_kcal:,.0f} | {r.total_net_balance_kcal:+,.0f} | "
-            f"{_worst_day_label(r)} |"
         )
-    return "\n".join(lines) + "\n"
+
+    span_x = points[-1].param_value - points[0].param_value
+    slope = ((points[-1].tdee_kcal - points[0].tdee_kcal) / span_x) if abs(span_x) > 1e-9 else 0.0
+    return ParameterSweepReport(
+        param_key=param_key,
+        param_label=pretty_name,
+        unit=unit,
+        baseline_value=base_val,
+        baseline_tdee_kcal=base_rep.total_tdee_kcal,
+        points=points,
+        avg_kcal_per_unit=round(slope, 2),
+    )

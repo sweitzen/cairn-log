@@ -1,0 +1,39 @@
+# shared/food_catalog.yml — Reusable ration catalog referenced by trips/<slug>/fuel_log.yml (gitignored)
+# `gross_g - net_g` is retained as carried packaging trash until a `trash_drop` event;
+# `water_mix_ml` deducts reconstitution/mix water from carried pack water at consumption time.
+items:
+  trail_meal_pouch:
+    label: "Freeze-Dried Trail Meal Pouch"
+    gross_g: 163.0
+    net_g: 145.0
+    kcal: 650
+    carbs_g: 82.0
+    fat_g: 22.0
+    protein_g: 28.0
+    sodium_mg: 580.0
+    caffeine_mg: 0.0
+    water_mix_ml: 350.0
+
+  energy_bar:
+    label: "Oat & Nut Energy Bar"
+    gross_g: 71.0
+    net_g: 68.0
+    kcal: 260
+    carbs_g: 42.0
+    fat_g: 8.0
+    protein_g: 10.0
+    sodium_mg: 190.0
+    caffeine_mg: 0.0
+    water_mix_ml: 0.0
+
+  electrolyte_mix:
+    label: "Electrolyte Carb Drink Mix"
+    gross_g: 34.0
+    net_g: 32.0
+    kcal: 120
+    carbs_g: 30.0
+    fat_g: 0.0
+    protein_g: 0.0
+    sodium_mg: 380.0
+    caffeine_mg: 35.0
+    water_mix_ml: 500.0

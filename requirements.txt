@@ -3,28 +3,29 @@
 # Optional CLI: pip install -e .  (enables `cairn <cmd>` in addition to `python cairn.py <cmd>`)
 
 # --- Core configuration, GPX parsing & image/EXIF handling ---
-PyYAML>=6.0                # Parses config.yml, trip.yml, sources.yml, and Markdown frontmatter
+PyYAML>=6.0                # Parses config.yml, shared/user.yml, trip.yml, sources.yml, and Markdown frontmatter
 gpxpy>=1.6.0               # Parses GPX tracks/waypoints and exports annotated GPX 1.1
 Pillow>=10.0.0             # Reads EXIF metadata, renders contact sheets & stitches map tiles
 pillow-heif>=0.16.0        # Optional: enables reading .heic / .heif phone photos
 tzdata>=2024.1             # Optional (Windows): enables DST-observing IANA timezones (e.g., America/Denver)
 
-# --- Annotated topo map cards, 3DEP vector contours & elevation profiles ---
-# Optional if you only run `maps --gpx-only`
+# --- Annotated topo map cards, 3DEP vector contours & telemetry charts ---
+# Optional if you only run `cairn maps --gpx-only` or omit `--chart`
 matplotlib>=3.8.0
 numpy>=1.24.0
 
-# --- Excel workbook generation (`excel` command) ---
+# --- Excel workbook generation (`cairn excel`) ---
 openpyxl>=3.1.0
 
-# --- Google Drive upload & Google Sheets conversion (`excel` without `--local-only`) ---
+# --- Google Drive upload & Google Sheets conversion (`cairn excel --upload`) ---
 google-api-python-client>=2.100.0
 google-auth-httplib2>=0.2.0
 google-auth-oauthlib>=1.2.0
 
-# --- Media metadata tagging (`tag` command) ---
-# Requires the standalone ExifTool binary (https://exiftool.org/) on PATH,
-# in C:\Tools\ExifTool\, or configured via paths.exiftool_path in config.yml.
+# --- Media metadata tagging (`cairn tag`) ---
+# Requires the standalone ExifTool binary (https://exiftool.org/) on PATH
+# (macOS: `brew install exiftool`, Linux: `apt install libimage-exiftool-perl`,
+# Optional system binary for `cairn tag`: ExifTool (https://exiftool.org, brew install exiftool, or apt install libimage-exiftool-perl)
 
-# --- Optional Garmin Fenix .FIT binary adapter (`cairn biometrics --ingest`) ---
+# --- Optional Garmin .FIT binary adapter (`cairn ingest`) ---
 # garmin-fit-sdk>=21.141.0   # Optional pure-Python SDK; only needed for binary .fit files

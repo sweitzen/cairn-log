@@ -1,1105 +1,669 @@
 """
-cairn-log :: Unified SQLite Telemetry Database (`shared/telemetry.sqlite`)
-==========================================================================
+cairn-log :: Unified SQLite Telemetry Store (`telemetry_db.py`)
+===============================================================
 
-Pure standard-library SQLite persistence layer shared by weather/microclimate
-telemetry (``weather_samples``) and Fenix-9-shaped biometrics tables
-(``bio_steps``, ``bio_samples``, ``bio_sleep``, ``bio_activities``,
-``bio_activity_records``, ``bio_daily``), alongside a ``devices`` registry
-and SHA-256 ``ingest_log`` for idempotent imports.
+Manages ``shared/telemetry.sqlite`` (``SCHEMA_VERSION = 1``) storing UTC-epoch
+millisecond weather sensor observations, step intervals, scalar biometrics
+samples, sleep stages, recorded activity sessions, per-second activity streams,
+and daily readiness summaries across 9 tables and 4 ISO-8601 inspection views.
 
-All timestamps are stored as ``INTEGER`` Unix epoch milliseconds in UTC.
+Read-only queries (``create=False``) never create an empty database file on disk.
 """
 
 from __future__ import annotations
 
-import hashlib
-import sqlite3
-from dataclasses import dataclass
-from datetime import datetime, timezone, tzinfo
 from pathlib import Path
-from typing import Sequence
+import sqlite3
+from typing import Iterable
+
+from cairn_log.domain.telemetry_models import (
+    BioActivityRecordRow,
+    BioActivityRow,
+    BioDailyRow,
+    BioSampleRow,
+    BioSleepRow,
+    BioStepRow,
+    DeviceRecord,
+    IngestLogRecord,
+    TelemetryDbStats,
+    WeatherRow,
+    compute_file_sha256,
+    dt_to_utc_ms,
+    iso_to_utc_ms,
+    utc_ms_to_dt,
+    utc_ms_to_iso,
+)
 
 SCHEMA_VERSION = 1
-VALID_JOURNAL_MODES = frozenset({"WAL", "DELETE"})
+SUPPORTS_STRICT = sqlite3.sqlite_version_info >= (3, 37, 0)
 
 
-# =============================================================================
-# Timestamp & Hashing Helpers
-# =============================================================================
-
-def dt_to_utc_ms(dt: datetime) -> int:
-    """Convert an aware ``datetime`` to integer Unix epoch milliseconds (UTC)."""
-    if dt.tzinfo is None:
-        raise ValueError("dt_to_utc_ms requires a timezone-aware datetime.")
-    utc_dt = dt.astimezone(timezone.utc)
-    return int(round(utc_dt.timestamp() * 1000.0))
-
-
-def utc_ms_to_dt(ts_ms: int, tz: tzinfo = timezone.utc) -> datetime:
-    """Convert integer Unix epoch milliseconds (UTC) to an aware ``datetime`` in ``tz``."""
-    return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).astimezone(tz)
-
-
-def utc_ms_to_iso(ts_ms: int, omit_zero_ms: bool = False) -> str:
-    """Format integer Unix epoch milliseconds (UTC) as ISO-8601 UTC."""
-    sec, rem_ms = divmod(int(ts_ms), 1000)
-    stamp = datetime.fromtimestamp(sec, tz=timezone.utc)
-    if omit_zero_ms and rem_ms == 0:
-        return f"{stamp.strftime('%Y-%m-%dT%H:%M:%S')}Z"
-    return f"{stamp.strftime('%Y-%m-%dT%H:%M:%S')}.{rem_ms:03d}Z"
-
-
-def compute_file_sha256(path: Path) -> str:
-    """Compute the lowercase hex SHA-256 digest of ``path`` in streaming 1 MiB chunks."""
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        while True:
-            chunk = fh.read(1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-# =============================================================================
-# Canonical Row & Summary Dataclasses
-# =============================================================================
-
-@dataclass(frozen=True)
-class DeviceRecord:
-    """Metadata row in the ``devices`` registry table."""
-
-    device_id: str
-    display_name: str
-    domain: str  # 'weather' | 'biometrics' | 'gps'
-    vendor: str
-    model: str | None = None
-    notes: str | None = None
-
-
-@dataclass(frozen=True)
-class IngestLogRecord:
-    """Metadata row in ``ingest_log`` recording one imported source file."""
-
-    file_sha256: str
-    filename: str
-    adapter: str
-    ingested_ts_ms: int
-    row_count: int
-    min_ts_ms: int | None = None
-    max_ts_ms: int | None = None
-
-
-@dataclass(frozen=True)
-class WeatherRow:
-    """One UTC thermo-hygrometer sample in the tall ``weather_samples`` table."""
-
-    ts_ms: int
-    device_id: str
-    temp_f: float
-    rh_pct: float
-
-
-@dataclass(frozen=True)
-class BioStepRow:
-    """One variable-length step interval in ``bio_steps`` (UTC epoch ms, no distance_m)."""
-
-    start_ms: int
-    end_ms: int
-    source: str
-    steps: int
-
-
-@dataclass(frozen=True)
-class BioSampleRow:
-    """One point-in-time biometric observation in the tall ``bio_samples`` table."""
-
-    metric: str
-    ts_ms: int
-    source: str
-    value: float
-    quality: int | None = None
-
-
-@dataclass(frozen=True)
-class BioSleepRow:
-    """One sleep stage interval in ``bio_sleep`` (UTC epoch ms)."""
-
-    start_ms: int
-    end_ms: int
-    source: str
-    stage: str  # 'awake' | 'light' | 'deep' | 'rem' | 'nap' | 'unknown'
-
-
-@dataclass(frozen=True)
-class BioActivityRow:
-    """One recorded workout/hike session header in ``bio_activities``."""
-
-    activity_id: str
-    source: str
-    start_ms: int
-    end_ms: int
-    sport: str
-    sub_sport: str | None = None
-    pack_weight_kg: float | None = None
-    active_kcal: int | None = None
-    avg_hr_bpm: float | None = None
-    max_hr_bpm: int | None = None
-    avg_cadence_spm: float | None = None
-    ascent_m: float | None = None
-    descent_m: float | None = None
-    gpx_exported: str | None = None
-
-
-@dataclass(frozen=True)
-class BioActivityRecordRow:
-    """One 1 Hz physiological trail sample in ``bio_activity_records``."""
-
-    activity_id: str
-    ts_ms: int
-    hr_bpm: int | None = None
-    cadence_spm: float | None = None
-    baro_ele_m: float | None = None
-    temp_c: float | None = None
-    stamina_pct: int | None = None
-    power_w: int | None = None
-
-
-@dataclass(frozen=True)
-class BioDailyRow:
-    """One daily/nightly wellness rollup in ``bio_daily``."""
-
-    date_local: str
-    source: str
-    resting_hr: int | None = None
-    hrv_avg_ms: float | None = None
-    sleep_score: int | None = None
-    bb_min: int | None = None
-    bb_max: int | None = None
-    readiness: int | None = None
-    vo2_max: float | None = None
-    active_kcal: int | None = None
-    bmr_kcal: int | None = None
-
-
-@dataclass(frozen=True)
-class TelemetryDbStats:
-    """Lightweight read-only inventory snapshot of ``shared/telemetry.sqlite``."""
-
-    path: Path
-    exists: bool
-    size_bytes: int = 0
-    schema_version: int = 0
-    journal_mode: str = ""
-    weather_device_count: int = 0
-    weather_row_count: int = 0
-    weather_min_ms: int | None = None
-    weather_max_ms: int | None = None
-    bio_source_count: int = 0
-    bio_step_rows: int = 0
-    bio_sample_rows: int = 0
-    bio_sleep_rows: int = 0
-    bio_activity_rows: int = 0
-    bio_daily_rows: int = 0
-    ingest_count: int = 0
-
-
-# =============================================================================
-# Schema DDL (Version 1)
-# =============================================================================
-
-def _build_schema_v1_ddl(use_strict: bool = True) -> str:
-    """Return Schema v1 DDL statements, optionally omitting ``STRICT`` for SQLite < 3.37."""
-    strict_only = " STRICT" if use_strict else ""
-    strict_wor = " STRICT, WITHOUT ROWID" if use_strict else " WITHOUT ROWID"
-
+def _build_schema_sql() -> str:
+    """Return DDL for all 9 Schema v1 tables and 4 human-readable ISO-8601 UTC views."""
+    strict_kw = " STRICT" if SUPPORTS_STRICT else ""
     return f"""
-CREATE TABLE IF NOT EXISTS devices (
-    device_id    TEXT PRIMARY KEY,
-    display_name TEXT NOT NULL,
-    domain       TEXT NOT NULL CHECK (domain IN ('weather', 'biometrics', 'gps')),
-    vendor       TEXT NOT NULL,
-    model        TEXT,
-    notes        TEXT
-){strict_only};
+    CREATE TABLE IF NOT EXISTS devices (
+        device_id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        domain TEXT NOT NULL,
+        vendor TEXT,
+        model TEXT,
+        meta_json TEXT
+    ){strict_kw};
 
-CREATE TABLE IF NOT EXISTS ingest_log (
-    file_sha256     TEXT PRIMARY KEY,
-    filename        TEXT NOT NULL,
-    adapter         TEXT NOT NULL,
-    ingested_ts_ms  INTEGER NOT NULL,
-    row_count       INTEGER NOT NULL,
-    min_ts_ms       INTEGER,
-    max_ts_ms       INTEGER
-){strict_only};
+    CREATE TABLE IF NOT EXISTS ingest_log (
+        file_sha256 TEXT PRIMARY KEY,
+        source_path TEXT NOT NULL,
+        adapter TEXT NOT NULL,
+        ingested_at_utc TEXT NOT NULL,
+        row_count INTEGER NOT NULL,
+        min_ts_ms INTEGER,
+        max_ts_ms INTEGER
+    ){strict_kw};
 
-CREATE TABLE IF NOT EXISTS weather_samples (
-    ts_ms      INTEGER NOT NULL,
-    device_id  TEXT NOT NULL REFERENCES devices(device_id),
-    temp_f     REAL NOT NULL,
-    rh_pct     REAL NOT NULL CHECK (rh_pct >= 0.0 AND rh_pct <= 100.0),
-    PRIMARY KEY (ts_ms, device_id)
-){strict_wor};
+    CREATE TABLE IF NOT EXISTS weather_samples (
+        device_id TEXT NOT NULL,
+        ts_ms INTEGER NOT NULL,
+        temp_f REAL NOT NULL,
+        rh_pct REAL NOT NULL,
+        PRIMARY KEY (device_id, ts_ms)
+    ){strict_kw};
+    CREATE INDEX IF NOT EXISTS idx_weather_ts ON weather_samples (ts_ms);
 
-CREATE INDEX IF NOT EXISTS idx_weather_device_ts
-    ON weather_samples (device_id, ts_ms);
+    CREATE TABLE IF NOT EXISTS bio_steps (
+        start_ms INTEGER NOT NULL,
+        end_ms INTEGER NOT NULL,
+        source TEXT NOT NULL,
+        steps INTEGER NOT NULL,
+        PRIMARY KEY (start_ms, end_ms, source)
+    ){strict_kw};
+    CREATE INDEX IF NOT EXISTS idx_bio_steps_end ON bio_steps (end_ms);
 
-CREATE TABLE IF NOT EXISTS bio_steps (
-    start_ms   INTEGER NOT NULL,
-    end_ms     INTEGER NOT NULL CHECK (end_ms >= start_ms),
-    source     TEXT NOT NULL REFERENCES devices(device_id),
-    steps      INTEGER NOT NULL CHECK (steps >= 0),
-    PRIMARY KEY (start_ms, end_ms, source)
-){strict_wor};
+    CREATE TABLE IF NOT EXISTS bio_samples (
+        ts_ms INTEGER NOT NULL,
+        source TEXT NOT NULL,
+        metric TEXT NOT NULL,
+        value REAL NOT NULL,
+        PRIMARY KEY (ts_ms, source, metric)
+    ){strict_kw};
+    CREATE INDEX IF NOT EXISTS idx_bio_samples_metric_ts ON bio_samples (metric, ts_ms);
 
-CREATE INDEX IF NOT EXISTS idx_bio_steps_end
-    ON bio_steps (end_ms, start_ms);
+    CREATE TABLE IF NOT EXISTS bio_sleep (
+        start_ms INTEGER NOT NULL,
+        end_ms INTEGER NOT NULL,
+        source TEXT NOT NULL,
+        stage TEXT NOT NULL,
+        PRIMARY KEY (start_ms, source)
+    ){strict_kw};
+    CREATE INDEX IF NOT EXISTS idx_bio_sleep_end ON bio_sleep (end_ms);
 
-CREATE INDEX IF NOT EXISTS idx_bio_steps_source_start
-    ON bio_steps (source, start_ms);
+    CREATE TABLE IF NOT EXISTS bio_activities (
+        activity_id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        start_ms INTEGER NOT NULL,
+        end_ms INTEGER NOT NULL,
+        sport TEXT,
+        sub_sport TEXT,
+        pack_weight_kg REAL,
+        distance_m REAL,
+        ascent_m REAL,
+        descent_m REAL,
+        active_kcal INTEGER,
+        avg_hr INTEGER,
+        max_hr INTEGER,
+        avg_cadence_spm REAL,
+        avg_power_w REAL,
+        aerobic_te REAL,
+        anaerobic_te REAL,
+        training_load REAL,
+        gpx_exported TEXT
+    ){strict_kw};
+    CREATE INDEX IF NOT EXISTS idx_bio_activities_start ON bio_activities (start_ms);
 
-CREATE TABLE IF NOT EXISTS bio_samples (
-    metric     TEXT NOT NULL,
-    ts_ms      INTEGER NOT NULL,
-    source     TEXT NOT NULL REFERENCES devices(device_id),
-    value      REAL NOT NULL,
-    quality    INTEGER,
-    PRIMARY KEY (metric, ts_ms, source)
-){strict_wor};
+    CREATE TABLE IF NOT EXISTS bio_activity_records (
+        activity_id TEXT NOT NULL,
+        ts_ms INTEGER NOT NULL,
+        lat REAL,
+        lon REAL,
+        ele_m REAL,
+        hr_bpm INTEGER,
+        cadence_spm REAL,
+        speed_mps REAL,
+        power_w REAL,
+        grade_pct REAL,
+        temp_c REAL,
+        stamina_pct REAL,
+        PRIMARY KEY (activity_id, ts_ms),
+        FOREIGN KEY (activity_id) REFERENCES bio_activities(activity_id) ON DELETE CASCADE
+    ){strict_kw};
 
-CREATE INDEX IF NOT EXISTS idx_bio_samples_ts
-    ON bio_samples (ts_ms, metric);
+    CREATE TABLE IF NOT EXISTS bio_daily (
+        date_local TEXT NOT NULL,
+        source TEXT NOT NULL,
+        resting_hr INTEGER,
+        hrv_avg_ms REAL,
+        hrv_status TEXT,
+        sleep_score INTEGER,
+        bb_min INTEGER,
+        bb_max INTEGER,
+        stress_avg INTEGER,
+        training_readiness INTEGER,
+        vo2_max REAL,
+        active_kcal INTEGER,
+        bmr_kcal INTEGER,
+        PRIMARY KEY (date_local, source)
+    ){strict_kw};
 
-CREATE TABLE IF NOT EXISTS bio_sleep (
-    start_ms   INTEGER NOT NULL,
-    end_ms     INTEGER NOT NULL CHECK (end_ms > start_ms),
-    source     TEXT NOT NULL REFERENCES devices(device_id),
-    stage      TEXT NOT NULL CHECK (stage IN ('awake', 'light', 'deep', 'rem', 'nap', 'unknown')),
-    PRIMARY KEY (start_ms, end_ms, source)
-){strict_wor};
+    CREATE VIEW IF NOT EXISTS v_weather_samples AS
+    SELECT
+        strftime('%Y-%m-%dT%H:%M:%SZ', ts_ms / 1000, 'unixepoch') AS ts_utc,
+        ts_ms,
+        device_id,
+        temp_f,
+        rh_pct
+    FROM weather_samples;
 
-CREATE INDEX IF NOT EXISTS idx_bio_sleep_end
-    ON bio_sleep (end_ms, start_ms);
+    CREATE VIEW IF NOT EXISTS v_bio_steps AS
+    SELECT
+        strftime('%Y-%m-%dT%H:%M:%SZ', start_ms / 1000, 'unixepoch') AS start_utc,
+        strftime('%Y-%m-%dT%H:%M:%SZ', end_ms / 1000, 'unixepoch') AS end_utc,
+        start_ms,
+        end_ms,
+        source,
+        steps
+    FROM bio_steps;
 
-CREATE TABLE IF NOT EXISTS bio_activities (
-    activity_id     TEXT PRIMARY KEY,
-    source          TEXT NOT NULL REFERENCES devices(device_id),
-    start_ms        INTEGER NOT NULL,
-    end_ms          INTEGER NOT NULL CHECK (end_ms >= start_ms),
-    sport           TEXT NOT NULL,
-    sub_sport       TEXT,
-    pack_weight_kg  REAL,
-    active_kcal     INTEGER,
-    avg_hr_bpm      REAL,
-    max_hr_bpm      INTEGER,
-    avg_cadence_spm REAL,
-    ascent_m        REAL,
-    descent_m       REAL,
-    gpx_exported    TEXT
-){strict_only};
+    CREATE VIEW IF NOT EXISTS v_bio_samples AS
+    SELECT
+        strftime('%Y-%m-%dT%H:%M:%SZ', ts_ms / 1000, 'unixepoch') AS ts_utc,
+        ts_ms,
+        source,
+        metric,
+        value
+    FROM bio_samples;
 
-CREATE INDEX IF NOT EXISTS idx_bio_activities_time
-    ON bio_activities (start_ms, end_ms);
-
-CREATE TABLE IF NOT EXISTS bio_activity_records (
-    activity_id  TEXT NOT NULL REFERENCES bio_activities(activity_id) ON DELETE CASCADE,
-    ts_ms        INTEGER NOT NULL,
-    hr_bpm       INTEGER,
-    cadence_spm  REAL,
-    baro_ele_m   REAL,
-    temp_c       REAL,
-    stamina_pct  INTEGER,
-    power_w      INTEGER,
-    PRIMARY KEY (activity_id, ts_ms)
-){strict_wor};
-
-CREATE INDEX IF NOT EXISTS idx_bio_actrec_ts
-    ON bio_activity_records (ts_ms);
-
-CREATE TABLE IF NOT EXISTS bio_daily (
-    date_local   TEXT NOT NULL,
-    source       TEXT NOT NULL REFERENCES devices(device_id),
-    resting_hr   INTEGER,
-    hrv_avg_ms   REAL,
-    sleep_score  INTEGER,
-    bb_min       INTEGER,
-    bb_max       INTEGER,
-    readiness    INTEGER,
-    vo2_max      REAL,
-    active_kcal  INTEGER,
-    bmr_kcal     INTEGER,
-    PRIMARY KEY (date_local, source)
-){strict_wor};
-
-CREATE VIEW IF NOT EXISTS v_weather_samples AS
-SELECT
-    strftime('%Y-%m-%dT%H:%M:%S', ts_ms / 1000, 'unixepoch') ||
-        printf('.%03dZ', ts_ms % 1000) AS ts_utc,
-    ts_ms,
-    device_id,
-    temp_f,
-    rh_pct
-FROM weather_samples;
-
-CREATE VIEW IF NOT EXISTS v_bio_steps AS
-SELECT
-    strftime('%Y-%m-%dT%H:%M:%S', start_ms / 1000, 'unixepoch') ||
-        printf('.%03dZ', start_ms % 1000) AS start_time_utc,
-    strftime('%Y-%m-%dT%H:%M:%S', end_ms / 1000, 'unixepoch') ||
-        printf('.%03dZ', end_ms % 1000) AS end_time_utc,
-    ROUND((end_ms - start_ms) / 1000.0, 3) AS duration_s,
-    steps,
-    source
-FROM bio_steps;
-
-CREATE VIEW IF NOT EXISTS v_bio_samples AS
-SELECT
-    strftime('%Y-%m-%dT%H:%M:%S', ts_ms / 1000, 'unixepoch') ||
-        printf('.%03dZ', ts_ms % 1000) AS ts_utc,
-    metric,
-    value,
-    quality,
-    source
-FROM bio_samples;
-
-CREATE VIEW IF NOT EXISTS v_bio_sleep AS
-SELECT
-    strftime('%Y-%m-%dT%H:%M:%S', start_ms / 1000, 'unixepoch') ||
-        printf('.%03dZ', start_ms % 1000) AS start_time_utc,
-    strftime('%Y-%m-%dT%H:%M:%S', end_ms / 1000, 'unixepoch') ||
-        printf('.%03dZ', end_ms % 1000) AS end_time_utc,
-    ROUND((end_ms - start_ms) / 60000.0, 1) AS duration_min,
-    stage,
-    source
-FROM bio_sleep;
-"""
-
-
-# =============================================================================
-# TelemetryDB Connection & Repository Wrapper
-# =============================================================================
-
-class TelemetryDB:
-    """Manages connections, schema migrations, and queries for ``shared/telemetry.sqlite``.
-
-    Pass ``create=False`` for read-only callers (such as ``cairn status`` or
-    silent opt-in analysis) so a missing database file is never created on disk.
+    CREATE VIEW IF NOT EXISTS v_bio_sleep AS
+    SELECT
+        strftime('%Y-%m-%dT%H:%M:%SZ', start_ms / 1000, 'unixepoch') AS start_utc,
+        strftime('%Y-%m-%dT%H:%M:%SZ', end_ms / 1000, 'unixepoch') AS end_utc,
+        start_ms,
+        end_ms,
+        source,
+        stage
+    FROM bio_sleep;
     """
 
-    def __init__(
-        self,
-        db_path: Path,
-        journal_mode: str = "WAL",
-        create: bool = True,
-    ) -> None:
-        """Open (or optionally skip creating) the SQLite telemetry database at ``db_path``."""
-        self.db_path = Path(db_path)
-        jm = journal_mode.strip().upper()
-        if jm not in VALID_JOURNAL_MODES:
-            raise ValueError(f"Unsupported SQLite journal_mode {journal_mode!r}; use WAL or DELETE.")
-        self.journal_mode = jm
+
+class TelemetryDB:
+    """Context-managed SQLite store for multi-trip weather and biometrics telemetry."""
+
+    def __init__(self, db_path: Path, *, create: bool = False) -> None:
+        self.db_path = db_path
         self.create = create
         self._conn: sqlite3.Connection | None = None
 
-        if not create and not self.db_path.is_file():
-            return
-
-        if create:
+    def __enter__(self) -> TelemetryDB:
+        if not self.create and not self.db_path.is_file():
+            raise FileNotFoundError(f"Telemetry database does not exist: {self.db_path}")
+        if self.create:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(str(self.db_path))
-            conn.execute("PRAGMA foreign_keys = ON;")
-            conn.execute(f"PRAGMA journal_mode = {self.journal_mode};")
-            if self.journal_mode == "WAL":
-                conn.execute("PRAGMA synchronous = NORMAL;")
-            self._conn = conn
-            self._ensure_schema()
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.executescript(_build_schema_sql())
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            conn.commit()
         else:
-            conn = sqlite3.connect(str(self.db_path))
-            conn.execute("PRAGMA foreign_keys = ON;")
-            self._conn = conn
+            uri = f"file:{self.db_path.resolve().as_posix()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True)
+        self._conn = conn
+        return self
 
-    @property
-    def is_open(self) -> bool:
-        """Return ``True`` when an active SQLite connection is open."""
-        return self._conn is not None
-
-    def _require_conn(self) -> sqlite3.Connection:
-        """Return the open SQLite connection or raise ``FileNotFoundError``."""
-        if self._conn is None:
-            raise FileNotFoundError(f"Telemetry database does not exist: {self.db_path}")
-        return self._conn
-
-    def _ensure_schema(self) -> None:
-        """Run sequential ``PRAGMA user_version`` migrations up to ``SCHEMA_VERSION``."""
-        conn = self._require_conn()
-        cur_ver = int(conn.execute("PRAGMA user_version;").fetchone()[0])
-        if cur_ver > SCHEMA_VERSION:
-            raise RuntimeError(
-                f"Telemetry DB {self.db_path} has schema version {cur_ver}, "
-                f"newer than supported version {SCHEMA_VERSION}."
-            )
-        if cur_ver < 1:
-            use_strict = sqlite3.sqlite_version_info >= (3, 37, 0)
-            ddl = _build_schema_v1_ddl(use_strict=use_strict)
-            with conn:
-                conn.executescript(ddl)
-                conn.execute("PRAGMA user_version = 1;")
-
-    def close(self) -> None:
-        """Close the underlying SQLite connection cleanly."""
+    def __exit__(self, exc_type: object, _exc: object, _tb: object) -> None:
         if self._conn is not None:
+            if self.create and exc_type is None:
+                self._conn.commit()
             self._conn.close()
             self._conn = None
 
-    def __enter__(self) -> TelemetryDB:
-        """Enter context manager."""
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        """Exit context manager and close connection."""
-        self.close()
-
-    # -------------------------------------------------------------------------
-    # Devices & Ingest Log
-    # -------------------------------------------------------------------------
-
-    def register_device(self, device: DeviceRecord) -> None:
-        """Insert or update a device row in the ``devices`` registry."""
-        conn = self._require_conn()
-        with conn:
-            conn.execute(
-                """
-                INSERT INTO devices (device_id, display_name, domain, vendor, model, notes)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(device_id) DO UPDATE SET
-                    display_name = excluded.display_name,
-                    domain       = excluded.domain,
-                    vendor       = excluded.vendor,
-                    model        = COALESCE(excluded.model, devices.model),
-                    notes        = COALESCE(excluded.notes, devices.notes)
-                """,
-                (
-                    device.device_id,
-                    device.display_name,
-                    device.domain,
-                    device.vendor,
-                    device.model,
-                    device.notes,
-                ),
-            )
-
-    def list_devices(self, domain: str | None = None) -> list[DeviceRecord]:
-        """Return registered devices, optionally filtered by ``domain``."""
+    @property
+    def conn(self) -> sqlite3.Connection:
+        """Return active SQLite connection or raise ``RuntimeError`` outside context."""
         if self._conn is None:
-            return []
-        if domain is not None:
-            rows = self._conn.execute(
-                "SELECT device_id, display_name, domain, vendor, model, notes "
-                "FROM devices WHERE domain = ? ORDER BY device_id ASC",
-                (domain,),
-            ).fetchall()
-        else:
-            rows = self._conn.execute(
-                "SELECT device_id, display_name, domain, vendor, model, notes "
-                "FROM devices ORDER BY domain ASC, device_id ASC"
-            ).fetchall()
-        return [DeviceRecord(*r) for r in rows]
+            raise RuntimeError("TelemetryDB must be opened via 'with TelemetryDB(...) as db:'.")
+        return self._conn
 
-    def is_ingested(self, file_sha256: str) -> IngestLogRecord | None:
-        """Look up ``file_sha256`` in ``ingest_log``; return ``None`` if not yet imported."""
-        if self._conn is None:
-            return None
-        row = self._conn.execute(
-            "SELECT file_sha256, filename, adapter, ingested_ts_ms, row_count, min_ts_ms, max_ts_ms "
-            "FROM ingest_log WHERE file_sha256 = ?",
-            (file_sha256,),
+    def has_ingested_sha256(self, file_sha256: str) -> bool:
+        """Return ``True`` if ``file_sha256`` is already recorded in ``ingest_log``."""
+        row = self.conn.execute(
+            "SELECT 1 FROM ingest_log WHERE file_sha256 = ? LIMIT 1", (file_sha256,)
         ).fetchone()
-        return IngestLogRecord(*row) if row is not None else None
+        return row is not None
 
-    def record_ingest(self, entry: IngestLogRecord) -> None:
-        """Record or update an imported source file entry in ``ingest_log``."""
-        conn = self._require_conn()
-        with conn:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO ingest_log
-                    (file_sha256, filename, adapter, ingested_ts_ms, row_count, min_ts_ms, max_ts_ms)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    entry.file_sha256,
-                    entry.filename,
-                    entry.adapter,
-                    entry.ingested_ts_ms,
-                    entry.row_count,
-                    entry.min_ts_ms,
-                    entry.max_ts_ms,
-                ),
-            )
+    def record_ingest(self, rec: IngestLogRecord) -> None:
+        """Upsert an idempotent file-import audit row into ``ingest_log``."""
+        self.conn.execute(
+            """
+            INSERT INTO ingest_log (file_sha256, source_path, adapter, ingested_at_utc, row_count, min_ts_ms, max_ts_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(file_sha256) DO UPDATE SET
+                source_path = excluded.source_path,
+                adapter = excluded.adapter,
+                ingested_at_utc = excluded.ingested_at_utc,
+                row_count = excluded.row_count,
+                min_ts_ms = excluded.min_ts_ms,
+                max_ts_ms = excluded.max_ts_ms
+            """,
+            (rec.file_sha256, rec.source_path, rec.adapter, rec.ingested_at_utc, rec.row_count, rec.min_ts_ms, rec.max_ts_ms),
+        )
 
-    # -------------------------------------------------------------------------
-    # Weather Samples
-    # -------------------------------------------------------------------------
+    def register_device(self, dev: DeviceRecord) -> None:
+        """Upsert a sensor or biometrics device metadata record into ``devices``."""
+        self.conn.execute(
+            """
+            INSERT INTO devices (device_id, label, domain, vendor, model, meta_json)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(device_id) DO UPDATE SET
+                label = excluded.label,
+                domain = excluded.domain,
+                vendor = COALESCE(excluded.vendor, devices.vendor),
+                model = COALESCE(excluded.model, devices.model),
+                meta_json = COALESCE(excluded.meta_json, devices.meta_json)
+            """,
+            (dev.device_id, dev.label, dev.domain, dev.vendor, dev.model, dev.meta_json),
+        )
 
-    def upsert_weather_samples(self, rows: Sequence[WeatherRow]) -> tuple[int, int, int]:
-        """Batch-upsert ``weather_samples`` in a single transaction.
-
-        Returns ``(new_rows, duplicate_rows, total_device_rows)`` where
-        ``total_device_rows`` is the post-upsert row count across the affected
-        device ID(s).
-        """
-        conn = self._require_conn()
-        if not rows:
-            return 0, 0, 0
-
-        dev_ids = sorted({r.device_id for r in rows})
-        placeholders = ",".join("?" for _ in dev_ids)
-        params = [(r.ts_ms, r.device_id, r.temp_f, r.rh_pct) for r in rows]
-
-        with conn:
-            before = int(
-                conn.execute(
-                    f"SELECT COUNT(*) FROM weather_samples WHERE device_id IN ({placeholders})",
-                    dev_ids,
-                ).fetchone()[0]
-            )
-            conn.executemany(
-                """
-                INSERT OR REPLACE INTO weather_samples (ts_ms, device_id, temp_f, rh_pct)
-                VALUES (?, ?, ?, ?)
-                """,
-                params,
-            )
-            after = int(
-                conn.execute(
-                    f"SELECT COUNT(*) FROM weather_samples WHERE device_id IN ({placeholders})",
-                    dev_ids,
-                ).fetchone()[0]
-            )
-
-        new_rows = max(0, after - before)
-        dup_rows = max(0, len(rows) - new_rows)
-        return new_rows, dup_rows, after
+    def upsert_weather_samples(self, rows: Iterable[WeatherRow]) -> int:
+        """Batch-upsert ``WeatherRow`` items into ``weather_samples``."""
+        payload = [(r.device_id, int(r.ts_ms), float(r.temp_f), float(r.rh_pct)) for r in rows]
+        if not payload:
+            return 0
+        self.conn.executemany(
+            """
+            INSERT INTO weather_samples (device_id, ts_ms, temp_f, rh_pct)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(device_id, ts_ms) DO UPDATE SET
+                temp_f = excluded.temp_f,
+                rh_pct = excluded.rh_pct
+            """,
+            payload,
+        )
+        return len(payload)
 
     def delete_weather_device_samples(self, device_id: str) -> int:
-        """Delete all ``weather_samples`` rows for ``device_id`` and return deleted count."""
-        conn = self._require_conn()
-        with conn:
-            cur = conn.execute("DELETE FROM weather_samples WHERE device_id = ?", (device_id,))
-        return int(cur.rowcount or 0)
+        """Delete all ``weather_samples`` and ``devices`` rows for ``device_id``."""
+        cur = self.conn.execute("DELETE FROM weather_samples WHERE device_id = ?", (device_id,))
+        self.conn.execute("DELETE FROM devices WHERE device_id = ? AND domain = 'weather'", (device_id,))
+        return cur.rowcount
 
     def query_weather_samples(
         self,
+        *,
         start_ms: int | None = None,
         end_ms: int | None = None,
-        device_ids: Sequence[str] | None = None,
-    ) -> dict[str, list[WeatherRow]]:
-        """Query ``weather_samples`` over an optional UTC ms window, grouped by ``device_id``."""
-        if self._conn is None:
-            return {}
-
+        device_ids: Iterable[str] | None = None,
+    ) -> list[WeatherRow]:
+        """Query ``weather_samples`` ordered by ``(device_id, ts_ms)``."""
         clauses: list[str] = []
-        args: list[object] = []
+        params: list[object] = []
         if start_ms is not None:
             clauses.append("ts_ms >= ?")
-            args.append(int(start_ms))
+            params.append(int(start_ms))
         if end_ms is not None:
             clauses.append("ts_ms <= ?")
-            args.append(int(end_ms))
-        if device_ids:
-            placeholders = ",".join("?" for _ in device_ids)
+            params.append(int(end_ms))
+        if device_ids is not None:
+            devs = list(device_ids)
+            if not devs:
+                return []
+            placeholders = ",".join("?" for _ in devs)
             clauses.append(f"device_id IN ({placeholders})")
-            args.extend(device_ids)
-
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = (
-            f"SELECT ts_ms, device_id, temp_f, rh_pct FROM weather_samples "
-            f"{where_sql} ORDER BY ts_ms ASC, device_id ASC"
+            params.extend(devs)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        cur = self.conn.execute(
+            f"SELECT device_id, ts_ms, temp_f, rh_pct FROM weather_samples {where} ORDER BY device_id, ts_ms",
+            params,
         )
-        grouped: dict[str, list[WeatherRow]] = {}
-        for ts_ms, dev_id, temp_f, rh_pct in self._conn.execute(sql, args):
-            grouped.setdefault(str(dev_id), []).append(
-                WeatherRow(ts_ms=int(ts_ms), device_id=str(dev_id), temp_f=float(temp_f), rh_pct=float(rh_pct))
+        return [WeatherRow(str(r[0]), int(r[1]), float(r[2]), float(r[3])) for r in cur.fetchall()]
+
+    def query_devices(self, *, domain: str | None = None) -> list[DeviceRecord]:
+        """Return registered ``DeviceRecord`` rows optionally filtered by ``domain``."""
+        if domain:
+            cur = self.conn.execute(
+                "SELECT device_id, label, domain, vendor, model, meta_json FROM devices WHERE domain = ? ORDER BY device_id",
+                (domain,),
             )
-        return grouped
-
-    def get_weather_device_summary(self) -> dict[str, tuple[int, int, int]]:
-        """Return ``{device_id: (row_count, min_ts_ms, max_ts_ms)}`` for all populated weather devices."""
-        if self._conn is None:
-            return {}
-        rows = self._conn.execute(
-            "SELECT device_id, COUNT(*), MIN(ts_ms), MAX(ts_ms) "
-            "FROM weather_samples GROUP BY device_id ORDER BY device_id ASC"
-        ).fetchall()
-        return {str(d): (int(cnt), int(mn), int(mx)) for d, cnt, mn, mx in rows if cnt}
-
-    # -------------------------------------------------------------------------
-    # Biometrics Tables (Steps, Samples, Sleep, Activities, Daily)
-    # -------------------------------------------------------------------------
-
-    def upsert_bio_steps(self, rows: Sequence[BioStepRow]) -> tuple[int, int, int]:
-        """Batch-upsert ``bio_steps`` in a single transaction.
-
-        Returns ``(new_rows, duplicate_rows, total_source_rows)``.
-        """
-        conn = self._require_conn()
-        if not rows:
-            return 0, 0, 0
-        sources = sorted({r.source for r in rows})
-        placeholders = ",".join("?" for _ in sources)
-        params = [(r.start_ms, r.end_ms, r.source, r.steps) for r in rows]
-        with conn:
-            before = int(
-                conn.execute(
-                    f"SELECT COUNT(*) FROM bio_steps WHERE source IN ({placeholders})",
-                    sources,
-                ).fetchone()[0]
+        else:
+            cur = self.conn.execute(
+                "SELECT device_id, label, domain, vendor, model, meta_json FROM devices ORDER BY device_id"
             )
-            conn.executemany(
-                "INSERT OR REPLACE INTO bio_steps (start_ms, end_ms, source, steps) VALUES (?, ?, ?, ?)",
-                params,
-            )
-            after = int(
-                conn.execute(
-                    f"SELECT COUNT(*) FROM bio_steps WHERE source IN ({placeholders})",
-                    sources,
-                ).fetchone()[0]
-            )
-        new_rows = max(0, after - before)
-        dup_rows = max(0, len(rows) - new_rows)
-        return new_rows, dup_rows, after
+        return [DeviceRecord(r[0], r[1], r[2], r[3], r[4], r[5]) for r in cur.fetchall()]
 
-    def query_bio_steps(
-        self,
-        start_ms: int | None = None,
-        end_ms: int | None = None,
-        sources: Sequence[str] | None = None,
-    ) -> list[BioStepRow]:
-        """Query ``bio_steps`` intervals overlapping ``[start_ms, end_ms]``."""
-        if self._conn is None:
-            return []
-        clauses: list[str] = []
-        args: list[object] = []
-        if start_ms is not None:
-            clauses.append("end_ms >= ?")
-            args.append(int(start_ms))
-        if end_ms is not None:
-            clauses.append("start_ms <= ?")
-            args.append(int(end_ms))
-        if sources:
-            placeholders = ",".join("?" for _ in sources)
-            clauses.append(f"source IN ({placeholders})")
-            args.extend(sources)
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = (
-            f"SELECT start_ms, end_ms, source, steps FROM bio_steps "
-            f"{where_sql} ORDER BY start_ms ASC, end_ms ASC, source ASC"
+    def upsert_bio_steps(self, rows: Iterable[BioStepRow]) -> int:
+        """Batch-upsert ``BioStepRow`` intervals into ``bio_steps``."""
+        payload = [(int(r.start_ms), int(r.end_ms), r.source, int(r.steps)) for r in rows]
+        if not payload:
+            return 0
+        self.conn.executemany(
+            """
+            INSERT INTO bio_steps (start_ms, end_ms, source, steps)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(start_ms, end_ms, source) DO UPDATE SET steps = excluded.steps
+            """,
+            payload,
         )
-        return [
-            BioStepRow(start_ms=int(s), end_ms=int(e), source=str(src), steps=int(st))
-            for s, e, src, st in self._conn.execute(sql, args)
+        return len(payload)
+
+    def upsert_bio_samples(self, rows: Iterable[BioSampleRow]) -> int:
+        """Batch-upsert scalar ``BioSampleRow`` observations into ``bio_samples``."""
+        payload = [(int(r.ts_ms), r.source, r.metric, float(r.value)) for r in rows]
+        if not payload:
+            return 0
+        self.conn.executemany(
+            """
+            INSERT INTO bio_samples (ts_ms, source, metric, value)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(ts_ms, source, metric) DO UPDATE SET value = excluded.value
+            """,
+            payload,
+        )
+        return len(payload)
+
+    def upsert_bio_sleep(self, rows: Iterable[BioSleepRow]) -> int:
+        """Batch-upsert ``BioSleepRow`` intervals into ``bio_sleep``."""
+        payload = [(int(r.start_ms), int(r.end_ms), r.source, r.stage) for r in rows]
+        if not payload:
+            return 0
+        self.conn.executemany(
+            """
+            INSERT INTO bio_sleep (start_ms, end_ms, source, stage)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(start_ms, source) DO UPDATE SET end_ms = excluded.end_ms, stage = excluded.stage
+            """,
+            payload,
+        )
+        return len(payload)
+
+    def upsert_bio_activities(self, rows: Iterable[BioActivityRow]) -> int:
+        """Upsert ``BioActivityRow`` headers in place without cascading child deletes."""
+        payload = [
+            (
+                r.activity_id,
+                r.source,
+                int(r.start_ms),
+                int(r.end_ms),
+                r.sport,
+                r.sub_sport,
+                float(r.pack_weight_kg) if r.pack_weight_kg is not None else None,
+                float(r.distance_m) if r.distance_m is not None else None,
+                float(r.ascent_m) if r.ascent_m is not None else None,
+                float(r.descent_m) if r.descent_m is not None else None,
+                int(round(r.active_kcal)) if r.active_kcal is not None else None,
+                int(r.avg_hr) if r.avg_hr is not None else None,
+                int(r.max_hr) if r.max_hr is not None else None,
+                float(r.avg_cadence_spm) if r.avg_cadence_spm is not None else None,
+                float(r.avg_power_w) if r.avg_power_w is not None else None,
+                float(r.aerobic_te) if r.aerobic_te is not None else None,
+                float(r.anaerobic_te) if r.anaerobic_te is not None else None,
+                float(r.training_load) if r.training_load is not None else None,
+                r.gpx_exported,
+            )
+            for r in rows
         ]
+        if not payload:
+            return 0
+        self.conn.executemany(
+            """
+            INSERT INTO bio_activities (
+                activity_id, source, start_ms, end_ms, sport, sub_sport, pack_weight_kg,
+                distance_m, ascent_m, descent_m, active_kcal, avg_hr, max_hr,
+                avg_cadence_spm, avg_power_w, aerobic_te, anaerobic_te, training_load, gpx_exported
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(activity_id) DO UPDATE SET
+                source = excluded.source,
+                start_ms = excluded.start_ms,
+                end_ms = excluded.end_ms,
+                sport = COALESCE(excluded.sport, bio_activities.sport),
+                sub_sport = COALESCE(excluded.sub_sport, bio_activities.sub_sport),
+                pack_weight_kg = COALESCE(excluded.pack_weight_kg, bio_activities.pack_weight_kg),
+                distance_m = COALESCE(excluded.distance_m, bio_activities.distance_m),
+                ascent_m = COALESCE(excluded.ascent_m, bio_activities.ascent_m),
+                descent_m = COALESCE(excluded.descent_m, bio_activities.descent_m),
+                active_kcal = COALESCE(excluded.active_kcal, bio_activities.active_kcal),
+                avg_hr = COALESCE(excluded.avg_hr, bio_activities.avg_hr),
+                max_hr = COALESCE(excluded.max_hr, bio_activities.max_hr),
+                avg_cadence_spm = COALESCE(excluded.avg_cadence_spm, bio_activities.avg_cadence_spm),
+                avg_power_w = COALESCE(excluded.avg_power_w, bio_activities.avg_power_w),
+                aerobic_te = COALESCE(excluded.aerobic_te, bio_activities.aerobic_te),
+                anaerobic_te = COALESCE(excluded.anaerobic_te, bio_activities.anaerobic_te),
+                training_load = COALESCE(excluded.training_load, bio_activities.training_load),
+                gpx_exported = COALESCE(excluded.gpx_exported, bio_activities.gpx_exported)
+            """,
+            payload,
+        )
+        return len(payload)
 
-    def upsert_bio_samples(self, rows: Sequence[BioSampleRow]) -> tuple[int, int, int]:
-        """Batch-upsert point-in-time rows into ``bio_samples`` in a single transaction."""
-        conn = self._require_conn()
-        if not rows:
-            return 0, 0, 0
-        metrics = sorted({r.metric for r in rows})
-        placeholders = ",".join("?" for _ in metrics)
-        params = [(r.metric, r.ts_ms, r.source, r.value, r.quality) for r in rows]
-        with conn:
-            before = int(
-                conn.execute(
-                    f"SELECT COUNT(*) FROM bio_samples WHERE metric IN ({placeholders})",
-                    metrics,
-                ).fetchone()[0]
+    def upsert_bio_activity_records(self, rows: Iterable[BioActivityRecordRow]) -> int:
+        """Batch-upsert per-second ``BioActivityRecordRow`` stream records."""
+        payload = [
+            (
+                r.activity_id, int(r.ts_ms), r.lat, r.lon, r.ele_m, r.hr_bpm,
+                r.cadence_spm, r.speed_mps, r.power_w, r.grade_pct, r.temp_c, r.stamina_pct,
             )
-            conn.executemany(
-                "INSERT OR REPLACE INTO bio_samples (metric, ts_ms, source, value, quality) VALUES (?, ?, ?, ?, ?)",
-                params,
+            for r in rows
+        ]
+        if not payload:
+            return 0
+        self.conn.executemany(
+            """
+            INSERT INTO bio_activity_records (
+                activity_id, ts_ms, lat, lon, ele_m, hr_bpm, cadence_spm,
+                speed_mps, power_w, grade_pct, temp_c, stamina_pct
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(activity_id, ts_ms) DO UPDATE SET
+                lat = COALESCE(excluded.lat, bio_activity_records.lat),
+                lon = COALESCE(excluded.lon, bio_activity_records.lon),
+                ele_m = COALESCE(excluded.ele_m, bio_activity_records.ele_m),
+                hr_bpm = COALESCE(excluded.hr_bpm, bio_activity_records.hr_bpm),
+                cadence_spm = COALESCE(excluded.cadence_spm, bio_activity_records.cadence_spm),
+                speed_mps = COALESCE(excluded.speed_mps, bio_activity_records.speed_mps),
+                power_w = COALESCE(excluded.power_w, bio_activity_records.power_w),
+                grade_pct = COALESCE(excluded.grade_pct, bio_activity_records.grade_pct),
+                temp_c = COALESCE(excluded.temp_c, bio_activity_records.temp_c),
+                stamina_pct = COALESCE(excluded.stamina_pct, bio_activity_records.stamina_pct)
+            """,
+            payload,
+        )
+        return len(payload)
+
+    def upsert_bio_daily(self, rows: Iterable[BioDailyRow]) -> int:
+        """Batch-upsert ``BioDailyRow`` physiological summary rows."""
+        payload = [
+            (
+                r.date_local, r.source, r.resting_hr, r.hrv_avg_ms, r.hrv_status, r.sleep_score,
+                r.bb_min, r.bb_max, r.stress_avg, r.training_readiness, r.vo2_max, r.active_kcal, r.bmr_kcal,
             )
-            after = int(
-                conn.execute(
-                    f"SELECT COUNT(*) FROM bio_samples WHERE metric IN ({placeholders})",
-                    metrics,
-                ).fetchone()[0]
-            )
-        new_rows = max(0, after - before)
-        dup_rows = max(0, len(rows) - new_rows)
-        return new_rows, dup_rows, after
+            for r in rows
+        ]
+        if not payload:
+            return 0
+        self.conn.executemany(
+            """
+            INSERT INTO bio_daily (
+                date_local, source, resting_hr, hrv_avg_ms, hrv_status, sleep_score,
+                bb_min, bb_max, stress_avg, training_readiness, vo2_max, active_kcal, bmr_kcal
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(date_local, source) DO UPDATE SET
+                resting_hr = COALESCE(excluded.resting_hr, bio_daily.resting_hr),
+                hrv_avg_ms = COALESCE(excluded.hrv_avg_ms, bio_daily.hrv_avg_ms),
+                hrv_status = COALESCE(excluded.hrv_status, bio_daily.hrv_status),
+                sleep_score = COALESCE(excluded.sleep_score, bio_daily.sleep_score),
+                bb_min = COALESCE(excluded.bb_min, bio_daily.bb_min),
+                bb_max = COALESCE(excluded.bb_max, bio_daily.bb_max),
+                stress_avg = COALESCE(excluded.stress_avg, bio_daily.stress_avg),
+                training_readiness = COALESCE(excluded.training_readiness, bio_daily.training_readiness),
+                vo2_max = COALESCE(excluded.vo2_max, bio_daily.vo2_max),
+                active_kcal = COALESCE(excluded.active_kcal, bio_daily.active_kcal),
+                bmr_kcal = COALESCE(excluded.bmr_kcal, bio_daily.bmr_kcal)
+            """,
+            payload,
+        )
+        return len(payload)
+
+    def query_bio_steps(self, *, start_ms: int | None = None, end_ms: int | None = None) -> list[BioStepRow]:
+        """Query ``bio_steps`` intervals overlapping ``[start_ms, end_ms]``."""
+        clauses, params = [], []
+        if start_ms is not None:
+            clauses.append("end_ms > ?")
+            params.append(int(start_ms))
+        if end_ms is not None:
+            clauses.append("start_ms < ?")
+            params.append(int(end_ms))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        cur = self.conn.execute(
+            f"SELECT start_ms, end_ms, source, steps FROM bio_steps {where} ORDER BY start_ms, end_ms, source",
+            params,
+        )
+        return [BioStepRow(int(r[0]), int(r[1]), str(r[2]), int(r[3])) for r in cur.fetchall()]
 
     def query_bio_samples(
         self,
+        *,
         start_ms: int | None = None,
         end_ms: int | None = None,
-        metrics: Sequence[str] | None = None,
-        sources: Sequence[str] | None = None,
+        metrics: Iterable[str] | None = None,
     ) -> list[BioSampleRow]:
-        """Query ``bio_samples`` over an optional UTC ms window, metrics, and sources."""
-        if self._conn is None:
-            return []
+        """Query scalar ``bio_samples`` rows within ``[start_ms, end_ms]``."""
         clauses: list[str] = []
-        args: list[object] = []
+        params: list[object] = []
         if start_ms is not None:
             clauses.append("ts_ms >= ?")
-            args.append(int(start_ms))
+            params.append(int(start_ms))
         if end_ms is not None:
             clauses.append("ts_ms <= ?")
-            args.append(int(end_ms))
-        if metrics:
-            placeholders = ",".join("?" for _ in metrics)
-            clauses.append(f"metric IN ({placeholders})")
-            args.extend(metrics)
-        if sources:
-            placeholders = ",".join("?" for _ in sources)
-            clauses.append(f"source IN ({placeholders})")
-            args.extend(sources)
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = (
-            f"SELECT metric, ts_ms, source, value, quality FROM bio_samples "
-            f"{where_sql} ORDER BY ts_ms ASC, metric ASC, source ASC"
+            params.append(int(end_ms))
+        if metrics is not None:
+            mlist = list(metrics)
+            if not mlist:
+                return []
+            clauses.append(f"metric IN ({','.join('?' for _ in mlist)})")
+            params.extend(mlist)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        cur = self.conn.execute(
+            f"SELECT ts_ms, source, metric, value FROM bio_samples {where} ORDER BY ts_ms, metric, source",
+            params,
         )
-        return [
-            BioSampleRow(
-                metric=str(m),
-                ts_ms=int(ts),
-                source=str(src),
-                value=float(val),
-                quality=int(q) if q is not None else None,
-            )
-            for m, ts, src, val, q in self._conn.execute(sql, args)
-        ]
+        return [BioSampleRow(int(r[0]), str(r[1]), str(r[2]), float(r[3])) for r in cur.fetchall()]
 
-    def upsert_bio_sleep(self, rows: Sequence[BioSleepRow]) -> tuple[int, int, int]:
-        """Batch-upsert sleep stage intervals into ``bio_sleep`` in a single transaction."""
-        conn = self._require_conn()
-        if not rows:
-            return 0, 0, 0
-        sources = sorted({r.source for r in rows})
-        placeholders = ",".join("?" for _ in sources)
-        params = [(r.start_ms, r.end_ms, r.source, r.stage) for r in rows]
-        with conn:
-            before = int(
-                conn.execute(
-                    f"SELECT COUNT(*) FROM bio_sleep WHERE source IN ({placeholders})",
-                    sources,
-                ).fetchone()[0]
-            )
-            conn.executemany(
-                "INSERT OR REPLACE INTO bio_sleep (start_ms, end_ms, source, stage) VALUES (?, ?, ?, ?)",
-                params,
-            )
-            after = int(
-                conn.execute(
-                    f"SELECT COUNT(*) FROM bio_sleep WHERE source IN ({placeholders})",
-                    sources,
-                ).fetchone()[0]
-            )
-        new_rows = max(0, after - before)
-        dup_rows = max(0, len(rows) - new_rows)
-        return new_rows, dup_rows, after
-
-    def query_bio_sleep(
-        self,
-        start_ms: int | None = None,
-        end_ms: int | None = None,
-        sources: Sequence[str] | None = None,
-    ) -> list[BioSleepRow]:
+    def query_bio_sleep(self, *, start_ms: int | None = None, end_ms: int | None = None) -> list[BioSleepRow]:
         """Query ``bio_sleep`` intervals overlapping ``[start_ms, end_ms]``."""
-        if self._conn is None:
-            return []
-        clauses: list[str] = []
-        args: list[object] = []
+        clauses, params = [], []
+        if start_ms is not None:
+            clauses.append("end_ms > ?")
+            params.append(int(start_ms))
+        if end_ms is not None:
+            clauses.append("start_ms < ?")
+            params.append(int(end_ms))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        cur = self.conn.execute(
+            f"SELECT start_ms, end_ms, source, stage FROM bio_sleep {where} ORDER BY start_ms, source",
+            params,
+        )
+        return [BioSleepRow(int(r[0]), int(r[1]), str(r[2]), str(r[3])) for r in cur.fetchall()]
+
+    def query_bio_activities(self, *, start_ms: int | None = None, end_ms: int | None = None) -> list[BioActivityRow]:
+        """Query ``bio_activities`` sessions overlapping ``[start_ms, end_ms]``."""
+        clauses, params = [], []
         if start_ms is not None:
             clauses.append("end_ms >= ?")
-            args.append(int(start_ms))
+            params.append(int(start_ms))
         if end_ms is not None:
             clauses.append("start_ms <= ?")
-            args.append(int(end_ms))
-        if sources:
-            placeholders = ",".join("?" for _ in sources)
-            clauses.append(f"source IN ({placeholders})")
-            args.extend(sources)
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = (
-            f"SELECT start_ms, end_ms, source, stage FROM bio_sleep "
-            f"{where_sql} ORDER BY start_ms ASC, end_ms ASC, source ASC"
+            params.append(int(end_ms))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        cur = self.conn.execute(
+            f"""
+            SELECT activity_id, source, start_ms, end_ms, sport, sub_sport, pack_weight_kg,
+                   distance_m, ascent_m, descent_m, active_kcal, avg_hr, max_hr,
+                   avg_cadence_spm, avg_power_w, aerobic_te, anaerobic_te, training_load, gpx_exported
+            FROM bio_activities {where} ORDER BY start_ms
+            """,
+            params,
         )
-        return [
-            BioSleepRow(start_ms=int(s), end_ms=int(e), source=str(src), stage=str(stg))
-            for s, e, src, stg in self._conn.execute(sql, args)
-        ]
+        return [BioActivityRow(*row) for row in cur.fetchall()]
 
-    def upsert_bio_activities(self, rows: Sequence[BioActivityRow]) -> int:
-        """Batch-upsert ``bio_activities`` session headers and return rows processed."""
-        conn = self._require_conn()
-        if not rows:
-            return 0
-        params = [
-            (
-                r.activity_id, r.source, r.start_ms, r.end_ms, r.sport, r.sub_sport,
-                r.pack_weight_kg, r.active_kcal, r.avg_hr_bpm, r.max_hr_bpm,
-                r.avg_cadence_spm, r.ascent_m, r.descent_m, r.gpx_exported,
-            )
-            for r in rows
-        ]
-        with conn:
-            conn.executemany(
-                """
-                INSERT INTO bio_activities (
-                    activity_id, source, start_ms, end_ms, sport, sub_sport,
-                    pack_weight_kg, active_kcal, avg_hr_bpm, max_hr_bpm,
-                    avg_cadence_spm, ascent_m, descent_m, gpx_exported
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(activity_id) DO UPDATE SET
-                    source          = excluded.source,
-                    start_ms        = excluded.start_ms,
-                    end_ms          = excluded.end_ms,
-                    sport           = excluded.sport,
-                    sub_sport       = excluded.sub_sport,
-                    pack_weight_kg  = excluded.pack_weight_kg,
-                    active_kcal     = excluded.active_kcal,
-                    avg_hr_bpm      = excluded.avg_hr_bpm,
-                    max_hr_bpm      = excluded.max_hr_bpm,
-                    avg_cadence_spm = excluded.avg_cadence_spm,
-                    ascent_m        = excluded.ascent_m,
-                    descent_m       = excluded.descent_m,
-                    gpx_exported    = COALESCE(excluded.gpx_exported, bio_activities.gpx_exported)
-                """,
-                params,
-            )
-        return len(rows)
-
-    def query_bio_activities(
-        self,
-        start_ms: int | None = None,
-        end_ms: int | None = None,
-        sources: Sequence[str] | None = None,
-    ) -> list[BioActivityRow]:
-        """Query ``bio_activities`` session headers overlapping ``[start_ms, end_ms]``."""
-        if self._conn is None:
-            return []
-        clauses: list[str] = []
-        args: list[object] = []
-        if start_ms is not None:
-            clauses.append("end_ms >= ?")
-            args.append(int(start_ms))
-        if end_ms is not None:
-            clauses.append("start_ms <= ?")
-            args.append(int(end_ms))
-        if sources:
-            placeholders = ",".join("?" for _ in sources)
-            clauses.append(f"source IN ({placeholders})")
-            args.extend(sources)
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = (
-            "SELECT activity_id, source, start_ms, end_ms, sport, sub_sport, "
-            "pack_weight_kg, active_kcal, avg_hr_bpm, max_hr_bpm, "
-            "avg_cadence_spm, ascent_m, descent_m, gpx_exported "
-            f"FROM bio_activities {where_sql} ORDER BY start_ms ASC, end_ms ASC, activity_id ASC"
+    def query_bio_activity_records(self, activity_id: str) -> list[BioActivityRecordRow]:
+        """Query per-second ``bio_activity_records`` rows for ``activity_id``."""
+        cur = self.conn.execute(
+            """
+            SELECT activity_id, ts_ms, lat, lon, ele_m, hr_bpm, cadence_spm,
+                   speed_mps, power_w, grade_pct, temp_c, stamina_pct
+            FROM bio_activity_records WHERE activity_id = ? ORDER BY ts_ms
+            """,
+            (activity_id,),
         )
-        return [
-            BioActivityRow(
-                activity_id=str(aid),
-                source=str(src),
-                start_ms=int(s_ms),
-                end_ms=int(e_ms),
-                sport=str(sp),
-                sub_sport=str(ssp) if ssp is not None else None,
-                pack_weight_kg=float(pw) if pw is not None else None,
-                active_kcal=int(ak) if ak is not None else None,
-                avg_hr_bpm=float(ahr) if ahr is not None else None,
-                max_hr_bpm=int(mhr) if mhr is not None else None,
-                avg_cadence_spm=float(acad) if acad is not None else None,
-                ascent_m=float(asc) if asc is not None else None,
-                descent_m=float(dsc) if dsc is not None else None,
-                gpx_exported=str(gpx) if gpx is not None else None,
-            )
-            for aid, src, s_ms, e_ms, sp, ssp, pw, ak, ahr, mhr, acad, asc, dsc, gpx in self._conn.execute(sql, args)
-        ]
-
-    def upsert_bio_activity_records(self, rows: Sequence[BioActivityRecordRow]) -> int:
-        """Batch-upsert 1 Hz physiological records into ``bio_activity_records``."""
-        conn = self._require_conn()
-        if not rows:
-            return 0
-        params = [
-            (r.activity_id, r.ts_ms, r.hr_bpm, r.cadence_spm, r.baro_ele_m, r.temp_c, r.stamina_pct, r.power_w)
-            for r in rows
-        ]
-        with conn:
-            conn.executemany(
-                """
-                INSERT OR REPLACE INTO bio_activity_records (
-                    activity_id, ts_ms, hr_bpm, cadence_spm, baro_ele_m, temp_c, stamina_pct, power_w
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                params,
-            )
-        return len(rows)
-
-    def query_bio_activity_records(
-        self,
-        activity_id: str,
-        start_ms: int | None = None,
-        end_ms: int | None = None,
-    ) -> list[BioActivityRecordRow]:
-        """Query 1 Hz ``bio_activity_records`` for ``activity_id`` over an optional UTC ms window."""
-        if self._conn is None:
-            return []
-        clauses = ["activity_id = ?"]
-        args: list[object] = [activity_id]
-        if start_ms is not None:
-            clauses.append("ts_ms >= ?")
-            args.append(int(start_ms))
-        if end_ms is not None:
-            clauses.append("ts_ms <= ?")
-            args.append(int(end_ms))
-        sql = (
-            "SELECT activity_id, ts_ms, hr_bpm, cadence_spm, baro_ele_m, temp_c, stamina_pct, power_w "
-            f"FROM bio_activity_records WHERE {' AND '.join(clauses)} ORDER BY ts_ms ASC"
-        )
-        return [
-            BioActivityRecordRow(
-                activity_id=str(aid),
-                ts_ms=int(ts),
-                hr_bpm=int(hr) if hr is not None else None,
-                cadence_spm=float(cad) if cad is not None else None,
-                baro_ele_m=float(ele) if ele is not None else None,
-                temp_c=float(tc) if tc is not None else None,
-                stamina_pct=int(st) if st is not None else None,
-                power_w=int(pw) if pw is not None else None,
-            )
-            for aid, ts, hr, cad, ele, tc, st, pw in self._conn.execute(sql, args)
-        ]
-
-    def upsert_bio_daily(self, rows: Sequence[BioDailyRow]) -> int:
-        """Batch-upsert daily/nightly rollups into ``bio_daily``."""
-        conn = self._require_conn()
-        if not rows:
-            return 0
-        params = [
-            (
-                r.date_local, r.source, r.resting_hr, r.hrv_avg_ms, r.sleep_score,
-                r.bb_min, r.bb_max, r.readiness, r.vo2_max, r.active_kcal, r.bmr_kcal,
-            )
-            for r in rows
-        ]
-        with conn:
-            conn.executemany(
-                """
-                INSERT OR REPLACE INTO bio_daily (
-                    date_local, source, resting_hr, hrv_avg_ms, sleep_score,
-                    bb_min, bb_max, readiness, vo2_max, active_kcal, bmr_kcal
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                params,
-            )
-        return len(rows)
-
-    def get_bio_source_summary(self) -> dict[str, tuple[int, int, int, int | None, int | None]]:
-        """Return ``{source: (step_rows, sample_rows, sleep_rows, min_ts_ms, max_ts_ms)}``."""
-        if self._conn is None:
-            return {}
-        summary: dict[str, list[int | None]] = {}
-
-        def _upd(src: str, idx: int, cnt: int, mn: int | None, mx: int | None) -> None:
-            """Merge row count and timestamp bounds for ``src`` into ``summary``."""
-            rec = summary.setdefault(src, [0, 0, 0, None, None])
-            rec[idx] = int(cnt)
-            if mn is not None and (rec[3] is None or mn < rec[3]):
-                rec[3] = int(mn)
-            if mx is not None and (rec[4] is None or mx > rec[4]):
-                rec[4] = int(mx)
-
-        for src, cnt, mn, mx in self._conn.execute(
-            "SELECT source, COUNT(*), MIN(start_ms), MAX(end_ms) FROM bio_steps GROUP BY source"
-        ):
-            _upd(str(src), 0, int(cnt), mn, mx)
-        for src, cnt, mn, mx in self._conn.execute(
-            "SELECT source, COUNT(*), MIN(ts_ms), MAX(ts_ms) FROM bio_samples GROUP BY source"
-        ):
-            _upd(str(src), 1, int(cnt), mn, mx)
-        for src, cnt, mn, mx in self._conn.execute(
-            "SELECT source, COUNT(*), MIN(start_ms), MAX(end_ms) FROM bio_sleep GROUP BY source"
-        ):
-            _upd(str(src), 2, int(cnt), mn, mx)
-        for src, _cnt, mn, mx in self._conn.execute(
-            "SELECT source, COUNT(*), MIN(start_ms), MAX(end_ms) FROM bio_activities GROUP BY source"
-        ):
-            rec = summary.setdefault(str(src), [0, 0, 0, None, None])
-            if mn is not None and (rec[3] is None or mn < rec[3]):
-                rec[3] = int(mn)
-            if mx is not None and (rec[4] is None or mx > rec[4]):
-                rec[4] = int(mx)
-
-        return {
-            src: (int(v[0] or 0), int(v[1] or 0), int(v[2] or 0), v[3], v[4])
-            for src, v in sorted(summary.items())
-        }
-
-    # -------------------------------------------------------------------------
-    # Database Inventory / Diagnostics
-    # -------------------------------------------------------------------------
-
-    def get_stats(self) -> TelemetryDbStats:
-        """Collect lightweight table counts and spans for ``cairn status``."""
-        if self._conn is None or not self.db_path.is_file():
-            return TelemetryDbStats(path=self.db_path, exists=False)
-
-        size_bytes = self.db_path.stat().st_size
-        schema_ver = int(self._conn.execute("PRAGMA user_version;").fetchone()[0])
-        jmode = str(self._conn.execute("PRAGMA journal_mode;").fetchone()[0]).upper()
-
-        w_row = self._conn.execute(
-            "SELECT COUNT(DISTINCT device_id), COUNT(*), MIN(ts_ms), MAX(ts_ms) FROM weather_samples"
-        ).fetchone()
-        b_step_cnt = int(self._conn.execute("SELECT COUNT(*) FROM bio_steps").fetchone()[0])
-        b_samp_cnt = int(self._conn.execute("SELECT COUNT(*) FROM bio_samples").fetchone()[0])
-        b_sleep_cnt = int(self._conn.execute("SELECT COUNT(*) FROM bio_sleep").fetchone()[0])
-        b_act_cnt = int(self._conn.execute("SELECT COUNT(*) FROM bio_activities").fetchone()[0])
-        b_daily_cnt = int(self._conn.execute("SELECT COUNT(*) FROM bio_daily").fetchone()[0])
-        ing_cnt = int(self._conn.execute("SELECT COUNT(*) FROM ingest_log").fetchone()[0])
-
-        bio_sources = int(
-            self._conn.execute(
-                """
-                SELECT COUNT(DISTINCT src) FROM (
-                    SELECT source AS src FROM bio_steps
-                    UNION SELECT source AS src FROM bio_samples
-                    UNION SELECT source AS src FROM bio_sleep
-                    UNION SELECT source AS src FROM bio_activities
-                    UNION SELECT source AS src FROM bio_daily
-                )
-                """
-            ).fetchone()[0]
-        )
-
-        return TelemetryDbStats(
-            path=self.db_path,
-            exists=True,
-            size_bytes=size_bytes,
-            schema_version=schema_ver,
-            journal_mode=jmode,
-            weather_device_count=int(w_row[0] or 0),
-            weather_row_count=int(w_row[1] or 0),
-            weather_min_ms=int(w_row[2]) if w_row[2] is not None else None,
-            weather_max_ms=int(w_row[3]) if w_row[3] is not None else None,
-            bio_source_count=bio_sources,
-            bio_step_rows=b_step_cnt,
-            bio_sample_rows=b_samp_cnt,
-            bio_sleep_rows=b_sleep_cnt,
-            bio_activity_rows=b_act_cnt,
-            bio_daily_rows=b_daily_cnt,
-            ingest_count=ing_cnt,
-        )
+        return [BioActivityRecordRow(*row) for row in cur.fetchall()]
 
 
 def read_telemetry_db_stats(db_path: Path) -> TelemetryDbStats:
-    """Return read-only ``TelemetryDbStats`` without creating ``db_path`` if absent."""
+    """Inspect ``db_path`` without creating it on disk and summarize table row counts."""
     if not db_path.is_file():
-        return TelemetryDbStats(path=db_path, exists=False)
-    with TelemetryDB(db_path, create=False) as db:
-        return db.get_stats()
+        return TelemetryDbStats(exists=False, db_path=db_path)
+    try:
+        with TelemetryDB(db_path, create=False) as db:
+            ver = int(db.conn.execute("PRAGMA user_version").fetchone()[0])
+            ing_cnt = int(db.conn.execute("SELECT COUNT(*) FROM ingest_log").fetchone()[0])
+            wx_devs = tuple(
+                r[0] for r in db.conn.execute("SELECT DISTINCT device_id FROM weather_samples ORDER BY device_id")
+            )
+            wx_agg = db.conn.execute("SELECT COUNT(*), MIN(ts_ms), MAX(ts_ms) FROM weather_samples").fetchone()
+
+            st_agg = db.conn.execute("SELECT COUNT(*), MIN(start_ms), MAX(end_ms) FROM bio_steps").fetchone()
+            sm_agg = db.conn.execute("SELECT COUNT(*), MIN(ts_ms), MAX(ts_ms) FROM bio_samples").fetchone()
+            sl_agg = db.conn.execute("SELECT COUNT(*), MIN(start_ms), MAX(end_ms) FROM bio_sleep").fetchone()
+            act_cnt = int(db.conn.execute("SELECT COUNT(*) FROM bio_activities").fetchone()[0])
+            day_cnt = int(db.conn.execute("SELECT COUNT(*) FROM bio_daily").fetchone()[0])
+
+            bio_srcs = sorted(
+                {r[0] for r in db.conn.execute("SELECT DISTINCT source FROM bio_steps")}
+                | {r[0] for r in db.conn.execute("SELECT DISTINCT source FROM bio_samples")}
+                | {r[0] for r in db.conn.execute("SELECT DISTINCT source FROM bio_sleep")}
+                | {r[0] for r in db.conn.execute("SELECT DISTINCT source FROM bio_activities")}
+            )
+            bio_mets = tuple(
+                r[0] for r in db.conn.execute("SELECT DISTINCT metric FROM bio_samples ORDER BY metric")
+            )
+            bio_mins = [v for v in (st_agg[1], sm_agg[1], sl_agg[1]) if v is not None]
+            bio_maxs = [v for v in (st_agg[2], sm_agg[2], sl_agg[2]) if v is not None]
+
+            return TelemetryDbStats(
+                exists=True,
+                db_path=db_path,
+                schema_version=ver,
+                ingest_count=ing_cnt,
+                weather_device_count=len(wx_devs),
+                weather_devices=wx_devs,
+                weather_row_count=int(wx_agg[0]),
+                weather_min_ms=wx_agg[1],
+                weather_max_ms=wx_agg[2],
+                bio_step_rows=int(st_agg[0]),
+                bio_sample_rows=int(sm_agg[0]),
+                bio_sleep_rows=int(sl_agg[0]),
+                bio_activity_rows=act_cnt,
+                bio_daily_rows=day_cnt,
+                bio_sources=tuple(bio_srcs),
+                bio_metrics=bio_mets,
+                bio_min_ms=min(bio_mins) if bio_mins else None,
+                bio_max_ms=max(bio_maxs) if bio_maxs else None,
+            )
+    except (OSError, sqlite3.Error):
+        return TelemetryDbStats(exists=False, db_path=db_path)
+
+
+__all__ = [
+    "BioActivityRecordRow", "BioActivityRow", "BioDailyRow", "BioSampleRow", "BioSleepRow",
+    "BioStepRow", "DeviceRecord", "IngestLogRecord", "SCHEMA_VERSION", "TelemetryDB",
+    "TelemetryDbStats", "WeatherRow", "compute_file_sha256", "dt_to_utc_ms",
+    "iso_to_utc_ms", "read_telemetry_db_stats", "utc_ms_to_dt", "utc_ms_to_iso",
+]

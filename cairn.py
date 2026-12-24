@@ -3,16 +3,19 @@ cairn-log :: Root CLI Entry Point
 =================================
 
 Thin launcher that prepends ``src/`` to ``sys.path`` and dispatches directly to
-``cairn_log.cli:main`` so the CLI runs immediately after ``git clone`` without
-requiring a package install::
+``cairn_log.cli:main`` so the CLI runs immediately from a source checkout
+without requiring an editable install::
 
     python cairn.py --help
-    python cairn.py init 2026-11-21-chiricahua-np --tz America/Phoenix --tz-label MST
-    python cairn.py synth --all --mode routed --clip-to-photos
+    python cairn.py init 2026-11-21-canyon-trek --tz America/Denver --tz-label MST
+    python cairn.py ingest
+    python cairn.py synth --mode routed --clip-to-photos
     python cairn.py check
-    python cairn.py units --all
+    python cairn.py units
     python cairn.py tag --day 1 --verify
-    python cairn.py maps --all --gpx
+    python cairn.py maps --gpx
+    python cairn.py journal
+    python cairn.py archive
 
 Editable installs (``pip install -e .``) expose the same entry point as ``cairn``.
 """

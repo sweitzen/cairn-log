@@ -1,333 +1,240 @@
 """
-cairn-log :: Govee Thermo-Hygrometer Vendor Adapter
-===================================================
+cairn-log :: Govee Thermo-Hygrometer CSV & ZIP Adapter
+======================================================
 
-Parses raw Govee ``.zip`` exports (multi-chunk CSVs with UTF-8 BOMs and
-``\xa0`` non-breaking space headers), legacy single-sensor CSVs, and tall
-multi-device UTC ``weather_samples.csv`` archive slices into canonical
-``WeatherRow`` records (UTC epoch milliseconds).
-
-Strictly decoupled from SQLite and ``pipeline/`` modules.
+Parses Govee Bluetooth/Wi-Fi thermo-hygrometer CSV exports and multi-chunk ZIP
+bundles into UTC-millisecond ``WeatherRow`` records, handling UTF-8 BOMs,
+non-breaking spaces in headers, Celsius/Fahrenheit headers, and PEP 495 DST
+fall-back ``fold=1`` disambiguation.
 """
 
 from __future__ import annotations
 
 import csv
+from dataclasses import dataclass
+from datetime import datetime, timezone, tzinfo
 import io
-import math
+from pathlib import Path
 import re
 import zipfile
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone, tzinfo
-from pathlib import Path
 
-from cairn_log.core.telemetry_db import WeatherRow, dt_to_utc_ms
+from cairn_log.domain.telemetry_models import DeviceRecord, WeatherRow, dt_to_utc_ms
 
-_EXPORT_STAMP_RE = re.compile(r"(?:_export)?_\d{8,14}$", re.IGNORECASE)
-_SAFE_SLUG_RE = re.compile(r"[^a-z0-9_]+")
-_EXPLICIT_TZ_RE = re.compile(r"(?:Z|[+-]\d{2}:?\d{2})$", re.IGNORECASE)
+SENSOR_STEM_RE = re.compile(r"thermo[_-]?hygro[_-]?([a-z0-9]+)", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
 class GoveeParseResult:
-    """Normalized parse summary for a Govee CSV or ZIP source file."""
+    """Normalized weather rows and device metadata parsed from a Govee CSV or ZIP."""
 
-    source_path: Path
-    chunks_parsed: int
-    raw_rows: int
-    skipped_rows: int
-    rows: tuple[WeatherRow, ...]
-    device_ids: tuple[str, ...]
+    device: DeviceRecord
+    rows: list[WeatherRow]
+    raw_row_count: int
     min_ts_ms: int | None
     max_ts_ms: int | None
 
 
-def infer_device_id_from_filename(path: Path) -> str:
-    """Derive a clean lowercase ``device_id`` from a Govee ``.zip`` or ``.csv`` filename."""
-    stem = path.stem.strip()
-    low = stem.lower()
-    if low.startswith("thermo_hygro_"):
-        low = low[len("thermo_hygro_"):]
-    low = _EXPORT_STAMP_RE.sub("", low)
-    low = _SAFE_SLUG_RE.sub("_", low).strip("_")
-    return low or "sensor"
+def infer_govee_device_id(path: Path, default_id: str = "a") -> str:
+    """Infer a short lowercase sensor identifier from a ``thermo_hygro_<id>`` filename."""
+    match = SENSOR_STEM_RE.search(path.stem)
+    if match:
+        token = match.group(1).lower()
+        first_part = token.split("_")[0]
+        return first_part or default_id
+    return default_id
 
 
-def identify_govee_columns(header: list[str]) -> tuple[int, int | None, int, int]:
-    """Locate ``(ts_idx, device_idx, temp_f_idx, rh_idx)`` for Govee or tall slice headers."""
-    ts_idx: int | None = None
-    dev_idx: int | None = None
-    temp_idx: int | None = None
-    rh_idx: int | None = None
-
-    for idx, col in enumerate(header):
-        norm = col.replace("﻿", "").replace(" ", " ").strip().lower()
-        if ts_idx is None and ("timestamp" in norm or norm in ("ts_utc", "time", "date", "datetime")):
-            ts_idx = idx
-        elif dev_idx is None and norm in ("device", "device_id", "sensor", "sensor_id"):
-            dev_idx = idx
-        elif temp_idx is None and ("temp" in norm):
-            temp_idx = idx
-        elif rh_idx is None and ("humid" in norm or norm in ("rh", "rh%", "rh_pct")):
-            rh_idx = idx
-
-    if ts_idx is None or temp_idx is None or rh_idx is None:
-        if len(header) >= 3 and dev_idx is None:
-            return 0, None, 1, 2
-        raise ValueError(f"Unrecognized thermo-hygrometer CSV header: {header!r}")
-    return ts_idx, dev_idx, temp_idx, rh_idx
+def _clean_header(col: str) -> str:
+    """Normalize Govee CSV header strings by stripping BOMs and non-breaking spaces."""
+    return col.lstrip("\ufeff").replace("\xa0", " ").strip().lower()
 
 
-def _parse_naive_fast(ts_str: str) -> datetime | None:
-    """Fast-path parser for ``YYYY-MM-DD HH:MM:SS`` (and ISO variants) into a naive ``datetime``."""
-    s = ts_str.strip()
-    if len(s) >= 19 and s[4] == "-" and s[7] == "-" and s[10] in (" ", "T"):
-        try:
-            return datetime(
-                int(s[0:4]),
-                int(s[5:7]),
-                int(s[8:10]),
-                int(s[11:13]),
-                int(s[14:16]),
-                int(s[17:19]),
-            )
-        except ValueError:
-            return None
+def is_govee_csv_file(path: Path) -> bool:
+    """Return ``True`` if ``path`` looks like a Govee temperature/humidity CSV export."""
+    if not path.is_file() or path.suffix.lower() != ".csv":
+        return False
     try:
-        return datetime.fromisoformat(s).replace(tzinfo=None)
+        with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
+            first_line = handle.readline()
+    except OSError:
+        return False
+    low = _clean_header(first_line)
+    return ("timestamp" in low) and ("temperature" in low) and ("humidity" in low)
+
+
+def is_govee_zip_file(path: Path) -> bool:
+    """Return ``True`` if ``path`` is a ZIP archive containing one or more Govee CSV chunks."""
+    if not path.is_file() or path.suffix.lower() != ".zip":
+        return False
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir() or not info.filename.lower().endswith(".csv"):
+                    continue
+                with zf.open(info, "r") as raw_f:
+                    head = raw_f.readline().decode("utf-8-sig", errors="replace")
+                low = _clean_header(head)
+                if "timestamp" in low and "temperature" in low and "humidity" in low:
+                    return True
+    except (OSError, zipfile.BadZipFile):
+        return False
+    return False
+
+
+def _parse_govee_timestamp(raw_ts: str) -> tuple[datetime, bool] | None:
+    """Parse a Govee CSV timestamp into ``(dt, was_aware)``."""
+    cleaned = raw_ts.strip()
+    if not cleaned:
+        return None
+    if cleaned.endswith(("Z", "z")):
+        try:
+            dt = datetime.fromisoformat(cleaned[:-1] + "+00:00")
+            return dt.astimezone(timezone.utc), True
+        except ValueError:
+            pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M"):
+        try:
+            return datetime.strptime(cleaned, fmt), False
+        except ValueError:
+            continue
+    try:
+        parsed = datetime.fromisoformat(cleaned)
+        return parsed, (parsed.tzinfo is not None)
     except ValueError:
         return None
 
 
-def parse_timestamp_to_utc_ms(
-    raw_ts: str,
+def _parse_csv_stream(
+    text_stream: io.TextIOBase,
+    device_id: str,
     export_tz: tzinfo,
-    prev_naive: datetime | None = None,
-    in_fold: bool = False,
-) -> tuple[int | None, datetime | None, bool]:
-    """Parse a raw timestamp string into ``(ts_ms_utc, naive_dt, in_fold)``.
+) -> tuple[list[WeatherRow], int]:
+    """Parse a single Govee CSV text stream with monotonic DST ``fold=1`` tracking."""
+    reader = csv.reader(text_stream)
+    try:
+        raw_headers = next(reader)
+    except StopIteration:
+        return [], 0
 
-    Explicit UTC/offset timestamps (``...Z`` or ``+HH:MM``) convert directly to
-    UTC epoch milliseconds without consulting ``export_tz``. Naive local
-    timestamps are localized with ``export_tz`` and track DST fall-back
-    ``fold=1`` whenever monotonic logs cross a repeated local clock hour.
-    """
-    s = raw_ts.strip()
-    if not s:
-        return None, prev_naive, in_fold
+    headers = [_clean_header(col) for col in raw_headers]
+    ts_idx = next((i for i, h in enumerate(headers) if "timestamp" in h), None)
+    temp_idx = next((i for i, h in enumerate(headers) if "temperature" in h), None)
+    rh_idx = next((i for i, h in enumerate(headers) if "humidity" in h), None)
+    if ts_idx is None or temp_idx is None or rh_idx is None:
+        return [], 0
 
-    if _EXPLICIT_TZ_RE.search(s):
-        try:
-            dt_aware = datetime.fromisoformat(s.replace("Z", "+00:00").replace("z", "+00:00"))
-            return dt_to_utc_ms(dt_aware), prev_naive, False
-        except ValueError:
-            return None, prev_naive, in_fold
-
-    dt_naive = _parse_naive_fast(s)
-    if dt_naive is None:
-        return None, prev_naive, in_fold
-
-    next_fold = in_fold
-    if prev_naive is not None:
-        delta_sec = (dt_naive - prev_naive).total_seconds()
-        if -3900.0 <= delta_sec < 0.0:
-            next_fold = True
-        elif in_fold and delta_sec >= 0.0:
-            t0 = dt_naive.replace(tzinfo=export_tz, fold=0).utcoffset()
-            t1 = dt_naive.replace(tzinfo=export_tz, fold=1).utcoffset()
-            if t0 == t1:
-                next_fold = False
-        elif delta_sec > 7200.0:
-            next_fold = False
-
-    dt_local = dt_naive.replace(tzinfo=export_tz, fold=1 if next_fold else 0)
-    return dt_to_utc_ms(dt_local), dt_naive, next_fold
-
-
-def _parse_csv_reader(
-    reader: csv.reader,
-    default_device_id: str | None,
-    export_tz: tzinfo,
-    by_key: dict[tuple[int, str], WeatherRow],
-    start_ms: int | None = None,
-    end_ms: int | None = None,
-) -> tuple[int, int]:
-    """Consume rows from ``reader`` into ``by_key``, returning ``(raw_rows, skipped_rows)``."""
-    header = next(reader, None)
-    if not header:
-        return 0, 0
-
-    ts_idx, dev_idx, temp_idx, rh_idx = identify_govee_columns(header)
-    need_len = max(i for i in (ts_idx, dev_idx, temp_idx, rh_idx) if i is not None) + 1
-
-    min_date_str: str | None = None
-    max_date_str: str | None = None
-    if start_ms is not None:
-        min_date_str = (
-            datetime.fromtimestamp(start_ms / 1000.0, tz=timezone.utc) - timedelta(days=2)
-        ).strftime("%Y-%m-%d")
-    if end_ms is not None:
-        max_date_str = (
-            datetime.fromtimestamp(end_ms / 1000.0, tz=timezone.utc) + timedelta(days=2)
-        ).strftime("%Y-%m-%d")
-
-    raw_rows = 0
-    skipped_rows = 0
-    prev_naive_by_dev: dict[str, datetime | None] = {}
-    fold_by_dev: dict[str, bool] = {}
+    is_celsius = "celsius" in headers[temp_idx] or headers[temp_idx].endswith("_c")
+    parsed_rows: list[WeatherRow] = []
+    raw_count = 0
+    prev_naive: datetime | None = None
+    in_fold = False
+    fold_ceiling: datetime | None = None
 
     for row in reader:
-        if len(row) < need_len:
-            skipped_rows += 1
+        if len(row) <= max(ts_idx, temp_idx, rh_idx):
             continue
-        raw_ts = row[ts_idx].strip()
-        if len(raw_ts) < 10:
-            skipped_rows += 1
+        ts_res = _parse_govee_timestamp(row[ts_idx])
+        if ts_res is None:
             continue
-
-        day_prefix = raw_ts[:10]
-        if min_date_str is not None and day_prefix < min_date_str:
-            continue
-        if max_date_str is not None and day_prefix > max_date_str:
-            continue
-
-        if dev_idx is not None:
-            dev_id = row[dev_idx].strip().lower()
-            if not dev_id:
-                skipped_rows += 1
-                continue
-        else:
-            dev_id = (default_device_id or "sensor").strip().lower()
-
-        raw_rows += 1
-        ts_ms, next_naive, next_fold = parse_timestamp_to_utc_ms(
-            raw_ts,
-            export_tz=export_tz,
-            prev_naive=prev_naive_by_dev.get(dev_id),
-            in_fold=fold_by_dev.get(dev_id, False),
-        )
-        prev_naive_by_dev[dev_id] = next_naive
-        fold_by_dev[dev_id] = next_fold
-
-        if ts_ms is None:
-            skipped_rows += 1
-            continue
-        if start_ms is not None and ts_ms < start_ms:
-            continue
-        if end_ms is not None and ts_ms > end_ms:
-            continue
-
         try:
-            temp_f = float(row[temp_idx])
-            rh_pct = float(row[rh_idx])
+            temp_val = float(row[temp_idx].strip())
+            rh_val = float(row[rh_idx].strip())
         except ValueError:
-            skipped_rows += 1
             continue
 
-        if not (math.isfinite(temp_f) and math.isfinite(rh_pct)):
-            skipped_rows += 1
-            continue
-        if not (-150.0 <= temp_f <= 250.0) or not (0.0 <= rh_pct <= 100.0):
-            skipped_rows += 1
-            continue
+        raw_count += 1
+        if is_celsius:
+            temp_val = temp_val * 9.0 / 5.0 + 32.0
 
-        by_key[(ts_ms, dev_id)] = WeatherRow(
-            ts_ms=ts_ms,
-            device_id=dev_id,
-            temp_f=temp_f,
-            rh_pct=rh_pct,
+        dt_obj, is_aware = ts_res
+        if is_aware:
+            ts_ms = dt_to_utc_ms(dt_obj)
+        else:
+            if prev_naive is not None:
+                if not in_fold and dt_obj < prev_naive and (prev_naive - dt_obj).total_seconds() <= 5400:
+                    in_fold = True
+                    fold_ceiling = prev_naive
+                elif in_fold and fold_ceiling is not None and dt_obj > fold_ceiling:
+                    in_fold = False
+                    fold_ceiling = None
+            prev_naive = dt_obj
+            aware_dt = dt_obj.replace(tzinfo=export_tz, fold=1 if in_fold else 0)
+            ts_ms = dt_to_utc_ms(aware_dt)
+
+        parsed_rows.append(
+            WeatherRow(
+                device_id=device_id,
+                ts_ms=ts_ms,
+                temp_f=round(temp_val, 3),
+                rh_pct=round(rh_val, 2),
+            )
         )
 
-    return raw_rows, skipped_rows
+    return parsed_rows, raw_count
 
 
-def _finalize_parse_result(
-    source_path: Path,
-    chunks_parsed: int,
-    raw_rows: int,
-    skipped_rows: int,
-    by_key: dict[tuple[int, str], WeatherRow],
+def _finalize_govee_rows(
+    device_id: str,
+    label: str | None,
+    all_rows: list[WeatherRow],
+    raw_count: int,
 ) -> GoveeParseResult:
-    """Sort deduplicated rows and wrap them in a ``GoveeParseResult``."""
-    sorted_keys = sorted(by_key.keys())
-    rows = tuple(by_key[k] for k in sorted_keys)
-    dev_ids = tuple(sorted({r.device_id for r in rows}))
+    """Deduplicate ``WeatherRow`` items by ``ts_ms`` and sort chronologically."""
+    by_ts: dict[int, WeatherRow] = {}
+    for item in all_rows:
+        by_ts[item.ts_ms] = item
+    ordered = [by_ts[k] for k in sorted(by_ts.keys())]
+    min_ms = ordered[0].ts_ms if ordered else None
+    max_ms = ordered[-1].ts_ms if ordered else None
+    dev = DeviceRecord(
+        device_id=device_id,
+        label=label or f"Sensor {device_id.upper()}",
+        domain="weather",
+        vendor="govee",
+    )
     return GoveeParseResult(
-        source_path=source_path,
-        chunks_parsed=chunks_parsed,
-        raw_rows=raw_rows,
-        skipped_rows=skipped_rows,
-        rows=rows,
-        device_ids=dev_ids,
-        min_ts_ms=rows[0].ts_ms if rows else None,
-        max_ts_ms=rows[-1].ts_ms if rows else None,
+        device=dev,
+        rows=ordered,
+        raw_row_count=raw_count,
+        min_ts_ms=min_ms,
+        max_ts_ms=max_ms,
     )
 
 
 def parse_govee_csv_file(
-    csv_path: Path,
-    device_id: str | None,
-    export_tz: tzinfo,
-    start_ms: int | None = None,
-    end_ms: int | None = None,
+    path: Path,
+    *,
+    device_id: str | None = None,
+    label: str | None = None,
+    export_tz: tzinfo = timezone.utc,
 ) -> GoveeParseResult:
-    """Parse a standalone single-sensor Govee CSV or tall multi-device UTC CSV."""
-    if not csv_path.is_file():
-        raise FileNotFoundError(f"Weather CSV file not found: {csv_path.resolve()}")
-
-    by_key: dict[tuple[int, str], WeatherRow] = {}
-    with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
-        raw_rows, skipped_rows = _parse_csv_reader(
-            csv.reader(fh),
-            default_device_id=device_id,
-            export_tz=export_tz,
-            by_key=by_key,
-            start_ms=start_ms,
-            end_ms=end_ms,
-        )
-    return _finalize_parse_result(
-        source_path=csv_path,
-        chunks_parsed=1,
-        raw_rows=raw_rows,
-        skipped_rows=skipped_rows,
-        by_key=by_key,
-    )
+    """Parse a standalone Govee CSV export into sorted, deduplicated ``WeatherRow`` records."""
+    dev_id = (device_id or infer_govee_device_id(path)).strip().lower()
+    with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as handle:
+        rows, raw_count = _parse_csv_stream(handle, dev_id, export_tz)
+    return _finalize_govee_rows(dev_id, label, rows, raw_count)
 
 
-def parse_govee_zip(
-    zip_path: Path,
-    device_id: str,
-    export_tz: tzinfo,
+def parse_govee_zip_file(
+    path: Path,
+    *,
+    device_id: str | None = None,
+    label: str | None = None,
+    export_tz: tzinfo = timezone.utc,
 ) -> GoveeParseResult:
-    """Parse all CSV chunks inside a Govee ``.zip`` archive into canonical ``WeatherRow``s."""
-    if not zip_path.is_file():
-        raise FileNotFoundError(f"Weather ZIP archive not found: {zip_path.resolve()}")
-
-    by_key: dict[tuple[int, str], WeatherRow] = {}
-    chunks_parsed = 0
+    """Parse and deduplicate all CSV chunks inside a Govee ZIP export archive."""
+    dev_id = (device_id or infer_govee_device_id(path)).strip().lower()
+    collected: list[WeatherRow] = []
     total_raw = 0
-    total_skipped = 0
-
-    with zipfile.ZipFile(zip_path, "r") as zf:
+    with zipfile.ZipFile(path, "r") as zf:
         csv_members = sorted(
-            n for n in zf.namelist() if n.lower().endswith(".csv") and not n.startswith("__MACOSX/")
+            (info for info in zf.infolist() if not info.is_dir() and info.filename.lower().endswith(".csv")),
+            key=lambda info: info.filename.lower(),
         )
-        for member in csv_members:
-            raw_text = zf.read(member).decode("utf-8-sig", errors="replace")
-            raw_rows, skipped_rows = _parse_csv_reader(
-                csv.reader(io.StringIO(raw_text)),
-                default_device_id=device_id,
-                export_tz=export_tz,
-                by_key=by_key,
-            )
-            chunks_parsed += 1
-            total_raw += raw_rows
-            total_skipped += skipped_rows
-
-    return _finalize_parse_result(
-        source_path=zip_path,
-        chunks_parsed=chunks_parsed,
-        raw_rows=total_raw,
-        skipped_rows=total_skipped,
-        by_key=by_key,
-    )
+        for info in csv_members:
+            raw_bytes = zf.read(info)
+            stream = io.StringIO(raw_bytes.decode("utf-8-sig", errors="replace"))
+            chunk_rows, raw_cnt = _parse_csv_stream(stream, dev_id, export_tz)
+            collected.extend(chunk_rows)
+            total_raw += raw_cnt
+    return _finalize_govee_rows(dev_id, label, collected, total_raw)

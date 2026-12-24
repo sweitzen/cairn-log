@@ -1,0 +1,29 @@
+# shared/user.yml — Workstation & personal defaults (Tier 2; gitignored)
+# Overrides git-tracked config.yml across all trips on this machine; overridden by trips/<slug>/trip.yml.
+trip:
+  timezone: "UTC"
+  fallback_utc_offset_hours: 0.0
+
+paths:
+  # Leave null if exiftool is on PATH, or set an explicit binary path (e.g. "/usr/local/bin/exiftool")
+  exiftool_path: null
+  credentials_path: "credentials/credentials.json"
+  token_path: "credentials/token.json"
+  ors_api_key_path: "credentials/ors_api_key.txt"
+
+weather:
+  export_timezone: "UTC"
+  fallback_utc_offset_hours: 0.0
+
+biometrics:
+  # Reorder or add custom SQLite device/source IDs for multi-device step & HR resolution
+  source_priority:
+    - "garmin_watch"
+    - "health_connect"
+    - "fitbit"
+    - "ifit"
+    - "omron_connect"
+    - "libreview_cgm"
+  libreview:
+    home_timezone: "UTC"
+    fallback_utc_offset_hours: 0.0

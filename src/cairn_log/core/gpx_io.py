@@ -1,584 +1,537 @@
 """
-cairn-log :: Shared GPX Loading, Multi-Source Resolution & Waypoint Utilities
-=============================================================================
+cairn-log :: Unified GPX Track Loader, Priority Splicer & Kinematic Enricher
+============================================================================
 
-Single source of truth for GPX track parsing, multi-source priority resolution
-and gap splicing (``garmin_fenix`` -> ``onx`` -> ``gps_logger`` -> ``timeline``
--> ``routed``), rolling-average + hysteresis deadband elevation smoothing, time
-interpolation, track slicing, and optional ``waypoints.csv`` loading across
-``check``, ``excel``, ``units``, ``weather``, ``biometrics``, and ``maps``.
+Provides a single canonical GPX 1.1 pipeline shared across ``check``, ``excel``,
+``weather``, ``biometrics``, ``energy``, ``units``, ``maps``, and ``journal``:
+  - Classifies track sources (``garmin_watch``, ``onx``, ``custom``,
+    ``photo_routed``, ``photo_breadcrumb``) and splices temporal dropouts from
+    lower-priority backup tracks.
+  - Computes smoothed elevation, 2D and 3D distance, moving vs. stopped time,
+    rolling grade, and cumulative ascent/descent in one pass.
+  - Interpolates photo timestamps onto tracks while recording ``nearest_gap_sec``.
 """
 
 from __future__ import annotations
 
+import bisect
+from collections import defaultdict
 import csv
+from datetime import timezone
 import math
-import re
-from bisect import bisect_left
-from collections import Counter
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Sequence
+import re
+from typing import Any
 
-from cairn_log.core.geo import extract_date_str, haversine_m, m_to_ft, m_to_mi
+from cairn_log.config import CairnConfig
+from cairn_log.domain.geo import FT_PER_M, extract_date_str, haversine_m, m_to_ft, m_to_mi
 
-if TYPE_CHECKING:
-    from cairn_log.config import CairnConfig
+ACRONYM_TOKENS: frozenset[str] = frozenset({
+    "TH", "NP", "NM", "SP", "NF", "BLM", "NWR", "NHS", "NRA", "US", "AZ", "UT", "CO", "CA",
+    "TX", "NM", "NV", "OR", "WA", "MT", "WY", "ID", "NE", "NW", "SE", "SW", "NNE", "NNW",
+    "SSE", "SSW", "ENE", "ESE", "WNW", "WSW", "II", "III", "IV",
+})
+LOWERCASE_CONNECTORS: frozenset[str] = frozenset({"to", "via", "and", "of", "the", "at", "in", "on", "by"})
+PREFIX_STRIP_RE = re.compile(r"^(?:onx|fenix|garmin|photo)[-_]+", re.IGNORECASE)
+DATE_STRIP_RE = re.compile(r"^(?:20\d{2}[-_]?\d{2}[-_]?\d{2})[-_]*")
+MODE_SUFFIX_RE = re.compile(r"[-_]+(?:routed|breadcrumb)$", re.IGNORECASE)
 
 
-def pretty_route_title(gpx_filename: str) -> str:
-    """Derive a readable route title from an OnX, Fenix, GPS Logger, synthesized photo, or generic GPX filename."""
-    stem = Path(gpx_filename).stem
-    cleaned = re.sub(
-        r"^(?:(?:onx|photo|fenix|garmin|gpslogger|synth)[-_])?20\d{2}[-_]?\d{2}[-_]?\d{2}[-_]?",
-        "",
-        stem,
-        flags=re.I,
-    )
-    words = [w for w in re.split(r"[-_]+", cleaned) if w]
-    if not words:
-        return stem
-    if len(words) == 1 and words[0].lower() == "breadcrumb":
-        return "Photo Breadcrumb Track"
-    if len(words) == 1 and words[0].lower() == "routed":
-        return "Photo Routed Track"
-    title_words: list[str] = []
-    for w in words:
-        lw = w.lower()
-        if lw in {"th", "np", "nm", "sp"}:
-            title_words.append(lw.upper())
-        elif lw == "to":
-            title_words.append("to")
+def pretty_route_title(filename_or_title: str) -> str:
+    """Convert a GPX filename or stem into a clean human-readable route title."""
+    stem = Path(filename_or_title).stem if filename_or_title.lower().endswith(".gpx") else filename_or_title
+    cleaned = PREFIX_STRIP_RE.sub("", stem.strip())
+    cleaned = DATE_STRIP_RE.sub("", cleaned)
+    # Strip optional HHMM time prefix on multi-activity Garmin exports
+    cleaned = re.sub(r"^\d{4}[-_]+", "", cleaned)
+    cleaned = MODE_SUFFIX_RE.sub("", cleaned)
+    tokens = [tok for tok in re.split(r"[-_\s]+", cleaned) if tok]
+    if not tokens:
+        return "Route Track"
+
+    words: list[str] = []
+    for idx, tok in enumerate(tokens):
+        up = tok.upper()
+        low = tok.lower()
+        if up in ACRONYM_TOKENS:
+            words.append(up)
+        elif idx > 0 and low in LOWERCASE_CONNECTORS:
+            words.append(low)
         else:
-            title_words.append(w.capitalize())
-    return " ".join(title_words)
+            words.append(tok.capitalize())
+    return " ".join(words)
 
 
-def detect_gpx_source_tag(gpx_path: Path, gpx: object | None = None) -> tuple[str, str]:
-    """Classify a GPX file into ``(gpx_source_tag, gpx_source_mode)``."""
-    name_low = gpx_path.name.lower()
-    desc_low = str(getattr(gpx, "description", None) or "").lower()
-    kw_low = str(getattr(gpx, "keywords", None) or "").lower()
-    creator_low = str(getattr(gpx, "creator", None) or "").lower()
-    meta_blob = " ".join((desc_low, kw_low, creator_low, name_low))
+def classify_gpx_source_tag(path: Path, gpx_obj: Any) -> str:
+    """Classify a GPX file into a canonical ``gpx.source_priority`` source tag."""
+    low_name = path.name.lower()
+    creator = str(getattr(gpx_obj, "creator", "") or "").lower()
+    keywords = str(getattr(gpx_obj, "keywords", "") or "").lower()
+    desc = str(getattr(gpx_obj, "description", "") or "").lower()
 
-    if "mode=breadcrumb" in meta_blob or "photo-gpx,breadcrumb" in meta_blob or (
-        name_low.startswith("photo-") and "breadcrumb" in name_low
-    ):
-        source_mode = "breadcrumb"
-    elif "mode=routed" in meta_blob or "photo-gpx,routed" in meta_blob or (
-        name_low.startswith("photo-") and "routed" in name_low
-    ):
-        source_mode = "routed"
-    else:
-        source_mode = "recorded"
-
-    if (
-        name_low.startswith(("fenix-", "fenix_", "garmin-", "garmin_"))
-        or "garmin" in creator_low
-        or "fenix" in creator_low
-        or "garmin_fenix" in kw_low
-    ):
-        source_tag = "garmin_fenix"
-    elif name_low.startswith(("onx-", "onx_")) or "onx" in creator_low:
-        source_tag = "onx"
-    elif (
-        name_low.startswith(("gpslogger-", "gpslogger_", "gps_logger-"))
-        or "gpslogger" in creator_low
-        or "gps logger" in creator_low
-    ):
-        source_tag = "gps_logger"
-    elif (
-        name_low.startswith(("timeline-", "synth-timeline-"))
-        or ("timeline" in meta_blob and source_mode != "recorded")
-        or ("timeline_pts=" in desc_low and "timeline_pts=0" not in desc_low and source_mode == "breadcrumb")
-    ):
-        source_tag = "timeline"
-    elif source_mode == "routed":
-        source_tag = "routed"
-    elif source_mode == "breadcrumb":
-        source_tag = "breadcrumb"
-    else:
-        source_tag = "recorded"
-
-    return source_tag, source_mode
+    if low_name.startswith(("garmin-", "fenix-")) or "garmin" in creator or "fenix" in creator:
+        return "garmin_watch"
+    if low_name.startswith("onx-") or "onx" in creator:
+        return "onx"
+    if low_name.startswith("photo-") or "photo-gpx" in keywords:
+        if "breadcrumb" in low_name or "mode=breadcrumb" in desc or "breadcrumb" in keywords:
+            return "photo_breadcrumb"
+        return "photo_routed"
+    return "custom"
 
 
-def gpx_source_rank(source_tag: str, priority: Sequence[str]) -> tuple[int, str]:
-    """Return a sort key ranking ``source_tag`` according to ``gpx.source_priority``."""
-    low = source_tag.strip().lower()
-    prio_list = [p.strip().lower() for p in priority]
-    if low in prio_list:
-        return (prio_list.index(low), low)
-    if low == "recorded":
-        for idx, p in enumerate(prio_list):
-            if p in ("timeline", "routed", "breadcrumb"):
-                return (idx, low)
-    return (len(prio_list), low)
+def is_breadcrumb_gpx(gpx_dict: dict[str, Any]) -> bool:
+    """Return ``True`` if ``gpx_dict`` represents an unrouted point-to-point breadcrumb track."""
+    return bool(gpx_dict.get("is_breadcrumb")) or gpx_dict.get("gpx_source_tag") == "photo_breadcrumb"
 
 
-def format_gpx_provenance(gpx: dict) -> str:
-    """Format a compact provenance label such as ``92% garmin_fenix + 8% onx``."""
-    prov = gpx.get("source_provenance")
-    if not isinstance(prov, dict) or not prov:
-        return str(gpx.get("gpx_source_tag") or "recorded")
-    ordered = sorted(prov.items(), key=lambda kv: (-kv[1], kv[0]))
-    if len(ordered) == 1:
-        return ordered[0][0]
-    return " + ".join(f"{int(round(frac * 100))}% {src}" for src, frac in ordered if frac > 0)
+def format_gpx_provenance(gpx_dict: dict[str, Any]) -> str:
+    """Format single-source or spliced multi-source GPX provenance for reports and manifests."""
+    primary = str(gpx_dict.get("gpx_source_tag") or "custom")
+    spliced = gpx_dict.get("spliced_sources") or []
+    prov = gpx_dict.get("source_provenance") or {}
+    if not spliced or len(prov) <= 1:
+        return primary
+    parts = [f"{src} {frac * 100.0:.0f}%" for src, frac in prov.items()]
+    return f"{primary} (multi-source spliced: {', '.join(parts)})"
 
 
-def is_breadcrumb_gpx(gpx: dict) -> bool:
-    """Return ``True`` if ``gpx`` was synthesized in point-to-point breadcrumb mode."""
-    if gpx.get("gpx_source_mode") == "breadcrumb":
-        return True
-    name_low = str(gpx.get("name") or "").lower()
-    desc_low = str(gpx.get("gpx_description") or "").lower()
-    return ("mode=breadcrumb" in desc_low) or (name_low.startswith("photo-") and "breadcrumb" in name_low)
+def _enrich_kinematics(
+    raw_pts: list[dict[str, Any]],
+    *,
+    path: Path,
+    route_title: str,
+    primary_source_tag: str,
+    spliced_sources: list[str],
+    waypoints: list[dict[str, Any]],
+    cfg: CairnConfig,
+) -> dict[str, Any]:
+    """Compute smoothed elevations, 2D/3D distances, speeds, grades, and summary totals."""
+    local_tz = cfg.trip.tz
+    smooth_win = max(1, cfg.telemetry.ele_smooth_window)
+    moving_min_mph = cfg.telemetry.moving_speed_min_mph
 
+    raw_pts.sort(key=lambda p: p["ts"])
+    deduped: list[dict[str, Any]] = []
+    for pt in raw_pts:
+        if deduped and pt["ts"] <= deduped[-1]["ts"]:
+            continue
+        deduped.append(pt)
 
-def min_dist_to_track_ft(gpx_pts: list[dict], lat: float, lon: float) -> float:
-    """Return the shortest spatial distance (in feet) from ``(lat, lon)`` to a GPX track."""
-    cos_lat = math.cos(math.radians(lat))
-    best_pt = min(
-        gpx_pts,
-        key=lambda p: (p["lat"] - lat) ** 2 + ((p["lon"] - lon) * cos_lat) ** 2,
-    )
-    return m_to_ft(haversine_m(lat, lon, best_pt["lat"], best_pt["lon"]))
-
-
-def _compute_track_stats(
-    pts: list[dict],
-    local_tz,
-    ele_win: int,
-    ele_deadband: float,
-    fallback_filename: str,
-) -> dict:
-    """Sort ``pts`` chronologically and compute cumulative distance, smoothed elevation, gain/loss, and gaps."""
-    pts.sort(key=lambda p: p["ts"])
+    raw_eles = [p.get("ele_ft") for p in deduped]
+    half = smooth_win // 2
+    for idx, pt in enumerate(deduped):
+        lo = max(0, idx - half)
+        hi = min(len(deduped), idx + half + 1)
+        win_vals = [e for e in raw_eles[lo:hi] if e is not None]
+        pt["smooth_ele_ft"] = (sum(win_vals) / len(win_vals)) if win_vals else pt.get("ele_ft")
+        pt["time_local"] = pt["time_utc"].astimezone(local_tz)
 
     cum_m = 0.0
+    cum_3d_m = 0.0
+    cum_gain_ft = 0.0
+    cum_loss_ft = 0.0
+    moving_sec = 0.0
+    max_speed_mph = 0.0
     max_gap_sec = 0.0
-    dates_seen: set[str] = set()
-    for i, pt in enumerate(pts):
-        dates_seen.add(pt["time_utc"].astimezone(local_tz).strftime("%Y-%m-%d"))
-        if i > 0:
-            prev = pts[i - 1]
-            cum_m += haversine_m(prev["lat"], prev["lon"], pt["lat"], pt["lon"])
-            gap = pt["ts"] - prev["ts"]
-            if gap > max_gap_sec:
-                max_gap_sec = gap
+    source_counts: dict[str, int] = defaultdict(int)
+
+    for idx, pt in enumerate(deduped):
+        src_t = str(pt.get("source_tag") or primary_source_tag)
+        pt["source_tag"] = src_t
+        source_counts[src_t] += 1
+
+        if idx == 0:
+            pt["step_dist_m"] = 0.0
+            pt["step_dist_3d_m"] = 0.0
+            pt["step_dt_sec"] = 0.0
+            pt["speed_mph"] = 0.0
+            pt["grade_pct"] = 0.0
+            pt["is_moving"] = False
+        else:
+            prev = deduped[idx - 1]
+            d_2d = haversine_m(prev["lat"], prev["lon"], pt["lat"], pt["lon"])
+            dt_s = max(0.0, pt["ts"] - prev["ts"])
+            max_gap_sec = max(max_gap_sec, dt_s)
+
+            e0_ft = prev.get("smooth_ele_ft")
+            e1_ft = pt.get("smooth_ele_ft")
+            de_ft = (e1_ft - e0_ft) if (e0_ft is not None and e1_ft is not None) else 0.0
+            de_m = de_ft / FT_PER_M
+            d_3d = math.hypot(d_2d, de_m)
+
+            cum_m += d_2d
+            cum_3d_m += d_3d
+            if de_ft > 0.0:
+                cum_gain_ft += de_ft
+            elif de_ft < 0.0:
+                cum_loss_ft += abs(de_ft)
+
+            spd_mph = (m_to_mi(d_2d) / (dt_s / 3600.0)) if dt_s > 0.0 else 0.0
+            is_mov = spd_mph >= moving_min_mph and dt_s <= 600.0
+            if is_mov:
+                moving_sec += dt_s
+                if spd_mph < 120.0:
+                    max_speed_mph = max(max_speed_mph, spd_mph)
+
+            grade_pct = ((de_m / d_2d) * 100.0) if d_2d >= 2.0 else 0.0
+            pt["step_dist_m"] = d_2d
+            pt["step_dist_3d_m"] = d_3d
+            pt["step_dt_sec"] = dt_s
+            pt["speed_mph"] = spd_mph
+            pt["grade_pct"] = max(-85.0, min(85.0, grade_pct))
+            pt["is_moving"] = is_mov
+
+        pt["cum_m"] = cum_m
+        pt["cum_3d_m"] = cum_3d_m
         pt["cum_mi"] = m_to_mi(cum_m)
+        pt["cum_3d_mi"] = m_to_mi(cum_3d_m)
+        pt["cum_gain_ft"] = cum_gain_ft
+        pt["cum_loss_ft"] = cum_loss_ft
 
-    raw_eles = [p["ele_ft"] for p in pts]
-    half = ele_win // 2
-    smooth_eles: list[float | None] = []
-    for i in range(len(pts)):
-        lo = max(0, i - half)
-        hi = min(len(pts), i + half + 1)
-        vals = [e for e in raw_eles[lo:hi] if e is not None]
-        smooth_eles.append(sum(vals) / len(vals) if vals else None)
+    n_total = max(1, len(deduped))
+    provenance = {src: cnt / n_total for src, cnt in source_counts.items()}
 
-    cum_gain = 0.0
-    cum_loss = 0.0
-    anchor = next((e for e in smooth_eles if e is not None), None)
-    for pt, s_ele in zip(pts, smooth_eles):
-        if s_ele is not None and anchor is not None:
-            diff = s_ele - anchor
-            if diff >= ele_deadband:
-                cum_gain += diff
-                anchor = s_ele
-            elif diff <= -ele_deadband:
-                cum_loss += -diff
-                anchor = s_ele
-        pt["smooth_ele_ft"] = s_ele
-        pt["cum_gain_ft"] = cum_gain
-        pt["cum_loss_ft"] = cum_loss
+    start_utc = deduped[0]["time_utc"]
+    end_utc = deduped[-1]["time_utc"]
+    start_local = deduped[0]["time_local"]
+    end_local = deduped[-1]["time_local"]
+    elapsed_sec = max(0.0, (end_utc - start_utc).total_seconds())
+    stopped_sec = max(0.0, elapsed_sec - moving_sec)
+    total_mi = m_to_mi(cum_m)
+    total_3d_mi = m_to_mi(cum_3d_m)
 
-    dates_local = sorted(dates_seen)
-    if not dates_local:
-        fn_date = extract_date_str(fallback_filename)
-        if fn_date:
-            dates_local = [fn_date]
+    valid_eles = [p["smooth_ele_ft"] for p in deduped if p["smooth_ele_ft"] is not None]
+    start_ele_ft = valid_eles[0] if valid_eles else 0.0
+    end_ele_ft = valid_eles[-1] if valid_eles else 0.0
+    min_ele_ft = min(valid_eles) if valid_eles else 0.0
+    max_ele_ft = max(valid_eles) if valid_eles else 0.0
 
-    start_ele = next((p["ele_ft"] for p in pts if p["ele_ft"] is not None), None)
-    end_ele = next((p["ele_ft"] for p in reversed(pts) if p["ele_ft"] is not None), None)
-    all_eles = [p["ele_ft"] for p in pts if p["ele_ft"] is not None]
+    fn_date = extract_date_str(path.name)
+    date_local = fn_date or start_local.strftime("%Y-%m-%d")
 
     return {
-        "points": pts,
-        "ts": [p["ts"] for p in pts],
-        "dates_local": dates_local,
-        "date_local": dates_local[0] if dates_local else None,
+        "path": path,
+        "filename": path.name,
+        "date_local": date_local,
+        "route_title": route_title,
+        "gpx_source_tag": primary_source_tag,
+        "is_breadcrumb": primary_source_tag == "photo_breadcrumb",
+        "spliced_sources": spliced_sources,
+        "source_provenance": provenance,
         "max_gap_min": max_gap_sec / 60.0,
-        "total_mi": pts[-1]["cum_mi"] if pts else 0.0,
-        "start_ele_ft": start_ele,
-        "end_ele_ft": end_ele,
-        "min_ele_ft": min(all_eles) if all_eles else None,
-        "max_ele_ft": max(all_eles) if all_eles else None,
-        "total_gain_ft": cum_gain,
-        "total_loss_ft": cum_loss,
-        "start_local": pts[0]["time_utc"].astimezone(local_tz) if pts else None,
-        "end_local": pts[-1]["time_utc"].astimezone(local_tz) if pts else None,
+        "points": deduped,
+        "ts_index": [p["ts"] for p in deduped],
+        "waypoints": waypoints,
+        "start_utc": start_utc,
+        "end_utc": end_utc,
+        "start_local": start_local,
+        "end_local": end_local,
+        "elapsed_sec": elapsed_sec,
+        "moving_sec": moving_sec,
+        "stopped_sec": stopped_sec,
+        "total_m": cum_m,
+        "total_3d_m": cum_3d_m,
+        "total_mi": total_mi,
+        "total_3d_mi": total_3d_mi,
+        "start_ele_ft": start_ele_ft,
+        "end_ele_ft": end_ele_ft,
+        "min_ele_ft": min_ele_ft,
+        "max_ele_ft": max_ele_ft,
+        "total_gain_ft": cum_gain_ft,
+        "total_loss_ft": cum_loss_ft,
+        "avg_speed_mph": (total_mi / (elapsed_sec / 3600.0)) if elapsed_sec > 0.0 else 0.0,
+        "avg_moving_speed_mph": (total_mi / (moving_sec / 3600.0)) if moving_sec > 0.0 else 0.0,
+        "max_speed_mph": max_speed_mph,
     }
 
 
-def load_gpx_file(
-    gpx_path: Path,
-    cfg: CairnConfig,
-    tolerate_errors: bool = False,
-) -> dict:
-    """Parse one GPX file into sorted trackpoints with cumulative distance, climb/loss, source tag, and gap stats."""
+def load_gpx_file(path: Path, cfg: CairnConfig) -> dict[str, Any]:
+    """Parse a single GPX 1.1 file and return a kinematically enriched track dictionary."""
     import gpxpy
 
-    local_tz = cfg.trip.tz
-    ele_win = cfg.telemetry.ele_smooth_window
-    ele_deadband = cfg.telemetry.ele_deadband_ft
+    with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
+        gpx_obj = gpxpy.parse(handle)
 
-    empty_info = {
-        "path": gpx_path,
-        "name": gpx_path.name,
-        "route_title": pretty_route_title(gpx_path.name),
-        "gpx_source_mode": "recorded",
-        "gpx_source_tag": "recorded",
-        "source_provenance": {"recorded": 1.0},
-        "merged_files": [gpx_path.name],
-        "spliced_sources": [],
-        "gpx_description": None,
-        "points": [],
-        "ts": [],
-        "waypoints": [],
-        "segments": 0,
-        "skipped_no_time": 0,
-        "dates_local": [],
-        "date_local": None,
-        "max_gap_min": 0.0,
-        "total_mi": 0.0,
-        "start_ele_ft": None,
-        "end_ele_ft": None,
-        "min_ele_ft": None,
-        "max_ele_ft": None,
-        "total_gain_ft": 0.0,
-        "total_loss_ft": 0.0,
-        "start_local": None,
-        "end_local": None,
-        "error": None,
-    }
+    src_tag = classify_gpx_source_tag(path, gpx_obj)
+    raw_pts: list[dict[str, Any]] = []
+    seg_counter = 0
+    first_trk_name: str | None = None
 
-    try:
-        with gpx_path.open("r", encoding="utf-8", errors="replace") as f:
-            gpx = gpxpy.parse(f)
-    except Exception as exc:
-        if tolerate_errors:
-            empty_info["error"] = str(exc)
-            return empty_info
-        raise
-
-    source_tag, source_mode = detect_gpx_source_tag(gpx_path, gpx)
-
-    gpx_waypoints: list[dict] = []
-    for wpt in gpx.waypoints:
-        if wpt.name:
-            gpx_waypoints.append(
-                {
-                    "name": wpt.name.strip(),
-                    "lat": wpt.latitude,
-                    "lon": wpt.longitude,
-                    "ele_ft": m_to_ft(wpt.elevation) if wpt.elevation is not None else None,
-                }
-            )
-
-    pts: list[dict] = []
-    segments = 0
-    skipped_no_time = 0
-    for track in gpx.tracks:
-        for seg in track.segments:
-            segments += 1
+    for trk in gpx_obj.tracks:
+        if not first_trk_name and getattr(trk, "name", None):
+            first_trk_name = str(trk.name).strip()
+        for seg in trk.segments:
+            seg_counter += 1
             for pt in seg.points:
                 if pt.time is None:
-                    skipped_no_time += 1
                     continue
-                dt_utc = (
+                t_utc = (
                     pt.time.astimezone(timezone.utc)
-                    if pt.time.tzinfo
+                    if pt.time.tzinfo is not None
                     else pt.time.replace(tzinfo=timezone.utc)
                 )
-                pts.append(
+                ele_m = float(pt.elevation) if pt.elevation is not None else None
+                raw_pts.append(
                     {
-                        "time_utc": dt_utc,
-                        "ts": dt_utc.timestamp(),
-                        "lat": pt.latitude,
-                        "lon": pt.longitude,
-                        "ele_ft": m_to_ft(pt.elevation) if pt.elevation is not None else None,
-                        "source_tag": source_tag,
+                        "lat": float(pt.latitude),
+                        "lon": float(pt.longitude),
+                        "ele_m": ele_m,
+                        "ele_ft": m_to_ft(ele_m) if ele_m is not None else None,
+                        "time_utc": t_utc,
+                        "ts": t_utc.timestamp(),
+                        "seg_index": seg_counter,
+                        "source_tag": src_tag,
                     }
                 )
 
-    stats = _compute_track_stats(pts, local_tz, ele_win, ele_deadband, gpx_path.name)
-    return {
-        "path": gpx_path,
-        "name": gpx_path.name,
-        "route_title": pretty_route_title(gpx_path.name),
-        "gpx_source_mode": source_mode,
-        "gpx_source_tag": source_tag,
-        "source_provenance": {source_tag: 1.0},
-        "merged_files": [gpx_path.name],
-        "spliced_sources": [],
-        "gpx_description": (getattr(gpx, "description", None) or "").strip() or None,
-        "waypoints": gpx_waypoints,
-        "segments": segments,
-        "skipped_no_time": skipped_no_time,
-        "error": None,
-        **stats,
-    }
+    if not raw_pts:
+        raise ValueError(f"GPX file '{path.name}' contains zero timestamped trackpoints.")
+
+    waypoints: list[dict[str, Any]] = []
+    for wpt in getattr(gpx_obj, "waypoints", []) or []:
+        w_name = str(getattr(wpt, "name", "") or "").strip()
+        if w_name and not w_name.lower().startswith("stop "):
+            w_ele_m = float(wpt.elevation) if getattr(wpt, "elevation", None) is not None else None
+            waypoints.append(
+                {
+                    "name": w_name,
+                    "lat": float(wpt.latitude),
+                    "lon": float(wpt.longitude),
+                    "ele_ft": m_to_ft(w_ele_m) if w_ele_m is not None else None,
+                    "description": str(getattr(wpt, "description", "") or "").strip(),
+                    "source": path.name,
+                }
+            )
+
+    pretty_from_file = pretty_route_title(path.name)
+    if first_trk_name and not re.search(r"photo (?:routed|breadcrumb) track", first_trk_name, re.IGNORECASE):
+        if first_trk_name.lower().endswith(".gpx") or "-" in first_trk_name or "_" in first_trk_name:
+            route_title = pretty_route_title(first_trk_name)
+        else:
+            route_title = first_trk_name
+    else:
+        route_title = pretty_from_file
+
+    return _enrich_kinematics(
+        raw_pts,
+        path=path,
+        route_title=route_title,
+        primary_source_tag=src_tag,
+        spliced_sources=[],
+        waypoints=waypoints,
+        cfg=cfg,
+    )
 
 
-def _find_splice_windows(primary_pts: list[dict], gap_sec: float) -> list[tuple[float, float]]:
-    """Return ``(win_start_ts, win_end_ts)`` intervals representing leading, internal, and trailing gaps."""
-    if not primary_pts:
-        return [(-float("inf"), float("inf"))]
-    windows: list[tuple[float, float]] = [
-        (-float("inf"), primary_pts[0]["ts"] - 1.0),
-    ]
-    for prev, curr in zip(primary_pts, primary_pts[1:]):
-        if (curr["ts"] - prev["ts"]) >= gap_sec:
-            windows.append((prev["ts"] + 1.0, curr["ts"] - 1.0))
-    windows.append((primary_pts[-1]["ts"] + 1.0, float("inf")))
-    return windows
+def _rank_source(tag: str, priority: tuple[str, ...]) -> int:
+    """Return integer priority rank for ``tag`` (smaller is higher priority)."""
+    if tag in priority:
+        return priority.index(tag)
+    return len(priority) + 1
 
 
-def resolve_day_gpx_tracks(tracks: Sequence[dict], cfg: CairnConfig) -> list[dict]:
-    """Resolve competing same-day GPX tracks via ``cfg.gpx.source_priority`` and optional gap splicing."""
-    valid = [t for t in tracks if not t.get("error") and t.get("date_local")]
-    if not valid:
+def load_gpx_dir_resolved(gpx_dir: Path, cfg: CairnConfig) -> list[dict[str, Any]]:
+    """Load all daily GPX files in ``gpx_dir``, resolving source priority and splicing temporal gaps."""
+    if not gpx_dir.is_dir():
         return []
 
-    by_date: dict[str, list[dict]] = {}
-    for trk in valid:
-        by_date.setdefault(trk["date_local"], []).append(trk)
+    by_date: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for gf in sorted(gpx_dir.glob("*.gpx")):
+        if gf.name.lower().endswith("_annotated.gpx") or gf.name.lower() == "trip_annotated.gpx":
+            continue
+        try:
+            parsed = load_gpx_file(gf, cfg)
+            by_date[parsed["date_local"]].append(parsed)
+        except (OSError, ValueError):
+            continue
 
+    resolved_days: list[dict[str, Any]] = []
     prio = cfg.gpx.source_priority
-    do_splice = cfg.gpx.splice_gaps
-    gap_sec = cfg.gpx.gap_splice_min * 60.0
-    local_tz = cfg.trip.tz
-    ele_win = cfg.telemetry.ele_smooth_window
-    ele_deadband = cfg.telemetry.ele_deadband_ft
+    min_gap_s = cfg.gpx.min_gap_to_splice_sec
+    buf_s = cfg.gpx.splice_buffer_sec
 
-    resolved_days: list[dict] = []
-    for d_key in sorted(by_date.keys()):
+    for date_str in sorted(by_date.keys()):
         candidates = sorted(
-            by_date[d_key],
-            key=lambda t: (
-                gpx_source_rank(t.get("gpx_source_tag") or "recorded", prio),
-                -len(t.get("points") or []),
-                str(t.get("name") or ""),
-            ),
+            by_date[date_str],
+            key=lambda g: (_rank_source(g["gpx_source_tag"], prio), -len(g["points"]), g["filename"]),
         )
         primary = candidates[0]
-        if len(candidates) == 1 or not do_splice:
+        if len(candidates) == 1 or not cfg.gpx.splice_gaps:
             resolved_days.append(primary)
             continue
 
-        combined_pts: list[dict] = [dict(p) for p in primary["points"]]
-        merged_files = list(primary.get("merged_files") or [primary["name"]])
-        spliced_sources: list[str] = []
-        seen_wpt_names = {w["name"] for w in primary.get("waypoints") or []}
-        combined_wpts = list(primary.get("waypoints") or [])
+        merged_pts = [dict(p) for p in primary["points"]]
+        spliced_tags: list[str] = []
+        merged_wpts = list(primary["waypoints"])
+        seen_wpt_names = {w["name"].lower() for w in merged_wpts}
 
-        for fallback in candidates[1:]:
-            fb_pts = fallback.get("points") or []
-            if not fb_pts:
+        for backup in candidates[1:]:
+            b_tag = backup["gpx_source_tag"]
+            if b_tag == "photo_breadcrumb" and primary["gpx_source_tag"] in ("garmin_watch", "onx"):
                 continue
-            windows = _find_splice_windows(combined_pts, gap_sec)
-            added_from_fb: list[dict] = []
 
-            for w_lo, w_hi in windows:
-                seg_pts = [p for p in fb_pts if w_lo <= p["ts"] <= w_hi]
-                if not seg_pts:
-                    continue
-                if math.isinf(w_lo):
-                    if combined_pts and (combined_pts[0]["ts"] - seg_pts[0]["ts"]) < gap_sec:
-                        continue
-                elif math.isinf(w_hi):
-                    if combined_pts and (seg_pts[-1]["ts"] - combined_pts[-1]["ts"]) < gap_sec:
-                        continue
-                for sp in seg_pts:
-                    added_from_fb.append(dict(sp))
+            for w in backup["waypoints"]:
+                if w["name"].lower() not in seen_wpt_names:
+                    merged_wpts.append(w)
+                    seen_wpt_names.add(w["name"].lower())
 
-            if added_from_fb:
-                combined_pts.extend(added_from_fb)
-                combined_pts.sort(key=lambda p: p["ts"])
-                fb_name = fallback["name"]
-                if fb_name not in merged_files:
-                    merged_files.append(fb_name)
-                fb_tag = str(fallback.get("gpx_source_tag") or "recorded")
-                if fb_tag not in spliced_sources:
-                    spliced_sources.append(fb_tag)
-                for w in fallback.get("waypoints") or []:
-                    if w["name"] not in seen_wpt_names:
-                        seen_wpt_names.add(w["name"])
-                        combined_wpts.append(w)
+            merged_pts.sort(key=lambda p: p["ts"])
+            added_from_backup = False
+            b_pts = backup["points"]
 
-        if not spliced_sources:
+            # Leading pre-start gap
+            if (merged_pts[0]["ts"] - b_pts[0]["ts"]) >= min_gap_s:
+                cutoff = merged_pts[0]["ts"] - buf_s
+                lead = [dict(bp) for bp in b_pts if bp["ts"] <= cutoff]
+                if lead:
+                    merged_pts.extend(lead)
+                    added_from_backup = True
+
+            # Internal temporal dropouts
+            cur_sorted = sorted(merged_pts, key=lambda p: p["ts"])
+            for idx in range(len(cur_sorted) - 1):
+                t0 = cur_sorted[idx]["ts"]
+                t1 = cur_sorted[idx + 1]["ts"]
+                if (t1 - t0) >= min_gap_s:
+                    fill = [dict(bp) for bp in b_pts if (t0 + buf_s) <= bp["ts"] <= (t1 - buf_s)]
+                    if fill:
+                        merged_pts.extend(fill)
+                        added_from_backup = True
+
+            # Trailing post-end gap
+            cur_end = max(p["ts"] for p in merged_pts)
+            if (b_pts[-1]["ts"] - cur_end) >= min_gap_s:
+                tail = [dict(bp) for bp in b_pts if bp["ts"] >= (cur_end + buf_s)]
+                if tail:
+                    merged_pts.extend(tail)
+                    added_from_backup = True
+
+            if added_from_backup and b_tag not in spliced_tags:
+                spliced_tags.append(b_tag)
+
+        if not spliced_tags:
             resolved_days.append(primary)
-            continue
-
-        stats = _compute_track_stats(combined_pts, local_tz, ele_win, ele_deadband, primary["name"])
-        src_counts = Counter(p.get("source_tag") or primary.get("gpx_source_tag") or "recorded" for p in stats["points"])
-        tot_pts = max(1, len(stats["points"]))
-        provenance = {src: cnt / tot_pts for src, cnt in src_counts.items()}
-
-        merged_track = dict(primary)
-        merged_track.update(stats)
-        merged_track["waypoints"] = combined_wpts
-        merged_track["source_provenance"] = provenance
-        merged_track["merged_files"] = merged_files
-        merged_track["spliced_sources"] = spliced_sources
-        resolved_days.append(merged_track)
+        else:
+            recomputed = _enrich_kinematics(
+                merged_pts,
+                path=primary["path"],
+                route_title=primary["route_title"],
+                primary_source_tag=primary["gpx_source_tag"],
+                spliced_sources=spliced_tags,
+                waypoints=merged_wpts,
+                cfg=cfg,
+            )
+            recomputed["date_local"] = date_str
+            resolved_days.append(recomputed)
 
     return resolved_days
 
 
-def load_gpx_dir_resolved(
-    gpx_dir: Path,
-    cfg: CairnConfig,
-    tolerate_errors: bool = False,
-) -> list[dict]:
-    """Load all ``*.gpx`` files in ``gpx_dir`` and resolve same-day tracks by priority & gap splicing."""
-    if not gpx_dir.is_dir():
-        return []
-    raw_tracks = [load_gpx_file(gf, cfg, tolerate_errors=tolerate_errors) for gf in sorted(gpx_dir.glob("*.gpx"))]
-    return resolve_day_gpx_tracks(raw_tracks, cfg)
+def interpolate_gpx(gpx_dict: dict[str, Any], ts: float) -> dict[str, Any]:
+    """Interpolate ``(lat, lon, ele_ft, cum_mi, phase, nearest_gap_sec)`` at Unix timestamp ``ts``."""
+    pts = gpx_dict["points"]
+    ts_list = gpx_dict.get("ts_index") or [p["ts"] for p in pts]
 
-
-def interpolate_gpx(gpx: dict, target_ts: float) -> dict:
-    """Interpolate trail position, mileage, elevation, and climb/loss at ``target_ts``."""
-    pts = gpx["points"]
-    ts_list = gpx["ts"]
-
-    if target_ts <= ts_list[0]:
-        p = pts[0]
+    if ts <= ts_list[0]:
+        p0 = pts[0]
         return {
-            "phase": "PRE",
-            "lat": p["lat"],
-            "lon": p["lon"],
-            "ele_ft": p["ele_ft"],
+            "gpx_lat": p0["lat"],
+            "gpx_lon": p0["lon"],
+            "ele_ft": p0["smooth_ele_ft"],
             "cum_mi": 0.0,
-            "cum_gain_ft": 0.0,
-            "cum_loss_ft": 0.0,
+            "phase": "PRE",
+            "nearest_gap_sec": max(0.0, ts_list[0] - ts),
         }
-    if target_ts >= ts_list[-1]:
-        p = pts[-1]
+
+    if ts >= ts_list[-1]:
+        p_last = pts[-1]
         return {
+            "gpx_lat": p_last["lat"],
+            "gpx_lon": p_last["lon"],
+            "ele_ft": p_last["smooth_ele_ft"],
+            "cum_mi": p_last["cum_mi"],
             "phase": "POST",
-            "lat": p["lat"],
-            "lon": p["lon"],
-            "ele_ft": p["ele_ft"],
-            "cum_mi": p["cum_mi"],
-            "cum_gain_ft": p["cum_gain_ft"],
-            "cum_loss_ft": p["cum_loss_ft"],
+            "nearest_gap_sec": max(0.0, ts - ts_list[-1]),
         }
 
-    idx = bisect_left(ts_list, target_ts)
-    p0, p1 = pts[idx - 1], pts[idx]
-    span = p1["ts"] - p0["ts"]
-    frac = (target_ts - p0["ts"]) / span if span > 0 else 0.0
+    hi = bisect.bisect_right(ts_list, ts)
+    lo = max(0, hi - 1)
+    p0 = pts[lo]
+    p1 = pts[min(len(pts) - 1, hi)]
+    span = max(1e-6, p1["ts"] - p0["ts"])
+    frac = max(0.0, min(1.0, (ts - p0["ts"]) / span))
 
-    ele = None
-    if p0["ele_ft"] is not None and p1["ele_ft"] is not None:
-        ele = p0["ele_ft"] + frac * (p1["ele_ft"] - p0["ele_ft"])
-    elif p0["ele_ft"] is not None:
-        ele = p0["ele_ft"]
-    elif p1["ele_ft"] is not None:
-        ele = p1["ele_ft"]
-
+    lat = p0["lat"] + frac * (p1["lat"] - p0["lat"])
+    lon = p0["lon"] + frac * (p1["lon"] - p0["lon"])
+    e0, e1 = p0["smooth_ele_ft"], p1["smooth_ele_ft"]
+    ele_ft = (e0 + frac * (e1 - e0)) if (e0 is not None and e1 is not None) else (e0 if e0 is not None else e1)
+    cum_mi = p0["cum_mi"] + frac * (p1["cum_mi"] - p0["cum_mi"])
     return {
-        "phase": "TRAIL",
-        "lat": p0["lat"] + frac * (p1["lat"] - p0["lat"]),
-        "lon": p0["lon"] + frac * (p1["lon"] - p0["lon"]),
-        "ele_ft": ele,
-        "cum_mi": p0["cum_mi"] + frac * (p1["cum_mi"] - p0["cum_mi"]),
-        "cum_gain_ft": p0["cum_gain_ft"] + frac * (p1["cum_gain_ft"] - p0["cum_gain_ft"]),
-        "cum_loss_ft": p0["cum_loss_ft"] + frac * (p1["cum_loss_ft"] - p0["cum_loss_ft"]),
+        "gpx_lat": lat,
+        "gpx_lon": lon,
+        "ele_ft": ele_ft,
+        "cum_mi": cum_mi,
+        "phase": "TRACK",
+        "nearest_gap_sec": p1["ts"] - p0["ts"],
     }
 
 
-def interpolate_gpx_strict(gpx: dict, target_ts: float) -> dict | None:
-    """Linearly interpolate GPX position & elevation ONLY when ``target_ts`` lies inside the track window."""
-    if not gpx["ts"] or target_ts < gpx["ts"][0] or target_ts > gpx["ts"][-1]:
-        return None
-    return interpolate_gpx(gpx, target_ts)
+def interpolate_gpx_strict(gpx_dict: dict[str, Any], ts: float) -> dict[str, Any]:
+    """Interpolate ``ts`` against ``gpx_dict``, preserving exact gap diagnostics for alignment auditing."""
+    return interpolate_gpx(gpx_dict, ts)
 
 
-def slice_gpx_points_for_unit(gpx: dict, unit: dict) -> list[dict]:
-    """Return GPX polyline points spanning a story unit's exact ``[t0, t1]`` window."""
-    pts = gpx["points"]
-    if not pts:
+def slice_gpx_points_for_unit(gpx_dict: dict[str, Any], unit: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract trackpoints covering ``unit``'s ``[ts_start, ts_end]`` window with interpolated endpoints."""
+    if unit.get("is_offsite") or unit.get("phase_str") in ("PRE", "POST"):
+        return []
+    items = unit.get("prepared_items") or unit.get("items") or []
+    if not items:
+        return []
+    t0 = float(unit.get("ts_start", items[0]["ts"]))
+    t1 = float(unit.get("ts_end", items[-1]["ts"]))
+    pts = gpx_dict["points"]
+    if not pts or t1 < pts[0]["ts"] or t0 > pts[-1]["ts"]:
         return []
 
-    t0 = max(unit["items"][0]["ts"], pts[0]["ts"])
-    t1 = min(unit["items"][-1]["ts"], pts[-1]["ts"])
-    if t1 <= t0:
-        return []
+    start_i = interpolate_gpx(gpx_dict, max(t0, pts[0]["ts"]))
+    end_i = interpolate_gpx(gpx_dict, min(t1, pts[-1]["ts"]))
+    interior = [p for p in pts if t0 < p["ts"] < t1]
 
-    start_interp = interpolate_gpx(gpx, t0)
-    end_interp = interpolate_gpx(gpx, t1)
-
-    sliced: list[dict] = [
-        {
-            "ts": t0,
-            "time_utc": datetime.fromtimestamp(t0, tz=timezone.utc),
-            "lat": start_interp["lat"],
-            "lon": start_interp["lon"],
-            "ele_ft": start_interp["ele_ft"],
-            "cum_mi": start_interp["cum_mi"],
-        }
+    sliced: list[dict[str, Any]] = [
+        {"lat": start_i["gpx_lat"], "lon": start_i["gpx_lon"], "smooth_ele_ft": start_i["ele_ft"], "cum_mi": start_i["cum_mi"], "ts": t0}
     ]
-    for p in pts:
-        if t0 < p["ts"] < t1:
-            sliced.append(p)
-    sliced.append(
-        {
-            "ts": t1,
-            "time_utc": datetime.fromtimestamp(t1, tz=timezone.utc),
-            "lat": end_interp["lat"],
-            "lon": end_interp["lon"],
-            "ele_ft": end_interp["ele_ft"],
-            "cum_mi": end_interp["cum_mi"],
-        }
-    )
+    sliced.extend(interior)
+    if t1 > t0 or not interior:
+        sliced.append(
+            {"lat": end_i["gpx_lat"], "lon": end_i["gpx_lon"], "smooth_ele_ft": end_i["ele_ft"], "cum_mi": end_i["cum_mi"], "ts": t1}
+        )
     return sliced
 
 
-def load_optional_waypoints(csv_path: Path | None) -> list[dict]:
-    """Load optional named waypoints from a CSV file (``Latitude,Longitude,Waypoint_Name``)."""
-    if csv_path is None or not csv_path.exists():
+def load_optional_waypoints(waypoints_csv: Path | None) -> list[dict[str, Any]]:
+    """Load named landmarks from an optional ``waypoints.csv`` file (``name,lat,lon[,ele_ft]``)."""
+    if waypoints_csv is None or not waypoints_csv.is_file():
         return []
-
-    waypoints: list[dict] = []
-    with csv_path.open("r", encoding="utf-8", newline="") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            try:
-                lat = float(row.get("Latitude") or row.get("lat") or "")
-                lon = float(row.get("Longitude") or row.get("lon") or "")
-                name = (row.get("Waypoint_Name") or row.get("Name") or "").strip()
-                if name:
-                    waypoints.append({"name": name, "lat": lat, "lon": lon})
-            except ValueError:
-                continue
-    return waypoints
-
-
-def nearest_waypoint(lat: float | None, lon: float | None, waypoints: list[dict]) -> tuple[str, float] | None:
-    """Return ``(waypoint_name, distance_mi)`` for the closest named waypoint, if any."""
-    if lat is None or lon is None or not waypoints:
-        return None
-    best_name = None
-    best_m = float("inf")
-    for w in waypoints:
-        d = haversine_m(lat, lon, w["lat"], w["lon"])
-        if d < best_m:
-            best_m = d
-            best_name = w["name"]
-    return (best_name, m_to_mi(best_m)) if best_name else None
+    out: list[dict[str, Any]] = []
+    try:
+        with waypoints_csv.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.DictReader(handle)
+            for row in reader:
+                norm = {str(k).strip().lower(): str(v).strip() for k, v in row.items() if k is not None and v is not None}
+                name = norm.get("name") or norm.get("title") or norm.get("label") or ""
+                lat_s = norm.get("lat") or norm.get("latitude") or ""
+                lon_s = norm.get("lon") or norm.get("lng") or norm.get("longitude") or ""
+                if not (name and lat_s and lon_s):
+                    continue
+                try:
+                    lat_v, lon_v = float(lat_s), float(lon_s)
+                    ele_s = norm.get("ele_ft") or norm.get("elevation_ft") or ""
+                    ele_ft = float(ele_s) if ele_s else None
+                except ValueError:
+                    continue
+                out.append({"name": name, "lat": lat_v, "lon": lon_v, "ele_ft": ele_ft, "source": waypoints_csv.name})
+    except OSError:
+        return []
+    return out

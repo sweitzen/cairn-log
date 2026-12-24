@@ -1,10 +1,12 @@
 """
-cairn-log :: Workflow Pipeline Stages
-=====================================
+cairn-log :: Pipeline Stage Orchestrators (`cairn_log.pipeline`)
+================================================================
 
-Runnable CLI stages (``alignment``, ``biometrics_log``, ``energy_log``, ``gpx_excel``, ``maps``,
-``story_units``, ``synthesize_gpx``, ``tagger``, ``weather_log``), workspace
-lifecycle commands (``workspace``), and the annotated GPX exporter
-(``annotated_gpx``). Each stage reads shared foundations from ``core/``,
-``adapters/``, and ``terrain/`` without sideways imports.
+Thin orchestration stages dispatched exclusively by ``cairn_log.cli``.
+Pipeline modules never import each other sideways and contain no standalone
+``__main__`` entrypoints.
 """
+
+from __future__ import annotations
+
+__all__: list[str] = []

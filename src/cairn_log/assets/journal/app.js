@@ -1,34 +1,43 @@
-/*!
- * cairn-log :: Interactive Static HTML Trip Journal Application
- * Option B Chapter-Switched SPA + "All Days" continuous toggle, Leaflet 2D map,
- * synced elevation scrubber, GPS Status chip, and ?social=1 posting helper.
+/**
+ * cairn-log :: Interactive Static HTML Trip Journal Application (`app.js`)
+ * Chapter-switched SPA with continuous "All Days" feed, CairnMap 2D route/bearing
+ * viewport, synced elevation scrubber, GPS Status chip, and `?social=1` posting helper.
  */
 (function () {
   "use strict";
 
+  /** Escape `&`, `<`, `>`, `"`, and `'` for safe HTML text and attribute interpolation. */
+  function escapeHtml(str) {
+    return String(str == null ? "" : str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
   window.addEventListener("error", function (ev) {
-    var box = document.getElementById("story-content");
+    const box = document.getElementById("story-content");
     if (box && !box.children.length) {
-      box.innerHTML = "<div class='prose-card'><h2>Journal Script Error</h2><p><code>" +
-        String(ev && ev.message ? ev.message : "Unknown error").replace(/</g, "&lt;") +
-        "</code></p></div>";
+      const msg = escapeHtml(ev && ev.message ? ev.message : "Unknown error");
+      box.innerHTML = "<div class='prose-card'><h2>Journal Script Error</h2><p><code>" + msg + "</code></p></div>";
     }
   });
 
-  var TRIP = window.CAIRN_TRIP;
+  let TRIP = window.CAIRN_TRIP;
   if (!TRIP || !Array.isArray(TRIP.days)) {
     document.getElementById("story-content").innerHTML =
       "<div class='prose-card'><h2>Journal Data Missing</h2><p>Could not load <code>data/trip_data.js</code>.</p></div>";
     return;
   }
 
-  var DAY_PALETTE = [
+  let DAY_PALETTE = [
     "#FF6B2B", "#22D3EE", "#FACC15", "#34D399",
     "#F472B6", "#60A5FA", "#FB923C", "#A3E635",
     "#C084FC", "#2DD4BF"
   ];
 
-  var BASEMAPS = {
+  let DEFAULT_BASEMAPS = {
     "Esri.Hybrid": {
       label: "Esri Topo/Satellite Hybrid",
       layers: [
@@ -85,10 +94,14 @@
     }
   };
 
-  var params = new URLSearchParams(window.location.search);
-  var isSocialMode = params.get("social") === "1" || params.get("social") === "true";
+  let BASEMAPS = (TRIP.basemaps && typeof TRIP.basemaps === "object" && Object.keys(TRIP.basemaps).length > 0)
+    ? TRIP.basemaps
+    : DEFAULT_BASEMAPS;
 
-  var state = {
+  let params = new URLSearchParams(window.location.search);
+  let isSocialMode = params.get("social") === "1" || params.get("social") === "true";
+
+  let state = {
     chapter: "overview",       // "overview" | "all" | "Day01" ...
     activeUnitId: null,
     showGpsStatus: Boolean(TRIP.settings && TRIP.settings.show_gps_status_default !== false),
@@ -108,9 +121,9 @@
     unitObserver: null
   };
 
-  var dayById = new Map();
-  var unitById = new Map();
-  var allUnits = [];
+  let dayById = new Map();
+  let unitById = new Map();
+  let allUnits = [];
   TRIP.days.forEach(function (d, idx) {
     d._color = DAY_PALETTE[idx % DAY_PALETTE.length];
     dayById.set(d.day_id.toLowerCase(), d);
@@ -121,40 +134,37 @@
     });
   });
 
-  function escapeHtml(str) {
-    return String(str == null ? "" : str)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
-  }
-
+  /** Percent-encode `#` and `?` inside relative asset paths for `file://` and `https://` loads. */
   function safeAssetUrl(rel) {
     if (!rel) return "";
     return String(rel).replace(/#/g, "%23").replace(/\?/g, "%3F");
   }
 
+  /** Convert inline Markdown backticks, bold (`**`), and italics (`*`) to escaped HTML. */
   function formatInlineMarkdown(text) {
-    var s = escapeHtml(text);
+    let s = escapeHtml(text);
     s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
     s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
     s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
     return s;
   }
 
+  /** Render multi-paragraph Markdown prose, `###` subheadings, and bullet lists to HTML. */
   function renderMarkdownBlocks(md) {
     if (!md || !String(md).trim()) return "";
-    var lines = String(md).replace(/\r\n/g, "\n").split("\n");
-    var html = [];
-    var para = [];
-    var listItems = [];
+    let lines = String(md).replace(/\r\n/g, "\n").split("\n");
+    let html = [];
+    let para = [];
+    let listItems = [];
 
+    /** Flush accumulated paragraph lines into `<p>...</p>` HTML output. */
     function flushPara() {
       if (para.length) {
         html.push("<p>" + formatInlineMarkdown(para.join(" ")) + "</p>");
         para = [];
       }
     }
+    /** Flush accumulated Markdown list items into `<ul><li>...</li></ul>` HTML output. */
     function flushList() {
       if (listItems.length) {
         html.push("<ul>" + listItems.map(function (li) {
@@ -164,14 +174,14 @@
       }
     }
 
-    for (var i = 0; i < lines.length; i++) {
-      var trimmed = lines[i].trim();
+    for (let i = 0; i < lines.length; i++) {
+      let trimmed = lines[i].trim();
       if (!trimmed) {
         flushPara();
         flushList();
         continue;
       }
-      var mList = trimmed.match(/^[-*]\s+(.*)$/);
+      let mList = trimmed.match(/^[-*]\s+(.*)$/);
       if (mList) {
         flushPara();
         listItems.push(mList[1]);
@@ -189,10 +199,12 @@
     return html.join("");
   }
 
+  /** Build the per-trip `localStorage` key tracking `?social=1` posted status for `unitId`. */
   function postedStorageKey(unitId) {
     return "cairn_posted_" + (TRIP.trip_slug || "trip") + "_" + unitId;
   }
 
+  /** Return `true` when `unitId` is marked posted in browser `localStorage`. */
   function isUnitPosted(unitId) {
     try {
       return localStorage.getItem(postedStorageKey(unitId)) === "1";
@@ -201,6 +213,7 @@
     }
   }
 
+  /** Persist or clear the `?social=1` posted state for `unitId` in `localStorage`. */
   function setUnitPosted(unitId, val) {
     try {
       if (val) localStorage.setItem(postedStorageKey(unitId), "1");
@@ -208,26 +221,27 @@
     } catch (_e) {}
   }
 
+  /** Filter `unit.media` according to the active `GPS Status` telemetry toggle. */
   function visibleMediaForUnit(unit) {
-    var q = state.searchQuery.trim().toLowerCase();
     return (unit.media || []).filter(function (m) {
       if (!state.showGpsStatus && m.is_gps_status) return false;
       return true;
     });
   }
 
+  /** Return `true` when `unit` satisfies search text, active tag, and social posted filters. */
   function unitMatchesFilters(unit) {
     if (isSocialMode && state.hidePosted && isUnitPosted(unit.unit_id)) {
       return false;
     }
     if (state.activeTag) {
-      var want = state.activeTag.toLowerCase();
-      var hasTag = (unit.tags || []).some(function (t) { return t.toLowerCase() === want; });
+      let want = state.activeTag.toLowerCase();
+      let hasTag = (unit.tags || []).some(function (t) { return t.toLowerCase() === want; });
       if (!hasTag) return false;
     }
-    var q = state.searchQuery.trim().toLowerCase();
+    let q = state.searchQuery.trim().toLowerCase();
     if (!q) return true;
-    var blobParts = [
+    let blobParts = [
       unit.unit_id,
       unit.title || "",
       unit.location || "",
@@ -242,11 +256,12 @@
     return blobParts.join(" ").toLowerCase().indexOf(q) !== -1;
   }
 
+  /** Count matching story units (or summary hits) within `day` when a filter is active. */
   function countDayMatches(day) {
-    var q = state.searchQuery.trim().toLowerCase();
-    var hasFilter = Boolean(q || state.activeTag || (isSocialMode && state.hidePosted));
+    let q = state.searchQuery.trim().toLowerCase();
+    let hasFilter = Boolean(q || state.activeTag || (isSocialMode && state.hidePosted));
     if (!hasFilter) return 0;
-    var cnt = 0;
+    let cnt = 0;
     (day.units || []).forEach(function (u) {
       if (unitMatchesFilters(u)) cnt++;
     });
@@ -256,29 +271,30 @@
     return cnt;
   }
 
-  // Initialize Leaflet 2D Map
-  var map = L.map("leaflet-map", {
+  // Initialize CairnMap 2D Viewport
+  let map = CairnMap.map("cairn-map", {
     center: TRIP.center || [36.06, -112.14],
     zoom: 12,
     minZoom: 3,
     maxZoom: 19
   });
 
-  var baseLayerGroup = L.layerGroup().addTo(map);
-  var routeLayerGroup = L.layerGroup().addTo(map);
-  var wedgeLayerGroup = L.layerGroup().addTo(map);
-  var markerLayerGroup = L.layerGroup().addTo(map);
-  var scrubMarker = null;
+  let baseLayerGroup = CairnMap.layerGroup().addTo(map);
+  let routeLayerGroup = CairnMap.layerGroup().addTo(map);
+  let wedgeLayerGroup = CairnMap.layerGroup().addTo(map);
+  let markerLayerGroup = CairnMap.layerGroup().addTo(map);
+  let scrubMarker = null;
 
+  /** Switch the active `CairnMap` tile/grid layers to basemap preset `key`. */
   function applyBasemap(key) {
-    var preset = BASEMAPS[key] || BASEMAPS["Esri.Hybrid"];
+    let preset = BASEMAPS[key] || BASEMAPS["Esri.Hybrid"];
     state.basemapKey = key;
     baseLayerGroup.clearLayers();
     preset.layers.forEach(function (ldef) {
       if (ldef.isGrid) {
-        baseLayerGroup.addLayer(L.gridLayer({ attribution: ldef.attribution }));
+        baseLayerGroup.addLayer(CairnMap.gridLayer({ attribution: ldef.attribution }));
       } else {
-        baseLayerGroup.addLayer(L.tileLayer(ldef.url, {
+        baseLayerGroup.addLayer(CairnMap.tileLayer(ldef.url, {
           maxZoom: 19,
           maxNativeZoom: ldef.maxNativeZoom || 18,
           attribution: ldef.attribution || "",
@@ -288,13 +304,14 @@
     });
   }
 
+  /** Populate the top-right basemap `<select>` control from `BASEMAPS`. */
   function buildBasemapSelector() {
-    var slot = map.getTopRightControlSlot();
-    var sel = document.createElement("select");
-    sel.className = "leaflet-basemap-select";
+    let slot = map.getTopRightControlSlot();
+    let sel = document.createElement("select");
+    sel.className = "cairn-map-basemap-select";
     sel.setAttribute("aria-label", "Choose map basemap");
     Object.keys(BASEMAPS).forEach(function (k) {
-      var opt = document.createElement("option");
+      let opt = document.createElement("option");
       opt.value = k;
       opt.textContent = BASEMAPS[k].label;
       if (k === state.basemapKey) opt.selected = true;
@@ -315,40 +332,44 @@
     }
   });
 
+  /** Project a spherical great-circle destination `[lat, lng]` at `bearingDeg` and `distMeters`. */
   function destinationLatLng(lat, lng, bearingDeg, distMeters) {
-    var R = 6371000.0;
-    var brng = (bearingDeg * Math.PI) / 180.0;
-    var phi1 = (lat * Math.PI) / 180.0;
-    var lam1 = (lng * Math.PI) / 180.0;
-    var dDivR = distMeters / R;
-    var phi2 = Math.asin(
+    let R = 6371000.0;
+    let brng = (bearingDeg * Math.PI) / 180.0;
+    let phi1 = (lat * Math.PI) / 180.0;
+    let lam1 = (lng * Math.PI) / 180.0;
+    let dDivR = distMeters / R;
+    let phi2 = Math.asin(
       Math.sin(phi1) * Math.cos(dDivR) + Math.cos(phi1) * Math.sin(dDivR) * Math.cos(brng)
     );
-    var lam2 = lam1 + Math.atan2(
+    let lam2 = lam1 + Math.atan2(
       Math.sin(brng) * Math.sin(dDivR) * Math.cos(phi1),
       Math.cos(dDivR) - Math.sin(phi1) * Math.sin(phi2)
     );
     return [(phi2 * 180.0) / Math.PI, (lam2 * 180.0) / Math.PI];
   }
 
+  /** Construct a 44-degree camera field-of-view wedge polygon centered on `bearingDeg`. */
   function buildWedgePolygon(lat, lng, bearingDeg, radiusMeters) {
-    var halfAngle = 22.0;
-    var steps = 6;
-    var pts = [[lat, lng]];
-    for (var i = 0; i <= steps; i++) {
-      var ang = bearingDeg - halfAngle + (2 * halfAngle * i) / steps;
+    let halfAngle = 22.0;
+    let steps = 6;
+    let pts = [[lat, lng]];
+    for (let i = 0; i <= steps; i++) {
+      let ang = bearingDeg - halfAngle + (2 * halfAngle * i) / steps;
       pts.push(destinationLatLng(lat, lng, ang, radiusMeters));
     }
     return pts;
   }
 
+  /** Return `true` when the viewport matches the `<= 960px` mobile split-pane breakpoint. */
   function isMobileViewport() {
     return Boolean(window.matchMedia && window.matchMedia("(max-width: 960px)").matches);
   }
 
+  /** Toggle between the mobile `story` and `map` panes and refresh map/canvas geometry. */
   function setMobilePane(paneName) {
-    var showMap = paneName === "map";
-    var ws = document.getElementById("workspace");
+    let showMap = paneName === "map";
+    let ws = document.getElementById("workspace");
     if (ws) ws.classList.toggle("mobile-show-map", showMap);
     document.querySelectorAll(".mob-btn").forEach(function (b) {
       b.classList.toggle("active", b.getAttribute("data-pane") === (showMap ? "map" : "story"));
@@ -362,11 +383,13 @@
     }
   }
 
+  /** Update the floating map context pill label. */
   function setMapContextPill(text) {
-    var el = document.getElementById("map-context-pill");
+    let el = document.getElementById("map-context-pill");
     if (el) el.textContent = text || "";
   }
 
+  /** Synchronize route tracks, camera viewing wedges, pins, and bounds with `state`. */
   function renderMapForState(fly) {
     routeLayerGroup.clearLayers();
     wedgeLayerGroup.clearLayers();
@@ -374,19 +397,19 @@
     state.pinMarkersByKey.clear();
     state.wedgeLayersByKey.clear();
 
-    var bounds = L.latLngBounds();
+    let bounds = CairnMap.latLngBounds();
 
     if (state.chapter === "overview") {
       TRIP.days.forEach(function (d) {
-        var coords = (d.track || []).map(function (p) { return [p[0], p[1]]; });
+        let coords = (d.track || []).map(function (p) { return [p[0], p[1]]; });
         if (!coords.length) return;
         coords.forEach(function (c) { bounds.extend(c); });
-        routeLayerGroup.addLayer(L.polyline(coords, {
+        routeLayerGroup.addLayer(CairnMap.polyline(coords, {
           color: "#0b111a",
           weight: 6.5,
           opacity: 0.72
         }));
-        var line = L.polyline(coords, {
+        let line = CairnMap.polyline(coords, {
           color: d._color,
           weight: 4.0,
           opacity: 0.95,
@@ -397,11 +420,11 @@
         });
         routeLayerGroup.addLayer(line);
 
-        var startPt = coords[0];
-        var endPt = coords[coords.length - 1];
-        var mStart = L.marker(startPt, {
+        let startPt = coords[0];
+        let endPt = coords[coords.length - 1];
+        let mStart = CairnMap.marker(startPt, {
           title: d.day_id + " (" + d.date + "): " + d.route_title,
-          icon: L.divIcon({
+          icon: CairnMap.divIcon({
             html: "<div class='cairn-pin unit-pin' style='border-color:" + d._color + "'>D" + d.day_num + "</div>"
           })
         });
@@ -411,53 +434,53 @@
       });
       setMapContextPill(TRIP.title + " · All " + TRIP.days.length + " Day Route Tracks");
     } else {
-      var daysToDraw = state.chapter === "all"
+      let daysToDraw = state.chapter === "all"
         ? TRIP.days
         : [dayById.get(state.chapter.toLowerCase())].filter(Boolean);
 
-      var activeUnit = state.activeUnitId ? unitById.get(state.activeUnitId.toLowerCase()) : null;
-      var focusBounds = L.latLngBounds();
+      let activeUnit = state.activeUnitId ? unitById.get(state.activeUnitId.toLowerCase()) : null;
+      let focusBounds = CairnMap.latLngBounds();
 
       daysToDraw.forEach(function (d) {
-        var coords = (d.track || []).map(function (p) { return [p[0], p[1]]; });
+        let coords = (d.track || []).map(function (p) { return [p[0], p[1]]; });
         if (coords.length) {
           coords.forEach(function (c) { bounds.extend(c); });
-          routeLayerGroup.addLayer(L.polyline(coords, {
+          routeLayerGroup.addLayer(CairnMap.polyline(coords, {
             color: "#0b111a",
             weight: 6,
             opacity: 0.65
           }));
-          routeLayerGroup.addLayer(L.polyline(coords, {
+          routeLayerGroup.addLayer(CairnMap.polyline(coords, {
             color: state.chapter === "all" ? d._color : "#94a3b8",
             weight: 3.4,
             opacity: state.chapter === "all" ? 0.78 : 0.7
           }));
 
           if (daysToDraw.length === 1) {
-            markerLayerGroup.addLayer(L.marker(coords[0], {
+            markerLayerGroup.addLayer(CairnMap.marker(coords[0], {
               title: "Day Start",
-              icon: L.divIcon({ html: "<div class='cairn-terminal-pin start-pin'>S</div>" })
+              icon: CairnMap.divIcon({ html: "<div class='cairn-terminal-pin start-pin'>S</div>" })
             }));
-            markerLayerGroup.addLayer(L.marker(coords[coords.length - 1], {
+            markerLayerGroup.addLayer(CairnMap.marker(coords[coords.length - 1], {
               title: "Day End",
-              icon: L.divIcon({ html: "<div class='cairn-terminal-pin end-pin'>E</div>" })
+              icon: CairnMap.divIcon({ html: "<div class='cairn-terminal-pin end-pin'>E</div>" })
             }));
           }
         }
 
         (d.units || []).forEach(function (u) {
           if (!unitMatchesFilters(u)) return;
-          var isFocusedUnit = activeUnit && activeUnit.unit_id === u.unit_id;
+          let isFocusedUnit = activeUnit && activeUnit.unit_id === u.unit_id;
           if (Array.isArray(u.track) && u.track.length >= 2) {
-            var uCoords = u.track.map(function (p) { return [p[0], p[1]]; });
+            let uCoords = u.track.map(function (p) { return [p[0], p[1]]; });
             if (isFocusedUnit) {
               uCoords.forEach(function (c) { focusBounds.extend(c); });
-              routeLayerGroup.addLayer(L.polyline(uCoords, {
+              routeLayerGroup.addLayer(CairnMap.polyline(uCoords, {
                 color: "#0b111a",
                 weight: 8,
                 opacity: 0.82
               }));
-              routeLayerGroup.addLayer(L.polyline(uCoords, {
+              routeLayerGroup.addLayer(CairnMap.polyline(uCoords, {
                 color: "#FF6B2B",
                 weight: 5,
                 opacity: 1.0
@@ -465,18 +488,18 @@
             }
           }
 
-          var visMedia = visibleMediaForUnit(u);
-          var showIndividualPins = isFocusedUnit || (daysToDraw.length === 1 && (d.units || []).length <= 1);
+          let visMedia = visibleMediaForUnit(u);
+          let showIndividualPins = isFocusedUnit || (daysToDraw.length === 1 && (d.units || []).length <= 1);
           if (showIndividualPins) {
             visMedia.forEach(function (m) {
               if (!Number.isFinite(m.lat) || !Number.isFinite(m.lon)) return;
               bounds.extend([m.lat, m.lon]);
               if (isFocusedUnit) focusBounds.extend([m.lat, m.lon]);
 
-              var key = u.unit_id + "/" + m.index;
+              let key = u.unit_id + "/" + m.index;
               if (Number.isFinite(m.bearing_deg)) {
-                var wedgePts = buildWedgePolygon(m.lat, m.lon, m.bearing_deg, isFocusedUnit ? 140 : 95);
-                var wedge = L.polygon(wedgePts, {
+                let wedgePts = buildWedgePolygon(m.lat, m.lon, m.bearing_deg, isFocusedUnit ? 140 : 95);
+                let wedge = CairnMap.polygon(wedgePts, {
                   color: "#FACC15",
                   weight: 1.2,
                   opacity: isFocusedUnit ? 0.72 : 0.35,
@@ -487,15 +510,15 @@
                 state.wedgeLayersByKey.set(key, wedge);
               }
 
-              var pinCls = "cairn-pin";
+              let pinCls = "cairn-pin";
               if (m.kind === "video") pinCls += " video-pin";
               else if (m.is_gps_status) pinCls += " gps-pin";
               if (isFocusedUnit) pinCls += " pin-active-unit";
-              var label = m.kind === "video" ? "▶" + m.index : String(m.index);
-              var marker = L.marker([m.lat, m.lon], {
+              let label = m.kind === "video" ? "▶" + m.index : String(m.index);
+              let marker = CairnMap.marker([m.lat, m.lon], {
                 zIndexOffset: isFocusedUnit ? 300 : 0,
                 title: u.unit_id + " #" + String(m.index).padStart(2, "0") + " — " + m.filename,
-                icon: L.divIcon({ html: "<div class='" + pinCls + "'>" + escapeHtml(label) + "</div>" })
+                icon: CairnMap.divIcon({ html: "<div class='" + pinCls + "'>" + escapeHtml(label) + "</div>" })
               });
               marker.on("click", function () {
                 openLightboxForUnitItem(u, m);
@@ -504,9 +527,9 @@
               state.pinMarkersByKey.set(key, marker);
             });
           } else if (u.center && Number.isFinite(u.center[0])) {
-            var uMarker = L.marker(u.center, {
+            let uMarker = CairnMap.marker(u.center, {
               title: u.unit_id + ": " + (u.title || ""),
-              icon: L.divIcon({
+              icon: CairnMap.divIcon({
                 html: "<div class='cairn-pin unit-pin'>" + escapeHtml(u.unit_id.replace("Day", "D")) + "</div>"
               })
             });
@@ -521,7 +544,7 @@
       if (activeUnit) {
         setMapContextPill(activeUnit.unit_id + " · " + (activeUnit.title || activeUnit._day.route_title));
       } else if (daysToDraw.length === 1) {
-        var d0 = daysToDraw[0];
+        let d0 = daysToDraw[0];
         setMapContextPill(d0.day_id + " (" + d0.date + ") · " + d0.route_title);
       } else {
         setMapContextPill("All Days Continuous Feed · Scroll to track progress");
@@ -544,14 +567,15 @@
     renderElevationProfile();
   }
 
+  /** Highlight or unhighlight the map pin and camera FOV wedge for `(unitId, itemIndex)`. */
   function highlightMediaOnMap(unitId, itemIndex, active) {
-    var key = unitId + "/" + itemIndex;
-    var marker = state.pinMarkersByKey.get(key);
+    let key = unitId + "/" + itemIndex;
+    let marker = state.pinMarkersByKey.get(key);
     if (marker && marker.getElement()) {
-      var pin = marker.getElement().querySelector(".cairn-pin");
+      let pin = marker.getElement().querySelector(".cairn-pin");
       if (pin) pin.classList.toggle("pin-active", Boolean(active));
     }
-    var wedge = state.wedgeLayersByKey.get(key);
+    let wedge = state.wedgeLayersByKey.get(key);
     if (wedge) {
       wedge.setStyle({
         opacity: active ? 0.95 : 0.55,
@@ -563,16 +587,17 @@
   }
 
   // Interactive Elevation Profile Scrubber
-  var eleCanvas = document.getElementById("ele-canvas");
-  var eleReadout = document.getElementById("ele-readout");
-  var eleTitle = document.getElementById("ele-title");
+  let eleCanvas = document.getElementById("ele-canvas");
+  let eleReadout = document.getElementById("ele-readout");
+  let eleTitle = document.getElementById("ele-title");
 
+  /** Assemble the active chapter or full-trip `[mile, elevation_ft]` series for scrubbing. */
   function buildElevationSeries() {
-    var pts = [];
+    let pts = [];
     if (state.chapter === "overview" || state.chapter === "all") {
-      var mileOffset = 0.0;
+      let mileOffset = 0.0;
       TRIP.days.forEach(function (d) {
-        var trk = d.track || [];
+        let trk = d.track || [];
         trk.forEach(function (p) {
           if (p[2] != null) {
             pts.push({
@@ -591,7 +616,7 @@
       });
       eleTitle.textContent = "Trip Elevation Profile (" + TRIP.days.length + " Days)";
     } else {
-      var d = dayById.get(state.chapter.toLowerCase());
+      let d = dayById.get(state.chapter.toLowerCase());
       if (d && Array.isArray(d.track)) {
         d.track.forEach(function (p) {
           if (p[2] != null) {
@@ -613,56 +638,59 @@
     state.elePoints = pts;
   }
 
+  /** Draw the high-DPI elevation profile canvas, unit highlight band, and hover crosshair. */
   function renderElevationProfile(hoverIdx) {
     buildElevationSeries();
-    var pts = state.elePoints;
-    var stage = document.getElementById("elevation-stage");
+    let pts = state.elePoints;
+    let stage = document.getElementById("elevation-stage");
     if (!pts.length) {
       stage.classList.add("hidden");
       return;
     }
     stage.classList.remove("hidden");
 
-    var rect = eleCanvas.parentElement.getBoundingClientRect();
-    var w = Math.max(240, rect.width || 480);
-    var h = Math.max(88, rect.height || 118);
-    var dpr = window.devicePixelRatio || 1;
+    let rect = eleCanvas.parentElement.getBoundingClientRect();
+    let w = Math.max(240, rect.width || 480);
+    let h = Math.max(88, rect.height || 118);
+    let dpr = window.devicePixelRatio || 1;
     eleCanvas.width = Math.round(w * dpr);
     eleCanvas.height = Math.round(h * dpr);
-    var ctx = eleCanvas.getContext("2d");
+    let ctx = eleCanvas.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    var padL = 46, padR = 14, padT = 10, padB = 20;
-    var plotW = Math.max(40, w - padL - padR);
-    var plotH = Math.max(30, h - padT - padB);
+    let padL = 46, padR = 14, padT = 10, padB = 20;
+    let plotW = Math.max(40, w - padL - padR);
+    let plotH = Math.max(30, h - padT - padB);
 
-    var minMi = pts[0].mi;
-    var maxMi = Math.max(minMi + 0.05, pts[pts.length - 1].mi);
-    var minEle = Infinity, maxEle = -Infinity;
-    for (var i = 0; i < pts.length; i++) {
+    let minMi = pts[0].mi;
+    let maxMi = Math.max(minMi + 0.05, pts[pts.length - 1].mi);
+    let minEle = Infinity, maxEle = -Infinity;
+    for (let i = 0; i < pts.length; i++) {
       if (pts[i].ele < minEle) minEle = pts[i].ele;
       if (pts[i].ele > maxEle) maxEle = pts[i].ele;
     }
-    var eleSpan = Math.max(120, maxEle - minEle);
+    let eleSpan = Math.max(120, maxEle - minEle);
     minEle = Math.floor((minEle - eleSpan * 0.08) / 50) * 50;
     maxEle = Math.ceil((maxEle + eleSpan * 0.08) / 50) * 50;
 
+    /** Map cumulative route mileage `mi` to canvas horizontal pixel coordinate. */
     function xOf(mi) { return padL + ((mi - minMi) / (maxMi - minMi)) * plotW; }
+    /** Map elevation `ele` (feet) to canvas vertical pixel coordinate. */
     function yOf(ele) { return padT + (1.0 - (ele - minEle) / Math.max(1, maxEle - minEle)) * plotH; }
 
-    var isLight = document.documentElement.getAttribute("data-theme") === "light";
-    var gridColor = isLight ? "rgba(51,65,85,0.14)" : "rgba(148,163,184,0.15)";
-    var labelColor = isLight ? "#475569" : "#94a3b8";
+    let isLight = document.documentElement.getAttribute("data-theme") === "light";
+    let gridColor = isLight ? "rgba(51,65,85,0.14)" : "rgba(148,163,184,0.15)";
+    let labelColor = isLight ? "#475569" : "#94a3b8";
 
     ctx.strokeStyle = gridColor;
     ctx.fillStyle = labelColor;
     ctx.lineWidth = 1;
     ctx.font = "10px ui-monospace, SFMono-Regular, Consolas, monospace";
 
-    for (var g = 0; g <= 2; g++) {
-      var eVal = minEle + ((maxEle - minEle) * g) / 2.0;
-      var gy = yOf(eVal);
+    for (let g = 0; g <= 2; g++) {
+      let eVal = minEle + ((maxEle - minEle) * g) / 2.0;
+      let gy = yOf(eVal);
       ctx.beginPath();
       ctx.moveTo(padL, gy);
       ctx.lineTo(padL + plotW, gy);
@@ -671,11 +699,11 @@
     }
 
     // Active unit shaded band when inside a single-day view
-    var activeUnit = state.activeUnitId ? unitById.get(state.activeUnitId.toLowerCase()) : null;
+    let activeUnit = state.activeUnitId ? unitById.get(state.activeUnitId.toLowerCase()) : null;
     if (activeUnit && state.chapter.toLowerCase() === activeUnit._day.day_id.toLowerCase()) {
       if (activeUnit.mile_start_num != null && activeUnit.mile_end_num != null) {
-        var ux0 = xOf(activeUnit.mile_start_num);
-        var ux1 = Math.max(ux0 + 3, xOf(activeUnit.mile_end_num));
+        let ux0 = xOf(activeUnit.mile_start_num);
+        let ux1 = Math.max(ux0 + 3, xOf(activeUnit.mile_end_num));
         ctx.fillStyle = "rgba(255, 107, 43, 0.20)";
         ctx.fillRect(ux0, padT, ux1 - ux0, plotH);
       }
@@ -683,9 +711,9 @@
 
     // Area fill + stroke
     ctx.beginPath();
-    for (var j = 0; j < pts.length; j++) {
-      var px = xOf(pts[j].mi);
-      var py = yOf(pts[j].ele);
+    for (let j = 0; j < pts.length; j++) {
+      let px = xOf(pts[j].mi);
+      let py = yOf(pts[j].ele);
       if (j === 0) ctx.moveTo(px, py);
       else ctx.lineTo(px, py);
     }
@@ -696,25 +724,25 @@
     ctx.lineTo(xOf(pts[pts.length - 1].mi), padT + plotH);
     ctx.lineTo(xOf(pts[0].mi), padT + plotH);
     ctx.closePath();
-    var grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+    let grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
     grad.addColorStop(0, "rgba(255, 107, 43, 0.34)");
     grad.addColorStop(1, "rgba(255, 107, 43, 0.03)");
     ctx.fillStyle = grad;
     ctx.fill();
 
     // X-axis mile ticks
-    var tickCount = 5;
-    for (var t = 0; t <= tickCount; t++) {
-      var mVal = minMi + ((maxMi - minMi) * t) / tickCount;
-      var tx = xOf(mVal);
+    let tickCount = 5;
+    for (let t = 0; t <= tickCount; t++) {
+      let mVal = minMi + ((maxMi - minMi) * t) / tickCount;
+      let tx = xOf(mVal);
       ctx.fillStyle = labelColor;
       ctx.fillText(mVal.toFixed(1) + " mi", Math.min(w - 38, Math.max(padL, tx - 14)), h - 4);
     }
 
     if (hoverIdx != null && pts[hoverIdx]) {
-      var hp = pts[hoverIdx];
-      var hx = xOf(hp.mi);
-      var hy = yOf(hp.ele);
+      let hp = pts[hoverIdx];
+      let hx = xOf(hp.mi);
+      let hy = yOf(hp.ele);
       ctx.strokeStyle = "#38bdf8";
       ctx.lineWidth = 1.2;
       ctx.beginPath();
@@ -729,35 +757,36 @@
     }
   }
 
+  /** Scrub the elevation profile and synchronized map marker at viewport `clientX`. */
   function handleElevationScrub(clientX, isClick) {
-    var pts = state.elePoints;
+    let pts = state.elePoints;
     if (!pts.length) return;
-    var rect = eleCanvas.getBoundingClientRect();
-    var padL = 46, padR = 14;
-    var plotW = Math.max(40, rect.width - padL - padR);
-    var frac = Math.max(0, Math.min(1, (clientX - rect.left - padL) / plotW));
-    var targetMi = pts[0].mi + frac * (pts[pts.length - 1].mi - pts[0].mi);
+    let rect = eleCanvas.getBoundingClientRect();
+    let padL = 46, padR = 14;
+    let plotW = Math.max(40, rect.width - padL - padR);
+    let frac = Math.max(0, Math.min(1, (clientX - rect.left - padL) / plotW));
+    let targetMi = pts[0].mi + frac * (pts[pts.length - 1].mi - pts[0].mi);
 
-    var bestIdx = 0;
-    var bestDiff = Infinity;
-    for (var i = 0; i < pts.length; i++) {
-      var d = Math.abs(pts[i].mi - targetMi);
+    let bestIdx = 0;
+    let bestDiff = Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      let d = Math.abs(pts[i].mi - targetMi);
       if (d < bestDiff) {
         bestDiff = d;
         bestIdx = i;
       }
     }
-    var p = pts[bestIdx];
+    let p = pts[bestIdx];
     renderElevationProfile(bestIdx);
-    var gradeStr = (p.grade >= 0 ? "+" : "") + p.grade.toFixed(1) + "%";
-    var timeBit = p.time ? " · " + p.time + " " + (TRIP.tz_label || "") : "";
+    let gradeStr = (p.grade >= 0 ? "+" : "") + p.grade.toFixed(1) + "%";
+    let timeBit = p.time ? " · " + p.time + " " + (TRIP.tz_label || "") : "";
     eleReadout.textContent =
       p.dayId + " · mi " + p.dayMi.toFixed(2) + " · " + Math.round(p.ele).toLocaleString() + " ft · " + gradeStr + timeBit;
 
     if (!scrubMarker) {
-      scrubMarker = L.marker([p.lat, p.lon], {
+      scrubMarker = CairnMap.marker([p.lat, p.lon], {
         zIndexOffset: 900,
-        icon: L.divIcon({ html: "<div class='cairn-scrub-dot'></div>" })
+        icon: CairnMap.divIcon({ html: "<div class='cairn-scrub-dot'></div>" })
       });
     } else {
       scrubMarker.setLatLng([p.lat, p.lon]);
@@ -765,14 +794,14 @@
     map.addLayer(scrubMarker);
 
     if (isClick) {
-      var day = dayById.get(p.dayId.toLowerCase());
+      let day = dayById.get(p.dayId.toLowerCase());
       if (day) {
-        var bestUnit = null;
-        var bestUDist = Infinity;
+        let bestUnit = null;
+        let bestUDist = Infinity;
         (day.units || []).forEach(function (u) {
-          var m0 = u.mile_start_num != null ? u.mile_start_num : 0;
-          var m1 = u.mile_end_num != null ? u.mile_end_num : m0;
-          var dist = p.dayMi < m0 ? (m0 - p.dayMi) : (p.dayMi > m1 ? (p.dayMi - m1) : 0);
+          let m0 = u.mile_start_num != null ? u.mile_start_num : 0;
+          let m1 = u.mile_end_num != null ? u.mile_end_num : m0;
+          let dist = p.dayMi < m0 ? (m0 - p.dayMi) : (p.dayMi > m1 ? (p.dayMi - m1) : 0);
           if (dist < bestUDist) {
             bestUDist = dist;
             bestUnit = u;
@@ -801,8 +830,8 @@
     handleElevationScrub(e.clientX, !isMobileViewport());
   });
 
-  var eleTouchStartX = 0;
-  var eleTouchMoved = false;
+  let eleTouchStartX = 0;
+  let eleTouchMoved = false;
   eleCanvas.addEventListener("touchstart", function (e) {
     if (e.touches && e.touches.length === 1) {
       e.preventDefault();
@@ -814,7 +843,7 @@
   eleCanvas.addEventListener("touchmove", function (e) {
     if (e.touches && e.touches.length === 1) {
       e.preventDefault();
-      var cx = e.touches[0].clientX;
+      let cx = e.touches[0].clientX;
       if (Math.abs(cx - eleTouchStartX) > 6) eleTouchMoved = true;
       handleElevationScrub(cx, false);
     }
@@ -829,24 +858,25 @@
   document.getElementById("trip-title").textContent = TRIP.title || TRIP.trip_slug;
   document.getElementById("trip-subtitle").textContent = TRIP.date_span || "";
 
-  var gpsCount = 0;
+  let gpsCount = 0;
   allUnits.forEach(function (u) {
     (u.media || []).forEach(function (m) {
       if (m.is_gps_status) gpsCount++;
     });
   });
-  var gpsToggleBtn = document.getElementById("gps-toggle");
+  let gpsToggleBtn = document.getElementById("gps-toggle");
   document.getElementById("gps-count-badge").textContent = String(gpsCount);
   if (gpsCount === 0) {
     gpsToggleBtn.classList.add("hidden");
   }
 
+  /** Refresh filter badge counts, `GPS Status` toggle state, and `?social=1` progress text. */
   function syncFilterButtons() {
     gpsToggleBtn.classList.toggle("active", state.showGpsStatus);
     gpsToggleBtn.setAttribute("aria-pressed", state.showGpsStatus ? "true" : "false");
 
-    var tagBtn = document.getElementById("tags-toggle");
-    var badge = document.getElementById("active-tag-badge");
+    let tagBtn = document.getElementById("tags-toggle");
+    let badge = document.getElementById("active-tag-badge");
     if (state.activeTag) {
       tagBtn.classList.add("active");
       badge.textContent = "· " + state.activeTag;
@@ -858,10 +888,10 @@
       tagBtn.classList.add("hidden");
     }
 
-    var mobFilterBtn = document.getElementById("mobile-filter-toggle");
-    var mobFilterBadge = document.getElementById("mobile-filter-badge");
+    let mobFilterBtn = document.getElementById("mobile-filter-toggle");
+    let mobFilterBadge = document.getElementById("mobile-filter-badge");
     if (mobFilterBtn && mobFilterBadge) {
-      var activeFilters = (state.searchQuery.trim() ? 1 : 0) +
+      let activeFilters = (state.searchQuery.trim() ? 1 : 0) +
         (state.activeTag ? 1 : 0) +
         ((!state.showGpsStatus && gpsCount > 0) ? 1 : 0);
       mobFilterBtn.classList.toggle("active", state.mobileFiltersOpen || activeFilters > 0);
@@ -870,20 +900,22 @@
     }
 
     if (isSocialMode) {
-      var banner = document.getElementById("social-banner");
+      let banner = document.getElementById("social-banner");
       banner.classList.remove("hidden");
-      var postedCnt = allUnits.filter(function (u) { return isUnitPosted(u.unit_id); }).length;
+      let postedCnt = allUnits.filter(function (u) { return isUnitPosted(u.unit_id); }).length;
       document.getElementById("social-progress-text").textContent =
         "Posted " + postedCnt + " / " + allUnits.length + " story units";
     }
   }
 
+  /** Render `Overview`, `Day N`, and `All Days` navigation tabs with active filter hit badges. */
   function renderChapterTabs() {
-    var nav = document.getElementById("chapter-tabs");
+    let nav = document.getElementById("chapter-tabs");
     nav.innerHTML = "";
 
+    /** Create a single chapter tab `<button>` with optional active-filter count pill. */
     function makeTab(id, label, extraCls, hitCount) {
-      var btn = document.createElement("button");
+      let btn = document.createElement("button");
       btn.type = "button";
       btn.className = "chapter-tab" + (extraCls ? " " + extraCls : "");
       if (state.chapter.toLowerCase() === id.toLowerCase()) btn.classList.add("active");
@@ -896,26 +928,27 @@
 
     makeTab("overview", "Overview", "", 0);
     TRIP.days.forEach(function (d) {
-      var hits = countDayMatches(d);
+      let hits = countDayMatches(d);
       makeTab(d.day_id, "Day " + d.day_num, "", hits);
     });
     if (TRIP.days.length > 1) {
-      var totalHits = TRIP.days.reduce(function (acc, d) { return acc + countDayMatches(d); }, 0);
+      let totalHits = TRIP.days.reduce(function (acc, d) { return acc + countDayMatches(d); }, 0);
       makeTab("all", "All Days", "all-days-tab", totalHits);
     }
-    var activeTabEl = nav.querySelector(".chapter-tab.active");
+    let activeTabEl = nav.querySelector(".chapter-tab.active");
     if (activeTabEl && nav.scrollWidth > nav.clientWidth) {
       nav.scrollLeft = Math.max(0, activeTabEl.offsetLeft - (nav.clientWidth - activeTabEl.offsetWidth) / 2);
     }
   }
 
+  /** Render the collapsible `#tag` filter drawer sorted by tag frequency. */
   function renderTagDrawer() {
-    var drawer = document.getElementById("tag-drawer");
+    let drawer = document.getElementById("tag-drawer");
     drawer.innerHTML = "";
     if (!TRIP.all_tags || !TRIP.all_tags.length) return;
 
     if (state.activeTag) {
-      var clearBtn = document.createElement("button");
+      let clearBtn = document.createElement("button");
       clearBtn.type = "button";
       clearBtn.className = "tag-pill active";
       clearBtn.textContent = "✕ Clear: " + state.activeTag;
@@ -927,7 +960,7 @@
     }
 
     TRIP.all_tags.forEach(function (t) {
-      var pill = document.createElement("button");
+      let pill = document.createElement("button");
       pill.type = "button";
       pill.className = "tag-pill" + (state.activeTag === t.tag ? " active" : "");
       pill.textContent = t.tag + " (" + t.count + ")";
@@ -939,15 +972,16 @@
     });
   }
 
+  /** Display or hide the active search/tag filter summary banner with one-click reset. */
   function renderSearchBanner() {
-    var banner = document.getElementById("search-banner");
-    var q = state.searchQuery.trim();
+    let banner = document.getElementById("search-banner");
+    let q = state.searchQuery.trim();
     if (!q && !state.activeTag) {
       banner.classList.add("hidden");
       return;
     }
-    var matchedUnits = allUnits.filter(unitMatchesFilters);
-    var parts = [];
+    let matchedUnits = allUnits.filter(unitMatchesFilters);
+    let parts = [];
     if (q) parts.push("query \"" + escapeHtml(q) + "\"");
     if (state.activeTag) parts.push("tag \"" + escapeHtml(state.activeTag) + "\"");
     banner.classList.remove("hidden");
@@ -957,7 +991,7 @@
       (state.chapter !== "all" && TRIP.days.length > 1
         ? "<button type='button' class='action-btn' id='jump-all-matches'>View All Matching Days</button>"
         : "");
-    var jumpBtn = document.getElementById("jump-all-matches");
+    let jumpBtn = document.getElementById("jump-all-matches");
     if (jumpBtn) {
       jumpBtn.addEventListener("click", function () {
         navigateToHash("#all");
@@ -966,6 +1000,7 @@
   }
 
   // Story Content Builders
+  /** Copy `text` to the system clipboard (with `execCommand` fallback) and flash confirmation. */
   function copyTextToClipboard(text, btnEl, defaultLabel) {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(function () {
@@ -975,7 +1010,7 @@
         }
       });
     } else {
-      var ta = document.createElement("textarea");
+      let ta = document.createElement("textarea");
       ta.value = text;
       document.body.appendChild(ta);
       ta.select();
@@ -988,6 +1023,7 @@
     }
   }
 
+  /** Open a standalone map card image inside the full-screen lightbox modal. */
   function openSingleImageModal(src, title, subtitle) {
     state.lightboxItems = [{
       unit_id: title,
@@ -1005,12 +1041,13 @@
     renderLightboxFrame();
   }
 
+  /** Render the Trip Overview chapter (hero stats, narrative, telemetry rollups, day cards). */
   function buildOverviewView(container) {
-    var stats = TRIP.stats || {};
-    var hero = document.createElement("article");
+    let stats = TRIP.stats || {};
+    let hero = document.createElement("article");
     hero.className = "hero-card";
 
-    var eleRange = (stats.min_ele_ft != null && stats.max_ele_ft != null)
+    let eleRange = (stats.min_ele_ft != null && stats.max_ele_ft != null)
       ? Math.round(stats.min_ele_ft).toLocaleString() + " – " + Math.round(stats.max_ele_ft).toLocaleString() + " ft"
       : "—";
 
@@ -1033,7 +1070,7 @@
     container.appendChild(hero);
 
     if (TRIP.intro) {
-      var introCard = document.createElement("article");
+      let introCard = document.createElement("article");
       introCard.className = "prose-card";
       introCard.innerHTML =
         "<div class='eyebrow'>Introduction</div>" +
@@ -1041,15 +1078,15 @@
       container.appendChild(introCard);
     }
 
-    var dirWrap = document.createElement("section");
+    let dirWrap = document.createElement("section");
     dirWrap.innerHTML = "<div class='eyebrow' style='margin:4px 0 10px 4px'>Day-by-Day Chapters</div>";
-    var dirGrid = document.createElement("div");
+    let dirGrid = document.createElement("div");
     dirGrid.className = "day-directory";
 
     TRIP.days.forEach(function (d) {
-      var card = document.createElement("div");
+      let card = document.createElement("div");
       card.className = "day-dir-card";
-      var wBadge = d.weather_summary ? " · " + d.weather_summary : "";
+      let wBadge = d.weather_summary ? " · " + d.weather_summary : "";
       card.innerHTML =
         "<div>" +
           "<div class='eyebrow' style='color:" + d._color + "'>Day " + d.day_num + " · " + escapeHtml(d.date) + "</div>" +
@@ -1072,7 +1109,7 @@
     container.appendChild(dirWrap);
 
     if (Array.isArray(TRIP.trip_notes) && TRIP.trip_notes.length) {
-      var notesCard = document.createElement("article");
+      let notesCard = document.createElement("article");
       notesCard.className = "prose-card";
       notesCard.innerHTML =
         "<div class='eyebrow'>Trip Field Notes</div>" +
@@ -1083,7 +1120,7 @@
     }
 
     if (TRIP.outro) {
-      var outroCard = document.createElement("article");
+      let outroCard = document.createElement("article");
       outroCard.className = "prose-card";
       outroCard.innerHTML =
         "<div class='eyebrow'>Reflections &amp; Epilogue</div>" +
@@ -1092,12 +1129,13 @@
     }
   }
 
+  /** Build a Day chapter header card with route stats, weather/bio/energy pills, and summary. */
   function buildDayHeaderCard(day) {
-    var card = document.createElement("article");
+    let card = document.createElement("article");
     card.className = "day-header-card";
     card.id = "chapter-" + day.day_id;
 
-    var pills = [];
+    let pills = [];
     if (day.distance_mi != null) pills.push("<span class='tel-pill'>" + day.distance_mi.toFixed(2) + " mi</span>");
     if (day.ele_range_label) pills.push("<span class='tel-pill'>" + escapeHtml(day.ele_range_label) + "</span>");
     if (day.gain_ft != null) {
@@ -1109,7 +1147,7 @@
     if (day.biometrics_summary) pills.push("<span class='tel-pill bio-pill'>👣 " + escapeHtml(day.biometrics_summary) + "</span>");
     if (day.energy_summary) pills.push("<span class='tel-pill energy-pill'>⚡ " + escapeHtml(day.energy_summary) + "</span>");
 
-    var mapBtnHtml = day.overview_map
+    let mapBtnHtml = day.overview_map
       ? "<button type='button' class='action-btn day-ov-map-btn'>Topo Overview Card</button>"
       : "";
 
@@ -1133,7 +1171,7 @@
           "</ul></div>"
         : "");
 
-    var focusBtn = card.querySelector(".day-focus-btn");
+    let focusBtn = card.querySelector(".day-focus-btn");
     focusBtn.addEventListener("click", function () {
       if (isMobileViewport()) {
         setMobilePane("map");
@@ -1141,11 +1179,11 @@
       state.activeUnitId = null;
       document.querySelectorAll(".unit-card.active-unit").forEach(function (el) { el.classList.remove("active-unit"); });
       renderMapForState(false);
-      var coords = (day.track || []).map(function (p) { return [p[0], p[1]]; });
+      let coords = (day.track || []).map(function (p) { return [p[0], p[1]]; });
       if (coords.length) map.flyToBounds(coords, { padding: [42, 42], maxZoom: 16.5 });
     });
 
-    var ovBtn = card.querySelector(".day-ov-map-btn");
+    let ovBtn = card.querySelector(".day-ov-map-btn");
     if (ovBtn && day.overview_map) {
       ovBtn.addEventListener("click", function () {
         openSingleImageModal(day.overview_map, day.day_id + " Overview Map", day.title || day.route_title);
@@ -1154,8 +1192,9 @@
     return card;
   }
 
+  /** Build a Story Unit card with prose, tags, `?social=1` controls, telemetry, and photo grid. */
   function buildUnitCard(unit) {
-    var card = document.createElement("article");
+    let card = document.createElement("article");
     card.className = "unit-card";
     if (isSocialMode && isUnitPosted(unit.unit_id)) card.classList.add("is-posted");
     if (state.activeUnitId && state.activeUnitId.toLowerCase() === unit.unit_id.toLowerCase()) {
@@ -1164,21 +1203,21 @@
     card.id = "unit-" + unit.unit_id;
     card.dataset.unitId = unit.unit_id;
 
-    var pills = [];
+    let pills = [];
     if (unit.trail_mile) pills.push("<span class='tel-pill'>mi " + escapeHtml(unit.trail_mile.replace(/^mi\s+/i, "")) + "</span>");
     if (unit.elevation_ft) pills.push("<span class='tel-pill'>" + escapeHtml(unit.elevation_ft) + "</span>");
     if (unit.time) pills.push("<span class='tel-pill'>" + escapeHtml(unit.time) + "</span>");
 
-    var mapBtnHtml = unit.unit_map
+    let mapBtnHtml = unit.unit_map
       ? "<button type='button' class='action-btn unit-map-card-btn'>Topo Map Card</button>"
       : "";
 
-    var socialHtml = "";
+    let socialHtml = "";
     if (isSocialMode) {
-      var storyLen = (unit.story || "").length;
-      var cap = (TRIP.settings && TRIP.settings.instagram_max_chars) || 2200;
-      var charCls = "char-badge" + (storyLen > cap ? " over" : (storyLen > cap * 0.9 ? " warn" : ""));
-      var posted = isUnitPosted(unit.unit_id);
+      let storyLen = (unit.story || "").length;
+      let cap = (TRIP.settings && TRIP.settings.instagram_max_chars) || 2200;
+      let charCls = "char-badge" + (storyLen > cap ? " over" : (storyLen > cap * 0.9 ? " warn" : ""));
+      let posted = isUnitPosted(unit.unit_id);
       socialHtml =
         "<div class='social-unit-bar'>" +
           "<div style='display:flex;align-items:center;gap:8px;flex-wrap:wrap'>" +
@@ -1220,7 +1259,7 @@
           }).join("") + "</div>"
         : "");
 
-    var focusBtn = card.querySelector(".unit-focus-btn");
+    let focusBtn = card.querySelector(".unit-focus-btn");
     focusBtn.addEventListener("click", function () {
       if (isMobileViewport()) {
         setMobilePane("map");
@@ -1228,7 +1267,7 @@
       setActiveUnit(unit.unit_id, "unit");
     });
 
-    var mapCardBtn = card.querySelector(".unit-map-card-btn");
+    let mapCardBtn = card.querySelector(".unit-map-card-btn");
     if (mapCardBtn && unit.unit_map) {
       mapCardBtn.addEventListener("click", function () {
         openSingleImageModal(unit.unit_map, unit.unit_id + " Topo Map Card", unit.title || unit.unit_id);
@@ -1236,19 +1275,19 @@
     }
 
     if (isSocialMode) {
-      var btnCopyStory = card.querySelector(".social-copy-story");
+      let btnCopyStory = card.querySelector(".social-copy-story");
       btnCopyStory.addEventListener("click", function () {
         copyTextToClipboard(unit.story || "", btnCopyStory, "Copy ## Story");
       });
-      var btnCopyTags = card.querySelector(".social-copy-tags");
+      let btnCopyTags = card.querySelector(".social-copy-tags");
       btnCopyTags.addEventListener("click", function () {
-        var hashTags = (unit.tags || []).map(function (t) {
+        let hashTags = (unit.tags || []).map(function (t) {
           return "#" + t.replace(/[^A-Za-z0-9]+/g, "");
         }).join(" ");
-        var payload = (unit.story || "") + (hashTags ? "\n\n" + hashTags : "");
+        let payload = (unit.story || "") + (hashTags ? "\n\n" + hashTags : "");
         copyTextToClipboard(payload.trim(), btnCopyTags, "Copy + #Tags");
       });
-      var cbPosted = card.querySelector(".social-posted-cb");
+      let cbPosted = card.querySelector(".social-posted-cb");
       cbPosted.addEventListener("change", function () {
         setUnitPosted(unit.unit_id, cbPosted.checked);
         card.classList.toggle("is-posted", cbPosted.checked);
@@ -1259,23 +1298,23 @@
 
     card.querySelectorAll(".unit-tag").forEach(function (tagEl) {
       tagEl.addEventListener("click", function () {
-        var tg = tagEl.getAttribute("data-tag");
+        let tg = tagEl.getAttribute("data-tag");
         state.activeTag = state.activeTag === tg ? null : tg;
         renderAll(false);
       });
     });
 
-    var grid = card.querySelector(".media-grid");
-    var visMedia = visibleMediaForUnit(unit);
+    let grid = card.querySelector(".media-grid");
+    let visMedia = visibleMediaForUnit(unit);
     if (!visMedia.length) {
       grid.classList.add("hidden");
     } else {
       visMedia.forEach(function (m) {
-        var tile = document.createElement("button");
+        let tile = document.createElement("button");
         tile.type = "button";
         tile.className = "media-tile";
-        var thumbSrc = m.thumb || m.poster || m.full;
-        var kindBadge = "";
+        let thumbSrc = m.thumb || m.poster || m.full;
+        let kindBadge = "";
         if (m.kind === "video") {
           kindBadge = "<span class='tile-badge-kind'>▶ VIDEO</span>";
         } else if (m.is_gps_status) {
@@ -1302,22 +1341,23 @@
     return card;
   }
 
+  /** Attach an `IntersectionObserver` syncing the active Story Unit card while scrolling. */
   function attachScrollObserver() {
     if (state.unitObserver) {
       state.unitObserver.disconnect();
       state.unitObserver = null;
     }
     if (typeof IntersectionObserver === "undefined") return;
-    var root = document.getElementById("story-pane");
+    let root = document.getElementById("story-pane");
     state.unitObserver = new IntersectionObserver(function (entries) {
-      var best = null;
+      let best = null;
       entries.forEach(function (ent) {
         if (ent.isIntersecting) {
           if (!best || ent.intersectionRatio > best.intersectionRatio) best = ent;
         }
       });
       if (best && best.target && best.target.dataset.unitId) {
-        var uid = best.target.dataset.unitId;
+        let uid = best.target.dataset.unitId;
         if (state.activeUnitId !== uid) {
           setActiveUnit(uid, state.chapter === "all" ? "unit" : false);
         }
@@ -1333,6 +1373,7 @@
     });
   }
 
+  /** Set `state.activeUnitId`, highlight its DOM card, and update map focus. */
   function setActiveUnit(unitId, flyMode) {
     state.activeUnitId = unitId;
     document.querySelectorAll(".unit-card").forEach(function (el) {
@@ -1341,16 +1382,18 @@
     renderMapForState(flyMode);
   }
 
+  /** Scroll smoothly to `unitId` in the story pane and optionally fly the map to its bounds. */
   function scrollToUnitCard(unitId, focusMap) {
-    var el = document.getElementById("unit-" + unitId);
+    let el = document.getElementById("unit-" + unitId);
     if (el) {
       el.scrollIntoView({ behavior: "smooth", block: "start" });
       setActiveUnit(unitId, focusMap ? "unit" : false);
     }
   }
 
+  /** Render the complete Story Pane DOM for `overview`, `all`, or a single `DayNN` chapter. */
   function renderStoryPane() {
-    var container = document.getElementById("story-content");
+    let container = document.getElementById("story-content");
     container.innerHTML = "";
 
     if (state.chapter === "overview") {
@@ -1358,15 +1401,15 @@
       return;
     }
 
-    var days = state.chapter === "all"
+    let days = state.chapter === "all"
       ? TRIP.days
       : [dayById.get(state.chapter.toLowerCase())].filter(Boolean);
 
     days.forEach(function (day) {
       container.appendChild(buildDayHeaderCard(day));
-      var matched = (day.units || []).filter(unitMatchesFilters);
+      let matched = (day.units || []).filter(unitMatchesFilters);
       if (!matched.length) {
-        var empty = document.createElement("div");
+        let empty = document.createElement("div");
         empty.className = "prose-card";
         empty.innerHTML = "<p style='color:var(--text-muted);margin:0'>No story units match the current filter in " + escapeHtml(day.day_id) + ".</p>";
         container.appendChild(empty);
@@ -1378,15 +1421,15 @@
     });
 
     if (days.length === 1 && TRIP.days.length > 1) {
-      var curDay = days[0];
-      var idx = TRIP.days.indexOf(curDay);
-      var pager = document.createElement("div");
+      let curDay = days[0];
+      let idx = TRIP.days.indexOf(curDay);
+      let pager = document.createElement("div");
       pager.className = "pager-row";
-      var prevBtn = document.createElement("button");
+      let prevBtn = document.createElement("button");
       prevBtn.type = "button";
       prevBtn.className = "action-btn";
       if (idx > 0) {
-        var pd = TRIP.days[idx - 1];
+        let pd = TRIP.days[idx - 1];
         prevBtn.textContent = "← Day " + pd.day_num + ": " + (pd.title || pd.route_title);
         prevBtn.addEventListener("click", function () { navigateToHash("#" + pd.day_id); });
       } else {
@@ -1396,8 +1439,8 @@
       pager.appendChild(prevBtn);
 
       if (idx + 1 < TRIP.days.length) {
-        var nd = TRIP.days[idx + 1];
-        var nextBtn = document.createElement("button");
+        let nd = TRIP.days[idx + 1];
+        let nextBtn = document.createElement("button");
         nextBtn.type = "button";
         nextBtn.className = "action-btn";
         nextBtn.textContent = "Day " + nd.day_num + ": " + (nd.title || nd.route_title) + " →";
@@ -1411,19 +1454,20 @@
   }
 
   // Lightbox Controller
-  var lbEl = document.getElementById("lightbox");
-  var lbMediaWrap = document.getElementById("lb-media-wrap");
+  let lbEl = document.getElementById("lightbox");
+  let lbMediaWrap = document.getElementById("lb-media-wrap");
 
+  /** Open the full-screen media lightbox positioned at `(unit, mediaItem)`. */
   function openLightboxForUnitItem(unit, mediaItem) {
-    var list = [];
-    var unitsScope = state.chapter === "all"
+    let list = [];
+    let unitsScope = state.chapter === "all"
       ? allUnits.filter(unitMatchesFilters)
       : (unit._day.units || []).filter(unitMatchesFilters);
 
     unitsScope.forEach(function (u) {
-      var vis = visibleMediaForUnit(u);
+      let vis = visibleMediaForUnit(u);
       vis.forEach(function (m) {
-        var telBits = [];
+        let telBits = [];
         if (m.time_local) telBits.push(m.time_local + " " + (TRIP.tz_label || ""));
         if (m.cum_mi != null) telBits.push("mi " + m.cum_mi.toFixed(2));
         if (m.ele_ft != null) telBits.push(Math.round(m.ele_ft).toLocaleString() + " ft");
@@ -1444,7 +1488,7 @@
       });
     });
 
-    var foundIdx = list.findIndex(function (x) {
+    let foundIdx = list.findIndex(function (x) {
       return x.unit_id === unit.unit_id && x.index === mediaItem.index;
     });
     if (foundIdx === -1) return;
@@ -1453,12 +1497,13 @@
     renderLightboxFrame();
   }
 
+  /** Render the current lightbox photo/video stage, EXIF/route telemetry bar, and caption. */
   function renderLightboxFrame() {
     if (state.lightboxIdx < 0 || state.lightboxIdx >= state.lightboxItems.length) {
       closeLightbox();
       return;
     }
-    var item = state.lightboxItems[state.lightboxIdx];
+    let item = state.lightboxItems[state.lightboxIdx];
     lbEl.classList.remove("hidden");
     document.getElementById("lb-unit").textContent = item.unit_id;
     document.getElementById("lb-index").textContent = "#" + String(item.index).padStart(2, "0");
@@ -1469,7 +1514,7 @@
 
     lbMediaWrap.innerHTML = "";
     if (item.kind === "video") {
-      var vid = document.createElement("video");
+      let vid = document.createElement("video");
       vid.controls = true;
       vid.playsInline = true;
       vid.preload = "metadata";
@@ -1477,19 +1522,21 @@
       vid.src = safeAssetUrl(item.full);
       lbMediaWrap.appendChild(vid);
     } else {
-      var img = document.createElement("img");
+      let img = document.createElement("img");
       img.src = safeAssetUrl(item.full);
       img.alt = item.caption || item.filename;
       lbMediaWrap.appendChild(img);
     }
   }
 
+  /** Close the media lightbox and pause any active `<video>` playback. */
   function closeLightbox() {
     lbEl.classList.add("hidden");
     lbMediaWrap.innerHTML = "";
     state.lightboxIdx = -1;
   }
 
+  /** Advance or rewind the open media lightbox by `delta` items with wrap-around. */
   function stepLightbox(delta) {
     if (!state.lightboxItems.length) return;
     state.lightboxIdx = (state.lightboxIdx + delta + state.lightboxItems.length) % state.lightboxItems.length;
@@ -1501,17 +1548,17 @@
   document.getElementById("lb-prev").addEventListener("click", function () { stepLightbox(-1); });
   document.getElementById("lb-next").addEventListener("click", function () { stepLightbox(1); });
   document.getElementById("lb-copy-btn").addEventListener("click", function () {
-    var item = state.lightboxItems[state.lightboxIdx];
+    let item = state.lightboxItems[state.lightboxIdx];
     if (item) copyTextToClipboard(item.caption || item.filename, document.getElementById("lb-copy-btn"), "Copy Caption");
   });
   document.getElementById("lb-locate-btn").addEventListener("click", function () {
-    var item = state.lightboxItems[state.lightboxIdx];
+    let item = state.lightboxItems[state.lightboxIdx];
     if (item && Number.isFinite(item.lat)) {
       closeLightbox();
       if (isMobileViewport()) {
         setMobilePane("map");
       }
-      var uidKey = String(item.unit_id || "").toLowerCase();
+      let uidKey = String(item.unit_id || "").toLowerCase();
       if (unitById.has(uidKey)) {
         setActiveUnit(item.unit_id, false);
       }
@@ -1520,8 +1567,8 @@
     }
   });
 
-  var lbStageEl = document.getElementById("lb-stage");
-  var lbSwipe = { active: false, x0: 0, y0: 0, t0: 0 };
+  let lbStageEl = document.getElementById("lb-stage");
+  let lbSwipe = { active: false, x0: 0, y0: 0, t0: 0 };
   if (lbStageEl) {
     lbStageEl.addEventListener("touchstart", function (e) {
       if (!e.touches || e.touches.length !== 1 || (e.target && e.target.tagName === "VIDEO")) {
@@ -1541,9 +1588,9 @@
     lbStageEl.addEventListener("touchend", function (e) {
       if (!lbSwipe.active || !e.changedTouches || e.changedTouches.length !== 1) return;
       lbSwipe.active = false;
-      var dx = e.changedTouches[0].clientX - lbSwipe.x0;
-      var dy = e.changedTouches[0].clientY - lbSwipe.y0;
-      var dt = Date.now() - lbSwipe.t0;
+      let dx = e.changedTouches[0].clientX - lbSwipe.x0;
+      let dy = e.changedTouches[0].clientY - lbSwipe.y0;
+      let dt = Date.now() - lbSwipe.t0;
       if (dt <= 850 && Math.abs(dx) >= 44 && Math.abs(dx) > Math.abs(dy) * 1.35) {
         stepLightbox(dx < 0 ? 1 : -1);
       }
@@ -1567,8 +1614,8 @@
   });
 
   // UI Event Wiring
-  var searchInput = document.getElementById("search-input");
-  var searchClear = document.getElementById("search-clear");
+  let searchInput = document.getElementById("search-input");
+  let searchClear = document.getElementById("search-clear");
   searchInput.addEventListener("input", function () {
     state.searchQuery = searchInput.value;
     searchClear.classList.toggle("hidden", !state.searchQuery);
@@ -1582,8 +1629,8 @@
   });
 
   document.getElementById("tags-toggle").addEventListener("click", function () {
-    var drawer = document.getElementById("tag-drawer");
-    var hidden = drawer.classList.toggle("hidden");
+    let drawer = document.getElementById("tag-drawer");
+    let hidden = drawer.classList.toggle("hidden");
     this.setAttribute("aria-expanded", hidden ? "false" : "true");
   });
 
@@ -1593,14 +1640,14 @@
   });
 
   document.getElementById("theme-toggle").addEventListener("click", function () {
-    var html = document.documentElement;
-    var next = html.getAttribute("data-theme") === "light" ? "dark" : "light";
+    let html = document.documentElement;
+    let next = html.getAttribute("data-theme") === "light" ? "dark" : "light";
     html.setAttribute("data-theme", next);
     this.textContent = next === "light" ? "☾" : "☀";
     renderElevationProfile(null);
   });
 
-  var hidePostedCb = document.getElementById("social-hide-posted");
+  let hidePostedCb = document.getElementById("social-hide-posted");
   if (hidePostedCb) {
     hidePostedCb.addEventListener("change", function () {
       state.hidePosted = hidePostedCb.checked;
@@ -1608,7 +1655,7 @@
     });
   }
 
-  var mobFilterToggle = document.getElementById("mobile-filter-toggle");
+  let mobFilterToggle = document.getElementById("mobile-filter-toggle");
   if (mobFilterToggle) {
     mobFilterToggle.addEventListener("click", function () {
       state.mobileFiltersOpen = !state.mobileFiltersOpen;
@@ -1624,6 +1671,7 @@
   });
 
   // Hash Router (#overview, #all, #Day03, #Day03_05, #Day03_05/12)
+  /** Push or apply URL hash route `hash` (`#overview`, `#all`, `#Day01`, `#Day01_02/3`). */
   function navigateToHash(hash) {
     if (window.location.hash === hash) {
       applyHashRoute(true);
@@ -1632,18 +1680,19 @@
     }
   }
 
+  /** Parse `window.location.hash` and synchronize chapter, active unit, map, and lightbox. */
   function applyHashRoute(flyMap) {
-    var raw = (window.location.hash || "").replace(/^#/, "").trim();
+    let raw = (window.location.hash || "").replace(/^#/, "").trim();
     if (!raw) {
       raw = (TRIP.days.length === 1 && !TRIP.intro && !TRIP.outro) ? TRIP.days[0].day_id : "overview";
     }
-    var parts = raw.split("/");
-    var target = parts[0];
-    var mediaNum = parts[1] ? parseInt(parts[1], 10) : null;
+    let parts = raw.split("/");
+    let target = parts[0];
+    let mediaNum = parts[1] ? parseInt(parts[1], 10) : null;
 
-    var low = target.toLowerCase();
-    var targetUnit = unitById.get(low);
-    var targetDay = dayById.get(low);
+    let low = target.toLowerCase();
+    let targetUnit = unitById.get(low);
+    let targetDay = dayById.get(low);
 
     if (low === "overview") {
       state.chapter = "overview";
@@ -1666,7 +1715,7 @@
       renderAll(false);
       scrollToUnitCard(targetUnit.unit_id, true);
       if (mediaNum != null) {
-        var mItem = (targetUnit.media || []).find(function (m) { return m.index === mediaNum; });
+        let mItem = (targetUnit.media || []).find(function (m) { return m.index === mediaNum; });
         if (mItem) openLightboxForUnitItem(targetUnit, mItem);
       }
     } else {
@@ -1676,6 +1725,7 @@
     }
   }
 
+  /** Re-render chapter tabs, filter banners, story pane, and map layers for `flyMode`. */
   function renderAll(flyMode) {
     syncFilterButtons();
     renderChapterTabs();

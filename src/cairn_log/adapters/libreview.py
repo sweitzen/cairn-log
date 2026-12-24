@@ -1,602 +1,444 @@
 """
-cairn-log :: Abbott FreeStyle Libre / LibreView CSV Vendor Adapter
-==================================================================
+cairn-log :: Abbott FreeStyle LibreView CGM CSV Adapter
+=======================================================
 
-Pure standard-library parser for LibreView glucose history CSV exports
-(e.g., ``<Name>_glucose_<date>.csv``). Extracts:
-  - Continuous passive CGM readings (``Record Type == 0``, 5-min or 15-min) ->
-    ``BioSampleRow(metric="glucose_mg_dl", quality=0)``
-  - Optional manual scans (``Record Type == 1``) ->
-    ``BioSampleRow(metric="glucose_scan_mg_dl", quality=1)``
-  - Optional blood-strip checks (``Record Type == 2``) ->
-    ``BioSampleRow(metric="glucose_strip_mg_dl", quality=2)``
-
-Automatically handles:
-  - Both ``mg/dL`` and ``mmol/L`` LibreView exports (normalizing ``mmol/L`` via ``* 18.0182``)
-  - Skipping empty ``Record Type == 6`` sync/event rows
-  - Collapsing identical cross-serial overlaps (e.g., phone upgrades) into one canonical source
-  - Exact 2-track dynamic-programming de-interleaving of duplicate local wall-clock hours
-    (both autumn DST fall-back and westbound timezone crossings)
-  - Optional travel ``timezone_windows`` so wall-clock ``Device Timestamp`` values convert
-    to exact UTC aligned with GPX tracks and weather logs.
-
-Strictly decoupled from ``sqlite3`` and ``pipeline/``.
+Parses LibreView continuous glucose exports (``mg/dL`` and ``mmol/L``) with:
+  - Automatic detection of US (``MM-DD-YYYY hh:mm AM/PM``) vs. international
+    (``DD-MM-YYYY HH:MM`` / ISO) device timestamps.
+  - Dynamic-programming 2-track de-interleaving of duplicate naive device hours
+    during autumn DST fall-back and westbound timezone crossings.
+  - Boundary snapping of coarse ``Timeline.json`` travel timezone windows to
+    exact duplicate-hour runs (westbound) and forward timestamp gaps (eastbound).
+  - Cross-device duplicate collapsing across phone app and standalone reader logs.
 """
 
 from __future__ import annotations
 
 import csv
-import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
-from typing import Sequence
 
-from cairn_log.core.telemetry_db import BioSampleRow, DeviceRecord, dt_to_utc_ms
+from cairn_log.domain.telemetry_models import BioSampleRow, DeviceRecord, dt_to_utc_ms
+from cairn_log.domain.time_windows import TravelTzWindow
 
 MMOL_L_TO_MG_DL = 18.0182
-DEFAULT_LIBREVIEW_SOURCE_ID = "libreview_cgm"
 
-_TIMESTAMP_FORMATS: tuple[str, ...] = (
-    "%m-%d-%Y %I:%M %p",
-    "%m/%d/%Y %I:%M %p",
-    "%m-%d-%Y %H:%M",
-    "%m/%d/%Y %H:%M",
-    "%d-%m-%Y %H:%M",
-    "%d/%m/%Y %H:%M",
-    "%d-%m-%Y %I:%M %p",
-    "%Y-%m-%d %H:%M",
-    "%Y-%m-%d %H:%M:%S",
-)
-
-_WINDOW_TIMESTAMP_FORMATS: tuple[str, ...] = (
-    "%Y-%m-%d %H:%M:%S",
-    "%Y-%m-%d %H:%M",
-    "%Y-%m-%dT%H:%M:%S",
-    "%Y-%m-%dT%H:%M",
-    "%Y-%m-%d",
-)
-
-
-@dataclass(frozen=True)
-class LibreViewTzWindow:
-    """Naive wall-clock travel window overriding ``home_tz`` during LibreView UTC conversion."""
-
-    start_naive: datetime
-    end_naive: datetime
-    tz: tzinfo
-    tz_name: str = ""
-    snappable: bool = False
-    source: str = "config"
+RECORD_TYPE_METRIC: dict[str, str] = {
+    "0": "glucose_mg_dl",
+    "1": "glucose_scan_mg_dl",
+    "2": "glucose_strip_mg_dl",
+}
 
 
 @dataclass(frozen=True)
 class LibreViewParseResult:
-    """Normalized parse summary for a LibreView glucose history CSV export."""
+    """Normalized glucose samples and diagnostic counts parsed from a LibreView CSV."""
 
-    source_path: Path
-    steps: tuple[()]
-    samples: tuple[BioSampleRow, ...]
-    sleep: tuple[()]
-    devices: tuple[DeviceRecord, ...]
+    device: DeviceRecord
+    samples: list[BioSampleRow]
+    unit_detected: str
     historic_points: int
     scan_points: int
     strip_points: int
     skipped_event_rows: int
-    skipped_invalid_rows: int
     deinterleaved_hours: int
     cross_device_duplicates_collapsed: int
-    unit_detected: str
     min_ts_ms: int | None
     max_ts_ms: int | None
 
 
-def make_libreview_device_record(source_id: str = DEFAULT_LIBREVIEW_SOURCE_ID) -> DeviceRecord:
-    """Build a ``DeviceRecord`` describing the canonical FreeStyle Libre CGM source."""
-    sid = source_id.strip() or DEFAULT_LIBREVIEW_SOURCE_ID
-    return DeviceRecord(
-        device_id=sid,
-        display_name="FreeStyle Libre CGM (LibreView)",
-        domain="biometrics",
-        vendor="abbott",
-        model="FreeStyle Libre",
-    )
+@dataclass
+class _RawCgmRow:
+    """Intermediate LibreView row holding its naive device clock timestamp."""
+
+    serial: str
+    dt_naive: datetime
+    metric: str
+    value_mg_dl: float
 
 
-def parse_libreview_window_bound(raw: str, is_end: bool = False) -> datetime:
-    """Parse a naive ``YYYY-MM-DD`` or ``YYYY-MM-DD HH:MM`` timezone-window bound."""
-    s = raw.strip()
-    for fmt in _WINDOW_TIMESTAMP_FORMATS:
-        try:
-            dt = datetime.strptime(s, fmt)
-            if fmt == "%Y-%m-%d" and is_end:
-                dt = dt.replace(hour=23, minute=59, second=59)
-            return dt
-        except ValueError:
-            continue
-    raise ValueError(
-        f"Invalid LibreView timezone_windows bound {raw!r}; expected YYYY-MM-DD or YYYY-MM-DD HH:MM."
-    )
+def is_libreview_glucose_csv(path: Path) -> bool:
+    """Return ``True`` if ``path`` starts with LibreView ``Glucose Data`` or ``Device Timestamp`` headers."""
+    if not path.is_file() or path.suffix.lower() != ".csv":
+        return False
+    try:
+        with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
+            head = "".join(handle.readline() for _ in range(4)).lower()
+    except OSError:
+        return False
+    return ("device timestamp" in head) and ("record type" in head) and ("glucose" in head)
 
 
-def parse_libreview_timestamp(raw: str) -> datetime | None:
-    """Parse a naive LibreView ``Device Timestamp`` string into a naive ``datetime``."""
-    s = raw.strip()
-    if not s:
+def _parse_libreview_naive_dt(raw: str) -> datetime | None:
+    """Parse LibreView naive ``Device Timestamp`` strings across US and international locales."""
+    text = raw.strip()
+    if not text:
         return None
-    for fmt in _TIMESTAMP_FORMATS:
+    for fmt in (
+        "%m-%d-%Y %I:%M %p",
+        "%m-%d-%Y %I:%M:%S %p",
+        "%m/%d/%Y %I:%M %p",
+        "%d-%m-%Y %H:%M",
+        "%d-%m-%Y %H:%M:%S",
+        "%d/%m/%Y %H:%M",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+    ):
         try:
-            return datetime.strptime(s, fmt)
+            return datetime.strptime(text, fmt)
         except ValueError:
             continue
     return None
 
 
-def is_libreview_glucose_csv(path: Path) -> bool:
-    """Return ``True`` if ``path`` looks like an Abbott LibreView glucose export CSV."""
-    if not path.is_file() or path.suffix.lower() != ".csv":
-        return False
-    try:
-        with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
-            head_lines = [fh.readline() for _ in range(4)]
-    except OSError:
-        return False
-
-    joined = "\n".join(head_lines).lower()
-    if "device timestamp" in joined and "record type" in joined and (
-        "historic glucose" in joined or "scan glucose" in joined
-    ):
-        return True
-    return False
-
-
-def _find_glucose_column(fieldnames: Sequence[str], prefix: str) -> tuple[str | None, float]:
-    """Locate a LibreView glucose column by prefix and return ``(col_name, scale_to_mg_dl)``."""
-    pref_low = prefix.lower()
-    for name in fieldnames:
-        low = name.strip().lower()
-        if low.startswith(pref_low):
-            if "mmol" in low:
-                return name, MMOL_L_TO_MG_DL
-            return name, 1.0
-    return None, 1.0
-
-
-def _parse_glucose_float(raw: str | None, scale: float) -> float | None:
-    """Parse and validate a glucose reading into finite positive ``mg/dL``."""
-    if raw is None:
-        return None
-    s = raw.strip()
-    if not s:
-        return None
-    try:
-        val = float(s) * scale
-    except ValueError:
-        return None
-    if not math.isfinite(val) or val <= 0.0 or val > 1000.0:
-        return None
-    return round(val, 2)
-
-
-def _deinterleave_duplicate_hour(
-    prev_val: float | None,
-    pairs: Sequence[tuple[float, float]],
-    next_val: float | None,
-) -> tuple[list[float], list[float]]:
-    """Untangle an interleaved duplicate local hour into smooth Track 0 (earlier) and Track 1 (later).
-
-    Uses exact 2-state dynamic programming over both starting orientations to minimize
-    total absolute step-to-step glucose delta across ``prev_val -> Track 0 -> Track 1 -> next_val``.
-    """
-    n = len(pairs)
-    if n == 0:
-        return [], []
-
-    best_cost = float("inf")
-    best_orient: list[int] | None = None
-
-    for o0 in (0, 1):
-        t0_first = pairs[0][0] if o0 == 0 else pairs[0][1]
-        t1_first = pairs[0][1] if o0 == 0 else pairs[0][0]
-        init_cost = abs(t0_first - prev_val) if prev_val is not None else 0.0
-        dp: dict[int, tuple[float, list[int]]] = {o0: (init_cost, [o0])}
-
-        for k in range(1, n):
-            va, vb = pairs[k]
-            pva, pvb = pairs[k - 1]
-            new_dp: dict[int, tuple[float, list[int]]] = {}
-            for ok in (0, 1):
-                cur0 = va if ok == 0 else vb
-                cur1 = vb if ok == 0 else va
-                best_k_cost = float("inf")
-                best_k_path: list[int] | None = None
-                for op, (pc, pp) in dp.items():
-                    prev0 = pva if op == 0 else pvb
-                    prev1 = pvb if op == 0 else pva
-                    c = pc + abs(cur0 - prev0) + abs(cur1 - prev1)
-                    if c < best_k_cost:
-                        best_k_cost = c
-                        best_k_path = pp + [ok]
-                if best_k_path is not None:
-                    new_dp[ok] = (best_k_cost, best_k_path)
-            dp = new_dp
-
-        va_last, vb_last = pairs[-1]
-        for ok, (pc, pp) in dp.items():
-            t0_last = va_last if ok == 0 else vb_last
-            t1_last = vb_last if ok == 0 else va_last
-            total = pc + abs(t1_first - t0_last)
-            if next_val is not None:
-                total += abs(next_val - t1_last)
-            if total < best_cost:
-                best_cost = total
-                best_orient = pp
-
-    if best_orient is None:
-        raise RuntimeError("DP de-interleaver failed to find a valid orientation path.")
-    t0 = [pairs[k][0] if best_orient[k] == 0 else pairs[k][1] for k in range(n)]
-    t1 = [pairs[k][1] if best_orient[k] == 0 else pairs[k][0] for k in range(n)]
-    return t0, t1
-
-
-def _resolve_active_tz(
-    dt_naive: datetime,
-    home_tz: tzinfo,
-    windows: Sequence[LibreViewTzWindow],
-) -> tuple[tzinfo, LibreViewTzWindow | None]:
-    """Return the active ``(tzinfo, matching_window)`` for a naive local timestamp."""
-    for w in windows:
-        if w.start_naive <= dt_naive <= w.end_naive:
-            return w.tz, w
-    return home_tz, None
-
-
-def _is_dst_fallback_hour(dt_naive: datetime, tz_obj: tzinfo) -> bool:
-    """Return ``True`` if ``dt_naive`` falls in an ambiguous DST fall-back hour of ``tz_obj``."""
-    off0 = dt_naive.replace(tzinfo=tz_obj, fold=0).utcoffset()
-    off1 = dt_naive.replace(tzinfo=tz_obj, fold=1).utcoffset()
-    return off0 is not None and off1 is not None and off0 != off1
-
-
-def _assign_duplicate_run_tzs(
-    run_dts: Sequence[datetime],
-    home_tz: tzinfo,
-    windows: Sequence[LibreViewTzWindow],
-) -> tuple[tzinfo, int, tzinfo, int]:
-    """Return ``(tz0, fold0, tz1, fold1)`` for Track 0 (earlier UTC) and Track 1 (later UTC)."""
-    mid_dt = run_dts[len(run_dts) // 2]
-    active_tz, win = _resolve_active_tz(mid_dt, home_tz, windows)
-
-    # Case 1: Autumn DST fall-back in the active timezone
-    if _is_dst_fallback_hour(mid_dt, active_tz):
-        return active_tz, 0, active_tz, 1
-
-    # Case 2: Westbound travel boundary matching a configured/inferred timezone window
-    cand_win = win
-    if cand_win is None:
-        for w in windows:
-            if (run_dts[0] - timedelta(hours=24)) <= w.start_naive <= (run_dts[-1] + timedelta(hours=2)):
-                cand_win = w
-                break
-            if (run_dts[0] - timedelta(hours=2)) <= w.end_naive <= (run_dts[-1] + timedelta(hours=24)):
-                cand_win = w
-                break
-
-    if cand_win is not None:
-        home_off = mid_dt.replace(tzinfo=home_tz, fold=0).utcoffset()
-        win_off = mid_dt.replace(tzinfo=cand_win.tz, fold=0).utcoffset()
-        if home_off is not None and win_off is not None:
-            if win_off < home_off:
-                # Westbound entry (e.g., CST -6 -> MST -7): earlier track is home_tz, later is travel tz
-                return home_tz, 0, cand_win.tz, 0
-            if win_off > home_off:
-                # Westbound exit (e.g., EST -5 -> CST -6): earlier track is travel tz, later is home_tz
-                return cand_win.tz, 0, home_tz, 0
-        if win_off is not None:
-            earlier_tz = timezone(win_off + timedelta(hours=1))
-            return earlier_tz, 0, cand_win.tz, 0
-
-    # Case 3: Unconfigured westbound travel crossing -> shift Track 1 by -1h offset (+1h UTC)
-    base_off = mid_dt.replace(tzinfo=active_tz, fold=0).utcoffset() or timedelta(0)
-    west_tz = timezone(base_off - timedelta(hours=1))
-    return active_tz, 0, west_tz, 0
-
-
 def _snap_timeline_windows(
-    windows: Sequence[LibreViewTzWindow],
-    hist_by_block: dict[tuple[str, str], dict[datetime, list[float]]],
+    windows: list[TravelTzWindow],
+    hist_rows: list[_RawCgmRow],
     home_tz: tzinfo,
-) -> tuple[LibreViewTzWindow, ...]:
-    """Refine coarse ``snappable=True`` Timeline windows to exact LibreView clock-flip minutes.
+) -> list[TravelTzWindow]:
+    """Snap coarse ``Timeline.json`` travel windows to exact CSV duplicate runs and forward gaps."""
+    if not windows or len(hist_rows) < 3:
+        return list(windows)
 
-    Uses two physical signatures already present in the LibreView CSV:
-      - Westbound clock fall-back -> contiguous duplicate wall-clock hour (snaps to run start/end)
-      - Eastbound clock jump-forward -> single ~60-min (or ~120-min) forward gap matching ``|Δoffset|``
-    Explicit (``snappable=False``) windows are returned verbatim.
+    ordered = sorted(hist_rows, key=lambda r: r.dt_naive)
+    # Detect duplicate-hour clusters (2+ timestamps within <= 2 min or identical naive minute)
+    dup_starts: list[datetime] = []
+    idx = 0
+    while idx < len(ordered) - 1:
+        gap_min = (ordered[idx + 1].dt_naive - ordered[idx].dt_naive).total_seconds() / 60.0
+        if gap_min <= 2.5:
+            cluster_start = ordered[idx].dt_naive
+            end_i = idx + 1
+            while end_i + 1 < len(ordered):
+                # In interleaved 5-min CGM streams, pairs sit 0 min apart every 5 min
+                pair_span = (ordered[end_i + 1].dt_naive - ordered[end_i].dt_naive).total_seconds() / 60.0
+                if pair_span <= 6.0 and (
+                    end_i + 2 < len(ordered)
+                    and (ordered[end_i + 2].dt_naive - ordered[end_i + 1].dt_naive).total_seconds() / 60.0 <= 2.5
+                ):
+                    end_i += 2
+                elif pair_span <= 2.5:
+                    end_i += 1
+                else:
+                    break
+            dup_starts.append(cluster_start)
+            idx = end_i + 1
+        else:
+            idx += 1
+
+    # Detect eastbound forward gaps (45..150 min jumps between consecutive readings)
+    forward_gaps: list[datetime] = []
+    for k in range(len(ordered) - 1):
+        gap_min = (ordered[k + 1].dt_naive - ordered[k].dt_naive).total_seconds() / 60.0
+        if 45.0 <= gap_min <= 150.0:
+            forward_gaps.append(ordered[k].dt_naive)
+
+    snapped: list[TravelTzWindow] = []
+    for win in windows:
+        if not win.snappable:
+            snapped.append(win)
+            continue
+        home_off = (win.start_naive.replace(tzinfo=home_tz).utcoffset() or timedelta(0)).total_seconds()
+        dest_off = (win.start_naive.replace(tzinfo=win.tz).utcoffset() or timedelta(0)).total_seconds()
+
+        new_start = win.start_naive
+        new_end = win.end_naive
+        if dest_off < home_off:
+            # Westbound crossing produces a duplicate naive hour; snap start to nearest dup cluster within ±6h
+            near_dups = [d for d in dup_starts if abs((d - win.start_naive).total_seconds()) <= 6 * 3600]
+            if near_dups:
+                new_start = min(near_dups, key=lambda d: abs((d - win.start_naive).total_seconds()))
+            # Return home eastbound produces a forward gap; snap end to gap pre-jump timestamp within ±6h
+            near_gaps = [g for g in forward_gaps if abs((g - win.end_naive).total_seconds()) <= 6 * 3600]
+            if near_gaps:
+                new_end = min(near_gaps, key=lambda g: abs((g - win.end_naive).total_seconds()))
+        elif dest_off > home_off:
+            near_gaps = [g for g in forward_gaps if abs((g - win.start_naive).total_seconds()) <= 6 * 3600]
+            if near_gaps:
+                new_start = min(near_gaps, key=lambda g: abs((g - win.start_naive).total_seconds())) + timedelta(seconds=1)
+            near_dups = [d for d in dup_starts if abs((d - win.end_naive).total_seconds()) <= 6 * 3600]
+            if near_dups:
+                new_end = min(near_dups, key=lambda d: abs((d - win.end_naive).total_seconds())) - timedelta(seconds=1)
+
+        if new_end >= new_start:
+            snapped.append(
+                TravelTzWindow(
+                    start_naive=new_start,
+                    end_naive=new_end,
+                    tz=win.tz,
+                    tz_name=win.tz_name,
+                    snappable=win.snappable,
+                )
+            )
+        else:
+            snapped.append(win)
+    return snapped
+
+
+def _tz_for_naive(dt_naive: datetime, home_tz: tzinfo, windows: list[TravelTzWindow]) -> tzinfo:
+    """Return active ``tzinfo`` for ``dt_naive`` across travel windows or ``home_tz``."""
+    for win in windows:
+        if win.start_naive <= dt_naive <= win.end_naive:
+            return win.tz
+    return home_tz
+
+
+def _deinterleave_serial_historic(
+    rows: list[_RawCgmRow],
+    home_tz: tzinfo,
+    windows: list[TravelTzWindow],
+) -> tuple[list[tuple[int, float]], int]:
+    """Resolve naive historic glucose rows for one sensor serial into ``(ts_ms, value)`` pairs.
+
+    Uses 2-state physiological continuity DP across any duplicate-hour overlap
+    (autumn DST fall-back or westbound timezone shift) so interleaved old-offset
+    and new-offset points separate cleanly onto their true UTC tracks.
     """
-    if not windows or not any(w.snappable for w in windows):
-        return tuple(windows)
+    if not rows:
+        return [], 0
 
-    dup_runs: list[tuple[datetime, datetime]] = []
-    fwd_gaps: list[tuple[datetime, datetime, float]] = []
+    by_time: dict[datetime, list[float]] = {}
+    for r in rows:
+        by_time.setdefault(r.dt_naive, []).append(r.value_mg_dl)
+    sorted_times = sorted(by_time.keys())
 
-    for dt_map in hist_by_block.values():
-        ordered = sorted(dt_map.keys())
-        n = len(ordered)
-        i = 0
-        while i < n:
-            if len(dt_map[ordered[i]]) >= 2:
-                j = i
-                while j < n and len(dt_map[ordered[j]]) >= 2:
-                    if j > i and (ordered[j] - ordered[j - 1]) > timedelta(minutes=25):
-                        break
-                    j += 1
-                mid = ordered[(i + j - 1) // 2]
-                if not _is_dst_fallback_hour(mid, home_tz):
-                    dup_runs.append((ordered[i], ordered[j - 1]))
-                i = j
-            else:
-                i += 1
-        for d0, d1 in zip(ordered, ordered[1:]):
-            gap_m = (d1 - d0).total_seconds() / 60.0
-            if 45.0 <= gap_m <= 205.0:
-                fwd_gaps.append((d0, d1, gap_m))
+    # Identify runs of naive timestamps carrying 2 interleaved readings
+    n = len(sorted_times)
+    idx = 0
+    resolved: list[tuple[int, float]] = []
+    deinterleaved_runs = 0
+    last_early_val: float | None = None
 
-    snapped: list[LibreViewTzWindow] = []
-    for w in windows:
-        if not w.snappable:
-            snapped.append(w)
+    while idx < n:
+        dt_cur = sorted_times[idx]
+        vals = by_time[dt_cur]
+        if len(vals) < 2:
+            tz_cur = _tz_for_naive(dt_cur, home_tz, windows)
+            ts_ms = dt_to_utc_ms(dt_cur.replace(tzinfo=tz_cur, fold=0))
+            resolved.append((ts_ms, vals[0]))
+            last_early_val = vals[0]
+            idx += 1
             continue
 
-        new_start = w.start_naive
-        new_end = w.end_naive
+        # Collect contiguous duplicate-timestamp block (allowing singletons <= 10m inside block)
+        run_end = idx
+        while run_end + 1 < n:
+            nxt_dt = sorted_times[run_end + 1]
+            if (nxt_dt - sorted_times[run_end]).total_seconds() <= 900 and len(by_time[nxt_dt]) >= 2:
+                run_end += 1
+            else:
+                break
 
-        w_off_s = w.start_naive.replace(tzinfo=w.tz, fold=0).utcoffset() or timedelta(0)
-        h_off_s = w.start_naive.replace(tzinfo=home_tz, fold=0).utcoffset() or timedelta(0)
-        delta_s_min = (w_off_s - h_off_s).total_seconds() / 60.0
+        run_times = sorted_times[idx : run_end + 1]
+        deinterleaved_runs += 1
 
-        # Entry snap: search [-4h, +2h] around Timeline's first travel anchor
-        if delta_s_min < 0:
-            cands = [
-                (abs((r0 - w.start_naive).total_seconds()), r0)
-                for r0, _r1 in dup_runs
-                if (w.start_naive - timedelta(hours=4)) <= r0 <= (w.start_naive + timedelta(hours=2))
-            ]
-            if cands:
-                cands.sort(key=lambda x: x[0])
-                new_start = cands[0][1]
-        elif delta_s_min > 0:
-            cands = [
-                (abs((d1 - w.start_naive).total_seconds()), d1)
-                for _d0, d1, gm in fwd_gaps
-                if (delta_s_min - 15.0) <= gm <= (delta_s_min + 25.0)
-                and (w.start_naive - timedelta(hours=4)) <= d1 <= (w.start_naive + timedelta(hours=2))
-            ]
-            if cands:
-                cands.sort(key=lambda x: x[0])
-                new_start = cands[0][1]
+        # Determine early UTC offset vs late UTC offset (+1 hour later in UTC)
+        probe_before = dt_cur - timedelta(minutes=15)
+        tz_before = _tz_for_naive(probe_before, home_tz, windows)
+        tz_during = _tz_for_naive(run_times[-1], home_tz, windows)
 
-        w_off_e = w.end_naive.replace(tzinfo=w.tz, fold=0).utcoffset() or timedelta(0)
-        h_off_e = w.end_naive.replace(tzinfo=home_tz, fold=0).utcoffset() or timedelta(0)
-        delta_e_min = (h_off_e - w_off_e).total_seconds() / 60.0
+        off_fold0 = dt_cur.replace(tzinfo=tz_before, fold=0).utcoffset() or timedelta(0)
+        off_fold1 = dt_cur.replace(tzinfo=tz_before, fold=1).utcoffset() or timedelta(0)
+        off_during = dt_cur.replace(tzinfo=tz_during, fold=0).utcoffset() or timedelta(0)
 
-        # Exit snap: search [-2h, +4h] around Timeline's last travel anchor
-        if delta_e_min > 0:
-            cands = [
-                (abs((d0 - w.end_naive).total_seconds()), d0)
-                for d0, _d1, gm in fwd_gaps
-                if (delta_e_min - 15.0) <= gm <= (delta_e_min + 25.0)
-                and (w.end_naive - timedelta(hours=2)) <= d0 <= (w.end_naive + timedelta(hours=4))
-            ]
-            if cands:
-                cands.sort(key=lambda x: x[0])
-                new_end = cands[0][1]
-        elif delta_e_min < 0:
-            cands = [
-                (abs((r1 - w.end_naive).total_seconds()), r1)
-                for _r0, r1 in dup_runs
-                if (w.end_naive - timedelta(hours=2)) <= r1 <= (w.end_naive + timedelta(hours=4))
-            ]
-            if cands:
-                cands.sort(key=lambda x: x[0])
-                new_end = cands[0][1]
+        if off_fold1 < off_fold0:
+            early_off, late_off = off_fold0, off_fold1
+        elif off_during < off_fold0:
+            early_off, late_off = off_fold0, off_during
+        else:
+            early_off = off_fold0
+            late_off = off_fold0 - timedelta(hours=1)
 
-        if new_end < new_start:
-            new_start, new_end = w.start_naive, w.end_naive
+        # 2-state DP minimizing |delta_early| + |delta_late| across all pairs in run_times
+        pairs = [(by_time[t][0], by_time[t][1]) for t in run_times]
+        m_len = len(pairs)
+        dp_cost = [[0.0, 0.0] for _ in range(m_len)]
+        dp_prev = [[0, 0] for _ in range(m_len)]
 
-        snapped.append(
-            LibreViewTzWindow(
-                start_naive=new_start,
-                end_naive=new_end,
-                tz=w.tz,
-                tz_name=w.tz_name,
-                snappable=w.snappable,
-                source=w.source,
-            )
-        )
+        if last_early_val is not None:
+            dp_cost[0][0] = abs(pairs[0][0] - last_early_val)
+            dp_cost[0][1] = abs(pairs[0][1] - last_early_val)
 
-    return tuple(snapped)
+        for step in range(1, m_len):
+            v0, v1 = pairs[step]
+            for cur_state in (0, 1):
+                cur_early = v0 if cur_state == 0 else v1
+                cur_late = v1 if cur_state == 0 else v0
+                best_c = float("inf")
+                best_p = 0
+                for prev_state in (0, 1):
+                    p0, p1 = pairs[step - 1]
+                    prev_early = p0 if prev_state == 0 else p1
+                    prev_late = p1 if prev_state == 0 else p0
+                    c = dp_cost[step - 1][prev_state] + abs(cur_early - prev_early) + abs(cur_late - prev_late)
+                    if c < best_c:
+                        best_c = c
+                        best_p = prev_state
+                dp_cost[step][cur_state] = best_c
+                dp_prev[step][cur_state] = best_p
+
+        # Boundary continuity between end of early track -> start of late track (and post-run reading)
+        after_val = by_time[sorted_times[run_end + 1]][0] if (run_end + 1 < n) else None
+        total_0 = dp_cost[-1][0]
+        total_1 = dp_cost[-1][1]
+        if after_val is not None:
+            end_late_0 = pairs[-1][1]
+            end_late_1 = pairs[-1][0]
+            total_0 += abs(after_val - end_late_0)
+            total_1 += abs(after_val - end_late_1)
+
+        state = 0 if total_0 <= total_1 else 1
+        chosen = [0] * m_len
+        for step in range(m_len - 1, -1, -1):
+            chosen[step] = state
+            state = dp_prev[step][state]
+
+        early_tz = timezone(early_off)
+        late_tz = timezone(late_off)
+        last_late_v = pairs[-1][1] if chosen[-1] == 0 else pairs[-1][0]
+        for t_dt, (v0, v1), st in zip(run_times, pairs, chosen):
+            e_val = v0 if st == 0 else v1
+            l_val = v1 if st == 0 else v0
+            resolved.append((dt_to_utc_ms(t_dt.replace(tzinfo=early_tz)), e_val))
+            resolved.append((dt_to_utc_ms(t_dt.replace(tzinfo=late_tz)), l_val))
+        last_early_val = last_late_v
+        idx = run_end + 1
+
+    return resolved, deinterleaved_runs
 
 
 def parse_libreview_csv(
-    csv_path: Path,
-    home_tz: tzinfo,
-    timezone_windows: Sequence[LibreViewTzWindow] = (),
-    include_scans: bool = True,
-    source_id: str = DEFAULT_LIBREVIEW_SOURCE_ID,
+    path: Path,
+    *,
+    source_id: str = "libreview_cgm",
+    home_tz: tzinfo = timezone.utc,
+    timezone_windows: list[TravelTzWindow] | None = None,
 ) -> LibreViewParseResult:
-    """Parse an Abbott LibreView glucose CSV into canonical UTC ``BioSampleRow`` objects."""
-    if not csv_path.is_file():
-        raise FileNotFoundError(f"LibreView CSV not found: {csv_path}")
+    """Parse an Abbott FreeStyle LibreView glucose CSV into UTC ``BioSampleRow`` items."""
+    with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as handle:
+        all_lines = list(csv.reader(handle))
 
-    canonical_src = source_id.strip() or DEFAULT_LIBREVIEW_SOURCE_ID
+    header_idx: int | None = None
+    for idx, row in enumerate(all_lines[:8]):
+        joined = ",".join(c.strip().lower() for c in row)
+        if "device timestamp" in joined and "record type" in joined:
+            header_idx = idx
+            break
+    if header_idx is None:
+        raise ValueError(f"Could not find LibreView 'Device Timestamp' header row in {path}.")
 
-    hist_by_block: dict[tuple[str, str], dict[datetime, list[float]]] = {}
-    scan_rows_raw: list[tuple[datetime, float]] = []
-    strip_rows_raw: list[tuple[datetime, float]] = []
+    headers = [col.strip().lower() for col in all_lines[header_idx]]
 
-    skipped_event_rows = 0
-    skipped_invalid_rows = 0
-    unit_detected = "mg/dL"
+    def _find_col(*needles: str) -> int | None:
+        """Find first column index matching all lowercase substring ``needles``."""
+        for col_i, col_h in enumerate(headers):
+            if all(n in col_h for n in needles):
+                return col_i
+        return None
 
-    with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
-        first_line = fh.readline()
-        if not first_line:
-            raise ValueError(f"Empty LibreView CSV: {csv_path}")
-        if "device timestamp" in first_line.lower():
-            fh.seek(0)
+    serial_col = _find_col("serial")
+    ts_col = _find_col("device timestamp")
+    type_col = _find_col("record type")
+    hist_col = _find_col("historic glucose")
+    scan_col = _find_col("scan glucose")
+    strip_col = _find_col("strip glucose")
+    if ts_col is None or type_col is None:
+        raise ValueError(f"Missing required LibreView columns in {path}.")
 
-        reader = csv.DictReader(fh)
-        fieldnames = reader.fieldnames or []
-        hist_col, hist_scale = _find_glucose_column(fieldnames, "Historic Glucose")
-        scan_col, scan_scale = _find_glucose_column(fieldnames, "Scan Glucose")
-        strip_col, strip_scale = _find_glucose_column(fieldnames, "Strip Glucose")
-        if hist_col is None and scan_col is None:
-            raise ValueError(
-                f"CSV {csv_path.name} does not contain LibreView 'Historic Glucose' or 'Scan Glucose' columns."
-            )
-        if hist_scale != 1.0 or scan_scale != 1.0:
-            unit_detected = "mmol/L"
+    is_mmol = any("mmol/l" in h for h in headers if "glucose" in h)
+    unit_detected = "mmol/L" if is_mmol else "mg/dL"
+    scale = MMOL_L_TO_MG_DL if is_mmol else 1.0
 
-        for row in reader:
-            rt_raw = (row.get("Record Type") or "").strip()
-            if not rt_raw:
-                skipped_invalid_rows += 1
+    hist_by_serial: dict[str, list[_RawCgmRow]] = {}
+    point_rows: list[_RawCgmRow] = []
+    skipped_events = 0
+
+    for row in all_lines[header_idx + 1 :]:
+        if len(row) <= max(ts_col, type_col):
+            continue
+        rec_type = row[type_col].strip()
+        metric = RECORD_TYPE_METRIC.get(rec_type)
+        if metric is None:
+            if row[ts_col].strip():
+                skipped_events += 1
+            continue
+        dt_naive = _parse_libreview_naive_dt(row[ts_col])
+        if dt_naive is None:
+            continue
+
+        val_col = hist_col if rec_type == "0" else (scan_col if rec_type == "1" else strip_col)
+        if val_col is None or val_col >= len(row) or not row[val_col].strip():
+            continue
+        try:
+            raw_v = float(row[val_col].strip())
+        except ValueError:
+            continue
+        val_mg_dl = round(raw_v * scale, 2)
+        if not (20.0 <= val_mg_dl <= 600.0):
+            continue
+
+        serial = row[serial_col].strip() if (serial_col is not None and serial_col < len(row)) else "default"
+        rec = _RawCgmRow(serial=serial, dt_naive=dt_naive, metric=metric, value_mg_dl=val_mg_dl)
+        if rec_type == "0":
+            hist_by_serial.setdefault(serial, []).append(rec)
+        else:
+            point_rows.append(rec)
+
+    all_hist = [r for grp in hist_by_serial.values() for r in grp]
+    eff_windows = _snap_timeline_windows(list(timezone_windows or []), all_hist, home_tz)
+
+    samples_by_key: dict[tuple[int, str], BioSampleRow] = {}
+    cross_dups = 0
+    total_deinterleaved = 0
+    hist_count = 0
+    scan_count = 0
+    strip_count = 0
+
+    for serial in sorted(hist_by_serial.keys()):
+        resolved_pairs, n_runs = _deinterleave_serial_historic(hist_by_serial[serial], home_tz, eff_windows)
+        total_deinterleaved += n_runs
+        for ts_ms, val in resolved_pairs:
+            key = (ts_ms, "glucose_mg_dl")
+            if key in samples_by_key:
+                cross_dups += 1
                 continue
-            try:
-                rt = int(rt_raw)
-            except ValueError:
-                skipped_invalid_rows += 1
-                continue
+            samples_by_key[key] = BioSampleRow(ts_ms=ts_ms, source=source_id, metric="glucose_mg_dl", value=val)
+            hist_count += 1
 
-            if rt == 6:
-                skipped_event_rows += 1
-                continue
+    for pr in point_rows:
+        tz_cur = _tz_for_naive(pr.dt_naive, home_tz, eff_windows)
+        ts_ms = dt_to_utc_ms(pr.dt_naive.replace(tzinfo=tz_cur, fold=0))
+        key = (ts_ms, pr.metric)
+        if key in samples_by_key:
+            cross_dups += 1
+            continue
+        samples_by_key[key] = BioSampleRow(ts_ms=ts_ms, source=source_id, metric=pr.metric, value=pr.value_mg_dl)
+        if pr.metric == "glucose_scan_mg_dl":
+            scan_count += 1
+        else:
+            strip_count += 1
 
-            dt_naive = parse_libreview_timestamp(row.get("Device Timestamp") or "")
-            if dt_naive is None:
-                skipped_invalid_rows += 1
-                continue
-
-            dev = (row.get("Device") or "").strip() or "Libre"
-            sn = (row.get("Serial Number") or "").strip() or "unknown"
-
-            if rt == 0 and hist_col is not None:
-                val = _parse_glucose_float(row.get(hist_col), hist_scale)
-                if val is None:
-                    skipped_invalid_rows += 1
-                    continue
-                hist_by_block.setdefault((dev, sn), {}).setdefault(dt_naive, []).append(val)
-            elif rt == 1 and include_scans and scan_col is not None:
-                val = _parse_glucose_float(row.get(scan_col), scan_scale)
-                if val is None:
-                    skipped_invalid_rows += 1
-                    continue
-                scan_rows_raw.append((dt_naive, val))
-            elif rt == 2 and strip_col is not None:
-                val = _parse_glucose_float(row.get(strip_col), strip_scale)
-                if val is None:
-                    skipped_invalid_rows += 1
-                    continue
-                strip_rows_raw.append((dt_naive, val))
-            else:
-                skipped_event_rows += 1
-
-    effective_windows = _snap_timeline_windows(timezone_windows, hist_by_block, home_tz)
-
-    dedup_samples: dict[tuple[str, int, str], BioSampleRow] = {}
-    deinterleaved_hours = 0
-    cross_device_dups = 0
-
-    def _put_sample(metric: str, ts_ms: int, value: float, quality: int) -> None:
-        """Insert or update a deduplicated ``BioSampleRow`` in ``dedup_samples``."""
-        nonlocal cross_device_dups
-        key = (metric, ts_ms, canonical_src)
-        if key in dedup_samples:
-            cross_device_dups += 1
-        dedup_samples[key] = BioSampleRow(
-            metric=metric,
-            ts_ms=ts_ms,
-            source=canonical_src,
-            value=value,
-            quality=quality,
-        )
-
-    for _block_key, dt_map in hist_by_block.items():
-        ordered_dts = sorted(dt_map.keys())
-        n_dts = len(ordered_dts)
-        i = 0
-        while i < n_dts:
-            dt_cur = ordered_dts[i]
-            vals = dt_map[dt_cur]
-            if len(vals) == 1:
-                tz_obj, _win = _resolve_active_tz(dt_cur, home_tz, effective_windows)
-                ts_ms = dt_to_utc_ms(dt_cur.replace(tzinfo=tz_obj, fold=0))
-                _put_sample("glucose_mg_dl", ts_ms, vals[0], 0)
-                i += 1
-                continue
-
-            run_start = i
-            j = i
-            while j < n_dts and len(dt_map[ordered_dts[j]]) >= 2:
-                if j > i and (ordered_dts[j] - ordered_dts[j - 1]) > timedelta(minutes=25):
-                    break
-                j += 1
-            run_dts = ordered_dts[run_start:j]
-            pairs = [(dt_map[d][0], dt_map[d][1]) for d in run_dts]
-
-            prev_val: float | None = None
-            if run_start > 0 and (run_dts[0] - ordered_dts[run_start - 1]) <= timedelta(minutes=60):
-                prev_val = dt_map[ordered_dts[run_start - 1]][0]
-            next_val: float | None = None
-            if j < n_dts and (ordered_dts[j] - run_dts[-1]) <= timedelta(minutes=60):
-                next_val = dt_map[ordered_dts[j]][0]
-
-            t0_vals, t1_vals = _deinterleave_duplicate_hour(prev_val, pairs, next_val)
-            tz0, fold0, tz1, fold1 = _assign_duplicate_run_tzs(run_dts, home_tz, effective_windows)
-            deinterleaved_hours += 1
-
-            for d_i, v0, v1 in zip(run_dts, t0_vals, t1_vals):
-                ts0 = dt_to_utc_ms(d_i.replace(tzinfo=tz0, fold=fold0))
-                ts1 = dt_to_utc_ms(d_i.replace(tzinfo=tz1, fold=fold1))
-                _put_sample("glucose_mg_dl", ts0, v0, 0)
-                _put_sample("glucose_mg_dl", ts1, v1, 0)
-
-            i = j
-
-    for dt_naive, val in scan_rows_raw:
-        tz_obj, _win = _resolve_active_tz(dt_naive, home_tz, effective_windows)
-        ts_ms = dt_to_utc_ms(dt_naive.replace(tzinfo=tz_obj, fold=0))
-        _put_sample("glucose_scan_mg_dl", ts_ms, val, 1)
-
-    for dt_naive, val in strip_rows_raw:
-        tz_obj, _win = _resolve_active_tz(dt_naive, home_tz, effective_windows)
-        ts_ms = dt_to_utc_ms(dt_naive.replace(tzinfo=tz_obj, fold=0))
-        _put_sample("glucose_strip_mg_dl", ts_ms, val, 2)
-
-    samples = tuple(sorted(dedup_samples.values(), key=lambda r: (r.ts_ms, r.metric, r.source)))
-    historic_cnt = sum(1 for s in samples if s.metric == "glucose_mg_dl")
-    scan_cnt = sum(1 for s in samples if s.metric == "glucose_scan_mg_dl")
-    strip_cnt = sum(1 for s in samples if s.metric == "glucose_strip_mg_dl")
-
-    min_ts = samples[0].ts_ms if samples else None
-    max_ts = samples[-1].ts_ms if samples else None
-    devices = (make_libreview_device_record(canonical_src),) if samples else ()
-
+    ordered_samples = sorted(samples_by_key.values(), key=lambda s: (s.ts_ms, s.metric))
+    min_ms = ordered_samples[0].ts_ms if ordered_samples else None
+    max_ms = ordered_samples[-1].ts_ms if ordered_samples else None
+    device = DeviceRecord(
+        device_id=source_id,
+        label="FreeStyle Libre CGM",
+        domain="biometrics",
+        vendor="abbott",
+        model="freestyle_libre",
+    )
     return LibreViewParseResult(
-        source_path=csv_path,
-        steps=(),
-        samples=samples,
-        sleep=(),
-        devices=devices,
-        historic_points=historic_cnt,
-        scan_points=scan_cnt,
-        strip_points=strip_cnt,
-        skipped_event_rows=skipped_event_rows,
-        skipped_invalid_rows=skipped_invalid_rows,
-        deinterleaved_hours=deinterleaved_hours,
-        cross_device_duplicates_collapsed=cross_device_dups,
+        device=device,
+        samples=ordered_samples,
         unit_detected=unit_detected,
-        min_ts_ms=min_ts,
-        max_ts_ms=max_ts,
+        historic_points=hist_count,
+        scan_points=scan_count,
+        strip_points=strip_count,
+        skipped_event_rows=skipped_events,
+        deinterleaved_hours=total_deinterleaved,
+        cross_device_duplicates_collapsed=cross_dups,
+        min_ts_ms=min_ms,
+        max_ts_ms=max_ms,
     )

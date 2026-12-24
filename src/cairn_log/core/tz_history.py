@@ -1,179 +1,202 @@
 """
-cairn-log :: Travel Timezone History Resolver
-=============================================
+cairn-log :: Travel Timezone Window Inference & Resolution (`tz_history.py`)
+============================================================================
 
-Pure standard-library helpers that derive away-from-home travel timezone windows
-from:
-  1. Android Google Maps ``shared/Timeline.json`` exports (``semanticSegments``
-     carrying ``startTimeTimezoneUtcOffsetMinutes`` / ``endTimeTimezoneUtcOffsetMinutes``),
-     filtering out routine home DST transitions.
-  2. Optional gitignored ``shared/timezone_windows.yml`` registries for manual
-     or pre-Timeline travel overrides.
-
-Decoupled from ``sqlite3`` and ``pipeline/``.
+Infers historical travel timezone windows from Google Maps ``Timeline.json``
+(distinguishing real geographic travel from seasonal home DST transitions) and
+merges them with ``shared/timezone_windows.yml``, ``config.yml``/``user.yml``
+windows, and CLI ``--tz-window`` overrides.
 """
 
 from __future__ import annotations
 
-import json
 from datetime import datetime, timedelta, timezone, tzinfo
+import json
 from pathlib import Path
-from typing import Any
 
-from cairn_log.adapters.google_timeline import parse_timeline_timestamp
-from cairn_log.adapters.libreview import LibreViewTzWindow, parse_libreview_window_bound
-from cairn_log.config import resolve_timezone
-from cairn_log.core.yaml_io import load_yaml_file
+from cairn_log.config import CairnConfig
+from cairn_log.domain.time_windows import (
+    TravelTzWindow,
+    parse_tz_window_spec,
+    parse_window_bound,
+    resolve_timezone,
+)
+from cairn_log.domain.yaml_io import load_yaml_file
 
 
-def _format_offset_label(offset_min: int) -> str:
-    """Format an integer UTC offset in minutes as ``UTC±HH:MM``."""
-    sign = "-" if offset_min < 0 else "+"
+def _parse_iso_utc(raw: object) -> datetime | None:
+    """Parse an ISO-8601 timestamp string into an aware UTC ``datetime``."""
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _offset_min_label(offset_min: int) -> tuple[tzinfo, str]:
+    """Build a fixed-offset ``(tzinfo, 'UTC±HH:MM')`` pair from signed UTC offset minutes."""
+    if offset_min == 0:
+        return timezone.utc, "UTC"
+    sign = "+" if offset_min >= 0 else "-"
     hrs, mins = divmod(abs(offset_min), 60)
-    return f"UTC{sign}{hrs:02d}:{mins:02d}"
-
-
-def _home_offset_minutes(dt_utc: datetime, home_tz: tzinfo) -> int:
-    """Return ``home_tz``'s UTC offset in integer minutes at ``dt_utc``."""
-    off = dt_utc.astimezone(home_tz).utcoffset()
-    if off is None:
-        return 0
-    return int(round(off.total_seconds() / 60.0))
+    lbl = f"UTC{sign}{hrs:02d}:{mins:02d}"
+    return timezone(timedelta(minutes=offset_min), name=lbl), lbl
 
 
 def extract_timeline_tz_windows(
     timeline_path: Path | None,
     home_tz: tzinfo,
-    min_span_minutes: float = 10.0,
-) -> list[LibreViewTzWindow]:
-    """Extract non-home travel timezone windows from an Android ``Timeline.json`` file.
-
-    Returns an empty list silently if ``timeline_path`` is missing, unreadable,
-    or lacks ``startTimeTimezoneUtcOffsetMinutes`` / ``endTimeTimezoneUtcOffsetMinutes``
-    metadata. Emitted windows are marked ``snappable=True`` so floating-local
-    parsers (such as LibreView CGM) can refine entry/exit bounds to the exact
-    minute of the device clock flip.
-    """
+) -> list[TravelTzWindow]:
+    """Infer snappable ``TravelTzWindow`` spans from ``Timeline.json`` where local offset != ``home_tz``."""
     if timeline_path is None or not timeline_path.is_file():
         return []
-
     try:
-        data = json.loads(timeline_path.read_text(encoding="utf-8-sig"))
+        payload = json.loads(timeline_path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return []
 
-    if isinstance(data, dict):
-        segs = data.get("semanticSegments")
-    elif isinstance(data, list):
-        segs = data
-    else:
+    segments = payload.get("semanticSegments") if isinstance(payload, dict) else (payload if isinstance(payload, list) else None)
+    if not isinstance(segments, list):
         return []
 
-    if not isinstance(segs, list) or not segs:
-        return []
-
-    # Collect (utc_dt, offset_min) anchors from segments with explicit capture offsets
-    anchors: list[tuple[datetime, int]] = []
-    for seg in segs:
+    points: list[tuple[datetime, int]] = []
+    for seg in segments:
         if not isinstance(seg, dict):
             continue
+        s_utc = _parse_iso_utc(seg.get("startTime"))
+        e_utc = _parse_iso_utc(seg.get("endTime"))
         s_off = seg.get("startTimeTimezoneUtcOffsetMinutes")
         e_off = seg.get("endTimeTimezoneUtcOffsetMinutes")
-        if s_off is None and e_off is None:
-            continue
-        if isinstance(s_off, (int, float)) and not isinstance(s_off, bool):
-            t_s = parse_timeline_timestamp(seg.get("startTime"))
-            if t_s is not None:
-                anchors.append((t_s, int(round(s_off))))
-        if isinstance(e_off, (int, float)) and not isinstance(e_off, bool):
-            t_e = parse_timeline_timestamp(seg.get("endTime"))
-            if t_e is not None:
-                anchors.append((t_e, int(round(e_off))))
+        if s_utc is not None and isinstance(s_off, (int, float)):
+            points.append((s_utc, int(s_off)))
+        if e_utc is not None and isinstance(e_off, (int, float)):
+            points.append((e_utc, int(e_off)))
 
-    if not anchors:
+    if not points:
         return []
+    points.sort(key=lambda item: item[0])
 
-    # Sort chronologically and collapse duplicate timestamps (prefer non-home if tied at boundary)
-    anchors.sort(key=lambda x: x[0])
-    dedup: list[tuple[datetime, int]] = []
-    for t_utc, off_min in anchors:
-        if dedup and dedup[-1][0] == t_utc:
-            if off_min != _home_offset_minutes(t_utc, home_tz):
-                dedup[-1] = (t_utc, off_min)
-        else:
-            dedup.append((t_utc, off_min))
+    windows: list[TravelTzWindow] = []
+    active_off: int | None = None
+    active_start_utc: datetime | None = None
+    active_end_utc: datetime | None = None
 
-    # Group contiguous anchors whose offset differs from home_tz at that instant
-    windows: list[LibreViewTzWindow] = []
-    n = len(dedup)
-    i = 0
-    while i < n:
-        t_utc, off_min = dedup[i]
-        if off_min == _home_offset_minutes(t_utc, home_tz):
-            i += 1
-            continue
-
-        run_start = i
-        j = i + 1
-        while j < n and dedup[j][1] == off_min and off_min != _home_offset_minutes(dedup[j][0], home_tz):
-            j += 1
-
-        first_utc = dedup[run_start][0]
-        last_utc = dedup[j - 1][0]
-        span_min = (last_utc - first_utc).total_seconds() / 60.0
-        # Keep multi-anchor spans or spans >= min_span_minutes (ignore stray 0-min blips)
-        if span_min >= min_span_minutes or (j - run_start) >= 2:
-            travel_tz = timezone(timedelta(minutes=off_min))
-            start_naive = first_utc.astimezone(travel_tz).replace(tzinfo=None)
-            end_naive = last_utc.astimezone(travel_tz).replace(tzinfo=None)
-            windows.append(
-                LibreViewTzWindow(
-                    start_naive=start_naive,
-                    end_naive=end_naive,
-                    tz=travel_tz,
-                    tz_name=_format_offset_label(off_min),
-                    snappable=True,
-                    source="timeline",
+    def _flush_active() -> None:
+        """Emit an open away-from-home offset span as a snappable ``TravelTzWindow``."""
+        nonlocal active_off, active_start_utc, active_end_utc
+        if active_off is not None and active_start_utc is not None and active_end_utc is not None:
+            dest_tz, dest_lbl = _offset_min_label(active_off)
+            s_naive = active_start_utc.astimezone(dest_tz).replace(tzinfo=None)
+            e_naive = active_end_utc.astimezone(dest_tz).replace(tzinfo=None)
+            if e_naive >= s_naive:
+                windows.append(
+                    TravelTzWindow(
+                        start_naive=s_naive,
+                        end_naive=e_naive,
+                        tz=dest_tz,
+                        tz_name=dest_lbl,
+                        snappable=True,
+                    )
                 )
-            )
-        i = j
+        active_off = None
+        active_start_utc = None
+        active_end_utc = None
 
+    for dt_u, seg_off in points:
+        home_off_td = dt_u.astimezone(home_tz).utcoffset() or timedelta(0)
+        home_off_min = int(round(home_off_td.total_seconds() / 60.0))
+        if seg_off == home_off_min:
+            if active_off is not None:
+                active_end_utc = dt_u
+                _flush_active()
+        else:
+            if active_off is None:
+                active_off = seg_off
+                active_start_utc = dt_u
+                active_end_utc = dt_u
+            elif active_off == seg_off:
+                active_end_utc = dt_u
+            else:
+                active_end_utc = dt_u
+                _flush_active()
+                active_off = seg_off
+                active_start_utc = dt_u
+                active_end_utc = dt_u
+
+    _flush_active()
     return windows
 
 
-def load_shared_timezone_windows(yaml_path: Path | None) -> list[LibreViewTzWindow]:
-    """Load optional personal travel timezone windows from ``shared/timezone_windows.yml``."""
+def load_shared_timezone_windows(yaml_path: Path | None) -> list[TravelTzWindow]:
+    """Load manual historical ``timezone_windows:`` entries from ``shared/timezone_windows.yml``."""
     if yaml_path is None or not yaml_path.is_file():
         return []
-
     raw = load_yaml_file(yaml_path)
-    items: Any = None
-    if isinstance(raw, list):
-        items = raw
-    elif isinstance(raw, dict):
-        items = raw.get("timezone_windows") or raw.get("windows")
+    if not isinstance(raw, dict):
+        return []
+    items = raw.get("timezone_windows") if "timezone_windows" in raw else (raw.get("windows") or [])
     if not isinstance(items, list):
         return []
 
-    out: list[LibreViewTzWindow] = []
+    windows: list[TravelTzWindow] = []
     for entry in items:
-        if not isinstance(entry, dict):
-            continue
-        s_raw = str(entry.get("start") or "").strip()
-        e_raw = str(entry.get("end") or "").strip()
-        tz_raw = entry.get("timezone")
-        if not s_raw or not e_raw or tz_raw is None:
-            continue
-        fb = float(entry.get("fallback_offset_hours", -7.0))
-        tz_name, tz_obj, _lbl = resolve_timezone(tz_raw, fallback_offset_hours=fb)
-        out.append(
-            LibreViewTzWindow(
-                start_naive=parse_libreview_window_bound(s_raw, is_end=False),
-                end_naive=parse_libreview_window_bound(e_raw, is_end=True),
-                tz=tz_obj,
-                tz_name=tz_name,
-                snappable=False,
-                source="shared_yaml",
-            )
-        )
-    return out
+        if isinstance(entry, str):
+            windows.append(parse_tz_window_spec(entry))
+        elif isinstance(entry, dict):
+            s_raw = str(entry.get("start") or "").strip()
+            e_raw = str(entry.get("end") or "").strip()
+            tz_raw = str(entry.get("timezone") or "").strip()
+            fb_off = float(entry["fallback_offset_hours"]) if entry.get("fallback_offset_hours") is not None else 0.0
+            if s_raw and e_raw and tz_raw:
+                tz_obj = resolve_timezone(tz_raw, fb_off)
+                windows.append(
+                    TravelTzWindow(
+                        start_naive=parse_window_bound(s_raw, is_end=False),
+                        end_naive=parse_window_bound(e_raw, is_end=True),
+                        tz=tz_obj,
+                        tz_name=tz_raw,
+                        snappable=False,
+                    )
+                )
+    return windows
+
+
+def resolve_combined_tz_windows(
+    cfg: CairnConfig,
+    *,
+    cli_specs: list[str] | tuple[str, ...] = (),
+    use_timeline: bool = True,
+) -> tuple[list[TravelTzWindow], list[str]]:
+    """Combine Timeline, ``shared/timezone_windows.yml``, config, and CLI windows in precedence order."""
+    home_tz = cfg.biometrics.libreview.home_tz
+    combined: list[TravelTzWindow] = []
+    sources_used: list[str] = []
+
+    # Higher-priority explicit windows come first so ``_tz_for_naive`` hits them before Timeline windows
+    if cli_specs:
+        for spec in cli_specs:
+            combined.append(parse_tz_window_spec(spec))
+        sources_used.append(f"CLI ({len(cli_specs)})")
+
+    if cfg.biometrics.libreview.timezone_windows:
+        for spec in cfg.biometrics.libreview.timezone_windows:
+            combined.append(parse_tz_window_spec(spec))
+        sources_used.append(f"config ({len(cfg.biometrics.libreview.timezone_windows)})")
+
+    shared_wins = load_shared_timezone_windows(cfg.paths.shared_timezone_windows)
+    if shared_wins:
+        combined.extend(shared_wins)
+        sources_used.append(f"shared_yml ({len(shared_wins)})")
+
+    if use_timeline and cfg.paths.timeline_json is not None and cfg.paths.timeline_json.is_file():
+        tl_wins = extract_timeline_tz_windows(cfg.paths.timeline_json, home_tz)
+        if tl_wins:
+            combined.extend(tl_wins)
+            sources_used.append(f"Timeline.json ({len(tl_wins)})")
+
+    return combined, sources_used

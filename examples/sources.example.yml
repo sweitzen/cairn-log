@@ -1,0 +1,20 @@
+# trips/<slug>/sources.yml — Non-destructive external photo & video directories (gitignored)
+# Master files remain untouched in place; `cairn units` copies selected frames into output/<date>/DayXX_YY/.
+#
+# Path tip:
+#   Use unquoted paths, single quotes ('C:\...'), or forward slashes ('C:/...' or '/mnt/nas/...').
+#   Avoid double-quoting Windows backslashes ("C:\Users\...") because YAML treats \U as a Unicode escape.
+
+recursive: false                 # false = scan direct files only; true = scan nested subfolders
+exclude_dirs:                    # Subfolder names skipped when recursive: true
+  - Edited
+  - RAW
+  - Rejects
+  - Trash
+
+# Optional inclusive local-date filter ([start, end] list or {start, end} mapping; null = open-ended).
+# date_range: ["2026-08-10", "2026-08-14"]
+
+directories:
+  - "/mnt/nas/photos/2026/2026-08-10"
+  - "/mnt/nas/photos/2026/2026-08-11"

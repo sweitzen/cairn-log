@@ -1,0 +1,56 @@
+# trips/<slug>/trip.yml — Trip-specific configuration overrides (gitignored)
+# Only include keys that differ from config.yml and shared/user.yml.
+trip:
+  timezone: "UTC"                       # e.g., "America/Denver"
+  fallback_utc_offset_hours: 0.0        # Exact fixed UTC offset if host lacks tzdata (e.g., -6.0 for MDT, -7.0 for MST)
+  timezone_label: null                  # Optional fixed abbreviation (e.g., "MDT" or "MST"); null auto-derives
+  default_days: null                    # null = all discovered days, or ["1", "2"] / ["2026-09-01"]
+
+story_units:
+  # Optional explicit unit-start anchor filenames per date (populated by hand or via `cairn sync-splits`)
+  manual_splits: {}
+  # manual_splits:
+  #   "2026-09-01":
+  #     - "20260901_101500.jpg"         # Starts Day01_02
+  #     - "20260901_134200.jpg"         # Starts Day01_03
+
+media:
+  # Non-destructively omit culled frames across check, synth, units, maps, journal, tag & status
+  # Accepts either a flat list of filenames/globs or a date-keyed dict:
+  exclude_files: {}
+  # exclude_files:
+  #   "2026-09-01":
+  #     - "20260901_162558.jpg"
+
+photo_gpx:
+  # Optional: clip Google Timeline synthesis to +/-N minutes around each day's photos
+  # so highway transfers before/after trail photos do not zoom out overview maps
+  timeline_clip_to_photos_min: null     # e.g., 15
+
+weather:
+  enabled: true                         # Set false if thermo-hygrometers were not deployed on this trip
+
+biometrics:
+  enabled: true                         # Set false to omit step/HR/CGM alignment on this trip
+
+energy:
+  enabled: true                         # Set false to omit metabolic/pack-weight modeling on this trip
+
+excel_upload:
+  output_filename: "gpx_tracks.xlsx"
+  drive_sheet_title: "Alpine Loop GPX Tracks"
+  drive_folder_id: null
+
+maps:
+  basemap: "usgs_imagery_topo"
+  contour_mode: "auto"
+  include_day_overview: true
+  include_elevation_profile: true
+
+journal:
+  default_basemap: "Esri.Hybrid"
+  media_mode: "web"
+  include_weather: true
+  include_biometrics: false
+  include_energy: false
+  include_field_notes: false

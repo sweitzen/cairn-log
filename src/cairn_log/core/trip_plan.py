@@ -1,0 +1,476 @@
+"""
+cairn-log :: Unified Trip Media Discovery, DP Story Units & Selector Engine
+===========================================================================
+
+Centralizes day/story-unit/media discovery, dynamic-programming story-unit
+partitioning, ``manual_splits`` override partitioning, ``output/<date>/DayXX_YY/``
+disk folder synchronization, and ``--day`` / ``--unit`` / ``--all`` selector
+resolution so downstream stages never import each other sideways.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+from cairn_log.config import CairnConfig
+from cairn_log.core.gpx_io import (
+    interpolate_gpx,
+    load_gpx_dir_resolved,
+    load_optional_waypoints,
+)
+from cairn_log.core.media_io import extract_media_item
+from cairn_log.core.photo_sources import (
+    find_filename_collisions,
+    in_date_range,
+    match_exclude_pattern,
+    scan_media_files,
+)
+from cairn_log.domain.constants import UNIT_FOLDER_RE
+from cairn_log.domain.geo import format_duration, haversine_m, m_to_ft, m_to_mi
+
+
+def effective_coords(item: dict[str, Any]) -> tuple[float | None, float | None, str]:
+    """Return ``(lat, lon, 'EXIF' | 'GPX' | 'none')`` preferring EXIF GPS over interpolated GPX."""
+    if item.get("exif_lat") is not None and item.get("exif_lon") is not None:
+        return float(item["exif_lat"]), float(item["exif_lon"]), "EXIF"
+    if item.get("gpx_lat") is not None and item.get("gpx_lon") is not None:
+        return float(item["gpx_lat"]), float(item["gpx_lon"]), "GPX"
+    return None, None, "none"
+
+
+def gap_metrics(prev_item: dict[str, Any], next_item: dict[str, Any], cfg: CairnConfig) -> dict[str, Any]:
+    """Compute time, distance, elevation, and burst/hard-break flags between adjacent frames."""
+    su = cfg.story_units
+    dt_sec = max(0.0, float(next_item["ts"] - prev_item["ts"]))
+    dt_min = dt_sec / 60.0
+
+    lat1, lon1, _ = effective_coords(prev_item)
+    lat2, lon2, _ = effective_coords(next_item)
+    if lat1 is not None and lon1 is not None and lat2 is not None and lon2 is not None:
+        d_m = haversine_m(lat1, lon1, lat2, lon2)
+        dist_ft = m_to_ft(d_m)
+        dist_mi = max(m_to_mi(d_m), abs(float(next_item.get("cum_mi", 0.0)) - float(prev_item.get("cum_mi", 0.0))))
+    else:
+        dist_mi = abs(float(next_item.get("cum_mi", 0.0)) - float(prev_item.get("cum_mi", 0.0)))
+        dist_ft = dist_mi * 5280.0
+
+    e1 = prev_item.get("ele_ft")
+    e2 = next_item.get("ele_ft")
+    de_ft = abs(float(e2) - float(e1)) if (e1 is not None and e2 is not None) else 0.0
+    phase_changed = prev_item.get("phase") != next_item.get("phase")
+
+    is_burst = (dt_sec <= su.burst_merge_seconds) and (dist_ft <= su.burst_merge_feet) and (not phase_changed)
+    is_hard_break = (
+        phase_changed
+        or (dt_min >= su.hard_break_minutes)
+        or (dist_mi >= su.hard_break_miles)
+        or (de_ft >= su.hard_break_ele_ft)
+    )
+    score = (
+        su.w_time * (dt_min / max(1.0, su.hard_break_minutes))
+        + su.w_dist * (dist_mi / max(0.01, su.hard_break_miles))
+        + su.w_ele * (de_ft / max(10.0, su.hard_break_ele_ft))
+        + (su.w_phase if phase_changed else 0.0)
+    )
+    return {
+        "dt_sec": dt_sec,
+        "dt_min": dt_min,
+        "dist_ft": dist_ft,
+        "dist_mi": dist_mi,
+        "de_ft": de_ft,
+        "phase_changed": phase_changed,
+        "is_burst": is_burst,
+        "is_hard_break": is_hard_break,
+        "boundary_score": score,
+    }
+
+
+def _partition_items_dp(items: list[dict[str, Any]], cfg: CairnConfig) -> list[list[dict[str, Any]]]:
+    """Partition day items into optimal ``<= max_items_per_unit`` story units via dynamic programming."""
+    n = len(items)
+    if n == 0:
+        return []
+    su = cfg.story_units
+    max_sz = max(1, su.max_items_per_unit)
+    if n <= max_sz:
+        gaps = [gap_metrics(items[i], items[i + 1], cfg) for i in range(n - 1)]
+        if not any(g["is_hard_break"] for g in gaps) or n < su.target_min_items * 2:
+            return [items]
+
+    gaps = [gap_metrics(items[i], items[i + 1], cfg) for i in range(n - 1)]
+
+    def _size_cost(sz: int) -> float:
+        """Compute soft penalty for deviating from ``[target_ideal_low, target_ideal_high]``."""
+        if su.target_ideal_low <= sz <= su.target_ideal_high:
+            return 0.0
+        if sz >= su.target_min_items:
+            return 1.2 * min(abs(sz - su.target_ideal_low), abs(sz - su.target_ideal_high))
+        return 6.0 + 3.5 * (su.target_min_items - sz)
+
+    inf = float("inf")
+    dp = [inf] * (n + 1)
+    prev_idx = [0] * (n + 1)
+    dp[0] = 0.0
+
+    for end in range(1, n + 1):
+        lo_start = max(0, end - max_sz)
+        for start in range(lo_start, end):
+            if dp[start] == inf:
+                continue
+            sz = end - start
+            cost = _size_cost(sz)
+            # Penalize keeping a hard break inside a single unit
+            for k in range(start, end - 1):
+                if gaps[k]["is_hard_break"]:
+                    cost += 7.5
+            # Boundary transition cost/reward right before ``start``
+            if start > 0:
+                bnd = gaps[start - 1]
+                if bnd["is_burst"]:
+                    cost += 25.0
+                else:
+                    cost -= su.boundary_reward_scale * min(3.5, bnd["boundary_score"])
+            cand = dp[start] + cost
+            if cand < dp[end]:
+                dp[end] = cand
+                prev_idx[end] = start
+
+    groups: list[list[dict[str, Any]]] = []
+    cur = n
+    while cur > 0:
+        st = prev_idx[cur]
+        groups.append(items[st:cur])
+        cur = st
+    groups.reverse()
+    return groups
+
+
+def _partition_items_manual(
+    items: list[dict[str, Any]],
+    anchor_filenames: tuple[str, ...],
+) -> tuple[list[list[dict[str, Any]]], list[str]]:
+    """Split ``items`` immediately before each anchor filename in ``anchor_filenames``."""
+    anchor_set = {fn.strip().lower() for fn in anchor_filenames if fn.strip()}
+    present = {it["filename"].lower() for it in items}
+    missing = [fn for fn in anchor_filenames if fn.strip().lower() not in present]
+
+    groups: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    for idx, it in enumerate(items):
+        if idx > 0 and it["filename"].lower() in anchor_set and cur:
+            groups.append(cur)
+            cur = [it]
+        else:
+            cur.append(it)
+    if cur:
+        groups.append(cur)
+    return groups, missing
+
+
+def compute_unit_summary(
+    unit_id: str,
+    unit_items: list[dict[str, Any]],
+    incoming_gap: dict[str, Any] | None,
+    gpx: dict[str, Any],
+    waypoints: list[dict[str, Any]],
+    cfg: CairnConfig,
+) -> dict[str, Any]:
+    """Compute spatial, elevation, phase, offsite, and nearest-waypoint metadata for a story unit."""
+    first, last = unit_items[0], unit_items[-1]
+    photos_cnt = sum(1 for it in unit_items if it["kind"] == "photo")
+    videos_cnt = sum(1 for it in unit_items if it["kind"] == "video")
+    gps_status_cnt = sum(1 for it in unit_items if it.get("is_gps_status"))
+
+    phases = {it.get("phase", "TRACK") for it in unit_items}
+    phase_str = next(iter(phases)) if len(phases) == 1 else "+".join(sorted(phases))
+
+    max_offsite_ft = 0.0
+    for it in unit_items:
+        if it.get("exif_lat") is not None and it.get("gpx_lat") is not None:
+            err_ft = m_to_ft(haversine_m(it["exif_lat"], it["exif_lon"], it["gpx_lat"], it["gpx_lon"]))
+            max_offsite_ft = max(max_offsite_ft, err_ft)
+    max_offsite_mi = max_offsite_ft / 5280.0
+    is_offsite = max_offsite_mi >= cfg.story_units.offsite_distance_miles
+
+    start_coords = effective_coords(first)
+    end_coords = effective_coords(last)
+
+    nearest_wpt: str | None = None
+    if waypoints and start_coords[0] is not None and start_coords[1] is not None:
+        best_ft = cfg.story_units.waypoint_match_feet
+        for w in waypoints:
+            for it in (first, last):
+                lat_i, lon_i, _ = effective_coords(it)
+                if lat_i is None or lon_i is None:
+                    continue
+                d_ft = m_to_ft(haversine_m(lat_i, lon_i, w["lat"], w["lon"]))
+                if d_ft <= best_ft:
+                    best_ft = d_ft
+                    nearest_wpt = f"{w['name']} ({d_ft:,.0f} ft)"
+
+    ele_start = first.get("ele_ft") if first.get("ele_ft") is not None else first.get("exif_ele_ft")
+    ele_end = last.get("ele_ft") if last.get("ele_ft") is not None else last.get("exif_ele_ft")
+    day_start_ele = gpx.get("start_ele_ft")
+    net_ele_end = (ele_end - day_start_ele) if (ele_end is not None and day_start_ele is not None) else None
+
+    return {
+        "unit_id": unit_id,
+        "items": unit_items,
+        "count": len(unit_items),
+        "photos_count": photos_cnt,
+        "videos_count": videos_cnt,
+        "gps_status_count": gps_status_cnt,
+        "incoming_gap": incoming_gap,
+        "phase_str": phase_str,
+        "is_offsite": is_offsite,
+        "max_offsite_mi": max_offsite_mi,
+        "start_coords": start_coords,
+        "end_coords": end_coords,
+        "nearest_waypoint": nearest_wpt,
+        "ts_start": first["ts"],
+        "ts_end": last["ts"],
+        "time_start": first["time_local"],
+        "time_end": last["time_local"],
+        "duration_str": format_duration(last["ts"] - first["ts"]),
+        "mile_start": float(first.get("cum_mi", 0.0)),
+        "mile_end": float(last.get("cum_mi", 0.0)),
+        "ele_start": ele_start,
+        "ele_end": ele_end,
+        "net_ele_end": net_ele_end,
+    }
+
+
+def build_trip_plan(cfg: CairnConfig) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Align all configured trip media against resolved daily GPX tracks and partition into story units."""
+    gpx_days = load_gpx_dir_resolved(cfg.paths.gpx_dir, cfg)
+    if not gpx_days:
+        raise FileNotFoundError(
+            f"No GPX tracks found in {cfg.paths.gpx_dir}. Run 'cairn synth' or place GPX files in gpx/."
+        )
+    gpx_by_date = {g["date_local"]: g for g in gpx_days}
+
+    scan = scan_media_files(cfg.paths.photos_dir, cfg)
+    shared_wpts = load_optional_waypoints(cfg.paths.waypoints_csv)
+
+    by_date: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    reassigned = 0
+    unmatched_dates: dict[str, int] = defaultdict(int)
+    unreadable_files: list[str] = []
+
+    for df in scan.media_files:
+        item = extract_media_item(df.path, df.parent_folder_name, cfg)
+        if item is None or item["time_utc"] is None:
+            unreadable_files.append(df.path.name)
+            continue
+        item["ts"] = item["time_utc"].timestamp()
+        item["time_local"] = item["time_utc"].astimezone(cfg.trip.tz)
+        local_date = item["time_local"].strftime("%Y-%m-%d")
+        item["local_date"] = local_date
+
+        if not in_date_range(local_date, scan.plan.date_range):
+            continue
+        if df.folder_date and df.folder_date != local_date:
+            reassigned += 1
+        if local_date not in gpx_by_date:
+            unmatched_dates[local_date] += 1
+            continue
+        by_date[local_date].append(item)
+
+    collisions = find_filename_collisions(by_date)
+    day_plans: list[dict[str, Any]] = []
+
+    for day_num, date_str in enumerate(sorted(gpx_by_date.keys()), start=1):
+        gpx = gpx_by_date[date_str]
+        items = sorted(by_date.get(date_str, []), key=lambda x: (x["ts"], x["filename"]))
+        if not items:
+            continue
+
+        start_ele = gpx.get("start_ele_ft")
+        for it in items:
+            it.update(interpolate_gpx(gpx, it["ts"]))
+            it["net_ele_ft"] = (
+                (it["ele_ft"] - start_ele)
+                if (it.get("ele_ft") is not None and start_ele is not None)
+                else None
+            )
+
+        manual_anchors = cfg.story_units.manual_splits.get(date_str)
+        missing_anchors: list[str] = []
+        if manual_anchors:
+            groups, missing_anchors = _partition_items_manual(items, manual_anchors)
+            split_source = "manual"
+        else:
+            groups = _partition_items_dp(items, cfg)
+            split_source = "dp"
+
+        day_wpts = shared_wpts + list(gpx.get("waypoints") or [])
+        units: list[dict[str, Any]] = []
+        prev_last: dict[str, Any] | None = None
+        for u_idx, grp in enumerate(groups, start=1):
+            unit_id = f"Day{day_num:02d}_{u_idx:02d}"
+            in_gap = gap_metrics(prev_last, grp[0], cfg) if prev_last is not None else None
+            units.append(compute_unit_summary(unit_id, grp, in_gap, gpx, day_wpts, cfg))
+            prev_last = grp[-1]
+
+        day_plans.append(
+            {
+                "day_num": day_num,
+                "day_id": f"Day{day_num:02d}",
+                "date_str": date_str,
+                "gpx": gpx,
+                "items": items,
+                "units": units,
+                "split_source": split_source,
+                "missing_manual_anchors": missing_anchors,
+            }
+        )
+
+    diagnostics = {
+        "scan": scan,
+        "reassigned_midnight_count": reassigned,
+        "unmatched_photo_dates": dict(unmatched_dates),
+        "unreadable_files": unreadable_files,
+        "collisions": collisions,
+    }
+    return day_plans, diagnostics
+
+
+def sync_day_units_from_output_folders(
+    day_plan: dict[str, Any],
+    shared_waypoints: list[dict[str, Any]],
+    cfg: CairnConfig,
+) -> tuple[list[dict[str, Any]], bool, bool]:
+    """Rebuild a day's story units from existing ``output/<date>/DayXX_YY/`` folders on disk."""
+    date_str = day_plan["date_str"]
+    day_out_dir = cfg.paths.output_dir / date_str
+    if not day_out_dir.is_dir():
+        return day_plan["units"], False, False
+
+    unit_dirs: list[tuple[int, int, Path]] = []
+    for child in day_out_dir.iterdir():
+        if child.is_dir():
+            m = UNIT_FOLDER_RE.match(child.name)
+            if m:
+                unit_dirs.append((int(m.group(1)), int(m.group(2)), child))
+    if not unit_dirs:
+        return day_plan["units"], False, False
+
+    unit_dirs.sort(key=lambda t: (t[0], t[1]))
+    gpx = day_plan["gpx"]
+    start_ele = gpx.get("start_ele_ft")
+    aligned_by_name = {
+        it["filename"].lower(): it
+        for u in day_plan["units"]
+        for it in u["items"]
+    }
+
+    disk_units: list[dict[str, Any]] = []
+    prev_last: dict[str, Any] | None = None
+    for _, _, unit_dir in unit_dirs:
+        u_items: list[dict[str, Any]] = []
+        for p in sorted(unit_dir.iterdir()):
+            if not p.is_file() or p.name.endswith("_original"):
+                continue
+            if p.suffix.lower() not in cfg.media.all_media_exts:
+                continue
+            if cfg.media.exclude_files and match_exclude_pattern(p.name, date_str, cfg.media.exclude_files):
+                continue
+            it = aligned_by_name.get(p.name.lower())
+            if it is None:
+                it = extract_media_item(p, unit_dir.name, cfg)
+                if it is None or it["time_utc"] is None:
+                    continue
+                it["ts"] = it["time_utc"].timestamp()
+                it["time_local"] = it["time_utc"].astimezone(cfg.trip.tz)
+                it["local_date"] = it["time_local"].strftime("%Y-%m-%d")
+                it.update(interpolate_gpx(gpx, it["ts"]))
+                it["net_ele_ft"] = (
+                    (it["ele_ft"] - start_ele)
+                    if (it.get("ele_ft") is not None and start_ele is not None)
+                    else None
+                )
+            u_items.append(it)
+
+        if not u_items:
+            continue
+        u_items.sort(key=lambda x: (x["ts"], x["filename"]))
+        in_gap = gap_metrics(prev_last, u_items[0], cfg) if prev_last is not None else None
+        disk_units.append(compute_unit_summary(unit_dir.name, u_items, in_gap, gpx, shared_waypoints, cfg))
+        prev_last = u_items[-1]
+
+    if not disk_units:
+        return day_plan["units"], False, False
+
+    def _signature(units: list[dict[str, Any]]) -> list[tuple[str, tuple[str, ...]]]:
+        """Build a deterministic ``(unit_id, sorted_filenames)`` split signature."""
+        return [
+            (u["unit_id"].lower(), tuple(sorted(it["filename"].lower() for it in u["items"])))
+            for u in units
+        ]
+
+    return disk_units, True, (_signature(disk_units) != _signature(day_plan["units"]))
+
+
+def select_date_strings(
+    all_dates: list[str],
+    day_args: list[str] | tuple[str, ...] | None,
+    run_all: bool,
+    cfg: CairnConfig,
+) -> list[str]:
+    """Resolve ``--day`` / ``--all`` / ``trip.default_days`` selectors against sorted ``all_dates``."""
+    if run_all:
+        return list(all_dates)
+    selectors = list(day_args) if day_args else (list(cfg.trip.default_days) if cfg.trip.default_days else None)
+    if not selectors:
+        return list(all_dates)
+
+    by_num = {str(idx): d for idx, d in enumerate(all_dates, start=1)}
+    by_day_tok = {f"day{idx:02d}": d for idx, d in enumerate(all_dates, start=1)}
+    date_set = set(all_dates)
+    selected: list[str] = []
+    seen: set[str] = set()
+
+    for raw_sel in selectors:
+        s = raw_sel.strip()
+        num_key = s.lower().removeprefix("day").lstrip("0") or "0"
+        match = s if s in date_set else (by_day_tok.get(s.lower()) or by_num.get(num_key))
+        if not match:
+            avail = ", ".join(f"{i} ({d})" for i, d in enumerate(all_dates, start=1))
+            raise ValueError(f"Unknown day selector '{raw_sel}'. Available days: {avail}")
+        if match not in seen:
+            selected.append(match)
+            seen.add(match)
+    return selected
+
+
+def select_target_days(
+    day_plans: list[dict[str, Any]],
+    day_args: list[str] | tuple[str, ...] | None,
+    run_all: bool,
+    cfg: CairnConfig,
+) -> list[dict[str, Any]]:
+    """Filter ``day_plans`` by ``--day`` / ``--all`` / ``trip.default_days`` (defaulting to all days)."""
+    if run_all:
+        return list(day_plans)
+    selectors = list(day_args) if day_args else (list(cfg.trip.default_days) if cfg.trip.default_days else None)
+    if not selectors:
+        return list(day_plans)
+
+    by_num = {str(dp["day_num"]): dp for dp in day_plans}
+    by_date = {dp["date_str"]: dp for dp in day_plans}
+    selected: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for raw_sel in selectors:
+        s = raw_sel.strip()
+        num_key = s.lower().removeprefix("day").lstrip("0") or "0"
+        dp = by_date.get(s) or by_num.get(num_key)
+        if dp is None:
+            avail = ", ".join(f"{d['day_num']} ({d['date_str']})" for d in day_plans)
+            raise ValueError(f"Unknown day selector '{raw_sel}'. Available days: {avail}")
+        if dp["date_str"] not in seen:
+            selected.append(dp)
+            seen.add(dp["date_str"])
+    return selected

@@ -1,0 +1,8 @@
+# shared/athlete_profile.yml — Athlete physiological baseline for Looney LCDA & Keytel HR models (gitignored)
+# Any field can be overridden per trip under `athlete:` in `trips/<slug>/fuel_log.yml`.
+body_weight_lb: 170.0
+height_in: 70.0
+age: 35
+sex: "male"
+rmr_kcal_day: null      # Optional: pin a measured RMR (kcal/day) instead of Mifflin-St Jeor BMR
+vo2_max: null           # Optional: baseline VO2max (mL/kg/min)

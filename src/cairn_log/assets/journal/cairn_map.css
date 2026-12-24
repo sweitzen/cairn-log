@@ -1,5 +1,5 @@
-/* cairn-log :: Self-Contained Leaflet 2D Slippy Map Styles (Zero External Assets) */
-.leaflet-container {
+/* cairn-log :: First-Party 2D Web Mercator Slippy Map Styles (cairn_map.css) */
+.cairn-map-container {
   position: relative;
   width: 100%;
   height: 100%;
@@ -12,24 +12,24 @@
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   cursor: grab;
 }
-.leaflet-container.leaflet-dragging {
+.cairn-map-container.cairn-map-dragging {
   cursor: grabbing;
 }
-.leaflet-pane {
+.cairn-map-pane {
   position: absolute;
   inset: 0;
   pointer-events: none;
 }
-.leaflet-tile-pane { z-index: 100; }
-.leaflet-overlay-pane { z-index: 200; }
-.leaflet-marker-pane { z-index: 300; }
-.leaflet-ui-pane {
+.cairn-map-tile-pane { z-index: 100; }
+.cairn-map-overlay-pane { z-index: 200; }
+.cairn-map-marker-pane { z-index: 300; }
+.cairn-map-ui-pane {
   position: absolute;
   inset: 0;
   z-index: 400;
   pointer-events: none;
 }
-.leaflet-tile {
+.cairn-map-tile {
   position: absolute;
   left: 0;
   top: 0;
@@ -39,17 +39,17 @@
   transition: opacity 0.16s ease-out;
   will-change: transform, opacity;
 }
-.leaflet-tile.leaflet-tile-loaded {
+.cairn-map-tile.cairn-map-tile-loaded {
   opacity: 1;
 }
-.leaflet-grid-canvas {
+.cairn-map-grid-canvas {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
   pointer-events: none;
 }
-.leaflet-svg-layer {
+.cairn-map-svg-layer {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -57,14 +57,14 @@
   overflow: visible;
   pointer-events: none;
 }
-.leaflet-svg-layer path.leaflet-interactive {
+.cairn-map-svg-layer path.cairn-map-interactive {
   pointer-events: stroke;
   cursor: pointer;
 }
-.leaflet-svg-layer path.leaflet-wedge-interactive {
+.cairn-map-svg-layer path.cairn-map-wedge-interactive {
   pointer-events: visiblePainted;
 }
-.leaflet-marker-el {
+.cairn-map-marker-el {
   position: absolute;
   left: 0;
   top: 0;
@@ -72,7 +72,7 @@
   pointer-events: auto;
   will-change: transform;
 }
-.leaflet-ctrl-top-left {
+.cairn-map-ctrl-top-left {
   position: absolute;
   top: 12px;
   left: 12px;
@@ -81,7 +81,7 @@
   gap: 6px;
   pointer-events: auto;
 }
-.leaflet-ctrl-top-right {
+.cairn-map-ctrl-top-right {
   position: absolute;
   top: 12px;
   right: 12px;
@@ -90,19 +90,19 @@
   gap: 6px;
   pointer-events: auto;
 }
-.leaflet-ctrl-bottom-left {
+.cairn-map-ctrl-bottom-left {
   position: absolute;
   bottom: 10px;
   left: 12px;
   pointer-events: none;
 }
-.leaflet-ctrl-bottom-right {
+.cairn-map-ctrl-bottom-right {
   position: absolute;
   bottom: 8px;
   right: 10px;
   pointer-events: auto;
 }
-.leaflet-zoom-group {
+.cairn-map-zoom-group {
   display: flex;
   flex-direction: column;
   background: rgba(15, 23, 36, 0.88);
@@ -112,7 +112,7 @@
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
   backdrop-filter: blur(8px);
 }
-.leaflet-btn {
+.cairn-map-btn {
   width: 32px;
   height: 32px;
   border: 0;
@@ -126,13 +126,13 @@
   place-items: center;
   transition: background 0.14s ease;
 }
-.leaflet-btn + .leaflet-btn {
+.cairn-map-btn + .cairn-map-btn {
   border-top: 1px solid rgba(148, 163, 184, 0.2);
 }
-.leaflet-btn:hover {
+.cairn-map-btn:hover {
   background: rgba(255, 107, 43, 0.24);
 }
-.leaflet-basemap-select {
+.cairn-map-basemap-select {
   background: rgba(15, 23, 36, 0.9);
   color: #f1f5f9;
   border: 1px solid rgba(148, 163, 184, 0.32);
@@ -144,7 +144,7 @@
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
   backdrop-filter: blur(8px);
 }
-.leaflet-scale-box {
+.cairn-map-scale-box {
   background: rgba(15, 23, 36, 0.78);
   color: #e2e8f0;
   border: 1px solid rgba(148, 163, 184, 0.3);
@@ -156,7 +156,7 @@
   letter-spacing: 0.02em;
   border-radius: 0 0 3px 3px;
 }
-.leaflet-attrib {
+.cairn-map-attrib {
   background: rgba(15, 23, 36, 0.74);
   color: #cbd5e1;
   padding: 2px 7px;

@@ -1,438 +1,266 @@
 # =============================================================================
-# cairn-log :: Global Tool Configuration (config.yml)
+# cairn-log :: Project-Wide Default Configuration (Git-Tracked)
 # =============================================================================
-# Stores stable, trip-agnostic tool defaults tracked in Git.
+# Configuration layers in strict precedence order:
+#   1. Built-in schema defaults (cairn_log.config.schema)
+#   2. Repository defaults in this file (config.yml)
+#   3. Workstation / personal defaults in gitignored shared/user.yml
+#   4. Per-trip overrides in gitignored trips/<slug>/trip.yml
+#   5. Per-invocation CLI flags
 #
-# Per-trip overrides (timezone, manual_splits, exclude_files, weather shelter
-# notes, Google Sheet title, Timeline clip padding, etc.) live inside each
-# trip's self-contained folder under `trips/<slug>/trip.yml` (gitignored), so
-# switching trips or archiving a trip to a NAS drive never dirties this file.
-#
-# Configuration Precedence (highest to lowest):
-#   1. Command-line flags (e.g., --trip, --day, --basemap, --clip-to-photos)
-#   2. Per-trip `trips/<slug>/trip.yml` (when a trip workspace is active)
-#   3. Global defaults in this `config.yml` (or an alternate file via --config)
-#   4. Built-in defaults in `src/cairn_log/config.py`
-#
-# Security & Privacy Note:
-#   NEVER place API keys, passwords, OAuth tokens, or personal travel dates in
-#   this file. Store credentials under `credentials/` and personal travel
-#   timezone overrides in `shared/timezone_windows.yml` (both gitignored).
-# =============================================================================
+# Keep personal hardware IDs, home timezones, and workstation paths in
+# shared/user.yml and trip-specific settings in trips/<slug>/trip.yml.
 
-
-# -----------------------------------------------------------------------------
-# Default Trip & Timezone Settings (Override per trip in trips/<slug>/trip.yml)
-# -----------------------------------------------------------------------------
 trip:
-  # Local timezone for displaying trip timestamps across reports, maps & Excel.
-  # Accepts an IANA timezone name (recommended for DST-observing regions, e.g.
-  # "America/Phoenix", "America/Denver", "America/Los_Angeles"; on Windows
-  # non-Phoenix IANA zones require `pip install tzdata`) OR a fixed UTC offset
-  # string/number ("-07:00", "+02:00", -7).
-  timezone: "America/Phoenix"
-  timezone_fallback_offset_hours: -7
+  timezone: "UTC"
+  fallback_utc_offset_hours: 0.0
+  timezone_label: null
+  default_days: null
 
-  # Short timezone label shown in console output, manifest.md, maps & Excel.
-  # Set to null to derive from `trip.timezone` using today's date — NOTE: when
-  # processing an off-season trip in a DST zone (e.g., an August Colorado trip
-  # during winter), set this explicitly ("MDT") so it doesn't label as "MST".
-  timezone_label: "MST"
-
-  # Default day(s) targeted when neither --day nor --all is passed.
-  # Examples: ["1"], ["1", "2"], ["2026-11-22"], or null (all days).
-  default_days:
-    - "1"
-
-
-# -----------------------------------------------------------------------------
-# Workspace, Shared Asset & Legacy Fallback Paths
-# -----------------------------------------------------------------------------
 paths:
-  # Multi-trip workspace root (gitignored). When `trips/` contains one folder,
-  # cairn auto-selects it; when multiple exist, pass `--trip <slug>` or a full
-  # filesystem/NAS path (e.g., `--trip Z:\Archives\2026-11-22-grand-canyon-np`).
   trips_dir: "trips"
-
-  # Shared multi-year assets & unified SQLite telemetry store (optional, gitignored).
-  # Trip folders can self-archive compact CSV slices under `trips/<slug>/weather/`
-  # and `trips/<slug>/biometrics/` (via `--archive-slice`) for standalone NAS use.
-  shared_timeline_json: "shared/Timeline.json"
+  shared_dir: "shared"
+  gpx_dir: "gpx"
+  photos_dir: "sources.yml"
+  descriptions_dir: "descriptions"
+  field_notes: "field_notes.md"
+  waypoints_csv: "waypoints.csv"
+  weather_dir: "weather"
+  biometrics_dir: "biometrics"
+  energy_dir: "energy"
+  fuel_log: "fuel_log.yml"
+  output_dir: "output"
+  shared_telemetry_db: "shared/telemetry.sqlite"
+  shared_weather_dir: "shared"
+  shared_biometrics_dir: "shared"
   shared_timezone_windows: "shared/timezone_windows.yml"
   shared_athlete_profile: "shared/athlete_profile.yml"
   shared_food_catalog: "shared/food_catalog.yml"
-  shared_weather_dir: "shared"
-  shared_biometrics_dir: "shared"
-  telemetry_db: "shared/telemetry.sqlite"
-
-  # Legacy single-trip fallback paths (used ONLY when no trip workspace is active)
-  gpx_dir: "data/gpx"
-  photos_dir: "data/photos"
-  descriptions_dir: "data/descriptions"
-  waypoints_csv: "data/waypoints.csv"
-  field_notes: "data/field_notes.md"     # Optional trail notes log (trip workspace uses trips/<slug>/field_notes.md)
-  fuel_log: "data/fuel_log.yml"          # Optional trip fuel/pack-weight log (trips/<slug>/fuel_log.yml)
-  weather_dir: "data/weather"            # Optional trip-local weather slice (takes precedence over telemetry.sqlite)
-  biometrics_dir: "data/biometrics"      # Optional trip-local biometrics slice (takes precedence over telemetry.sqlite)
-  timeline_json: null
-  output_dir: "output"
-  output_xlsx: "output/gpx_tracks.xlsx"
-
-  # Subdirectory names inside each day's/trip's output/ folder
-  review_subdir: "_review"
-  bundles_subdir: "_bundles"
-  journal_subdir: "_journal"
-
-  # Shared repo-level credentials & ExifTool (keep credentials/ in .gitignore)
-  credentials_path: "credentials/client_secret.json"
+  timeline_json: "shared/Timeline.json"
+  credentials_path: "credentials/credentials.json"
   token_path: "credentials/token.json"
   ors_api_key_path: "credentials/ors_api_key.txt"
   exiftool_path: null
 
-
-# -----------------------------------------------------------------------------
-# Supported Media Extensions & Global Exclusions
-# -----------------------------------------------------------------------------
 media:
   image_exts:
     - ".jpg"
     - ".jpeg"
+    - ".png"
     - ".heic"
     - ".heif"
+    - ".webp"
     - ".tif"
     - ".tiff"
-    - ".webp"
-    - ".png"
   video_exts:
     - ".mp4"
     - ".mov"
     - ".m4v"
-
-  # Filenames or glob patterns to exclude across the entire pipeline (check,
-  # synth, units, maps, status) — treated as though the files do not exist.
-  # Typically set per trip in `trips/<slug>/trip.yml` (additive with this list)
-  # as a flat list or date-grouped map, or captured via `cairn sync-splits --with-excludes`.
+  gps_status_token: "gps status"
   exclude_files: []
 
-
-# -----------------------------------------------------------------------------
-# Multi-Source GPX Priority & Gap Splicing (`check`, `excel`, `units`, `maps`)
-# -----------------------------------------------------------------------------
-gpx:
-  # Highest-to-lowest priority when multiple .gpx files overlap the same day
-  source_priority:
-    - "garmin_fenix"
-    - "onx"
-    - "gps_logger"
-    - "timeline"
-    - "routed"
-    - "breadcrumb"
-    - "recorded"
-  splice_gaps: true              # Fill primary track dropouts/missing edges from lower-priority tracks
-  gap_splice_min: 5.0            # Minimum primary gap or leading/trailing extension (minutes) to splice
-
-
-# -----------------------------------------------------------------------------
-# Trail Telemetry, Elevation Smoothing & Pace Metrics
-# -----------------------------------------------------------------------------
 telemetry:
-  ele_smooth_window: 5           # Centered rolling-average window (trackpoints)
-  ele_deadband_ft: 12.0          # Hysteresis deadband (ft) to suppress GPS chatter
-  off_site_threshold_mi: 1.0     # Flag PRE/POST units >= this distance from GPX endpoint
-  moving_min_speed_mph: 0.25     # Steps slower than this count as stationary rest
-  max_moving_gap_sec: 300.0      # Inter-point gaps > 5 min count as stopped/paused
-  min_grade_step_ft: 15.0        # Skip grade % on very short steps dominated by GPS noise
-  max_abs_grade_pct: 100.0       # Clamp extreme outlier grade % for readability
+  outlier_threshold_ft: 250.0
+  ele_smooth_window: 5
+  moving_speed_min_mph: 0.25
 
+gpx:
+  source_priority:
+    - "garmin_watch"
+    - "onx"
+    - "custom"
+    - "photo_routed"
+    - "photo_breadcrumb"
+  splice_gaps: true
+  min_gap_to_splice_sec: 180.0
+  splice_buffer_sec: 15.0
 
-# -----------------------------------------------------------------------------
-# Story-Unit Dynamic Programming (DP) Partitioning (`cairn units`)
-# -----------------------------------------------------------------------------
-story_units:
-  max_items_per_unit: 24         # Hard cap per subfolder (photos + videos combined)
-  min_unit_size: 6               # Standard minimum unit size
-  large_gap_min_unit_size: 3     # Smaller floor allowed when isolated by a large gap
-  large_gap_min: 90.0            # Time gap (minutes) triggering the large-gap override
-  large_gap_mi: 5.0              # Off-track GPS jump (miles) triggering the override
-  unit_base_cost: 10.5           # Higher packs closer to 24; lower splits more readily
-  phase_change_bonus: 6.0        # Split reward on PRE->TRAIL or TRAIL->POST boundary
-  large_gap_bonus: 14.0          # Split reward across a >= large_gap_min / large_gap_mi gap
-  manual_splits: {}              # Set per-trip in trips/<slug>/trip.yml (or run `cairn sync-splits`)
+weather:
+  enabled: true
+  export_timezone: "UTC"
+  fallback_utc_offset_hours: 0.0
+  include_in_manifest: true
+  include_in_excel: true
+  include_hourly_sheet: false
+  auto_calibrate: true
+  calibration_temp_offset_f: null
+  calibration_rh_offset_pct: null
+  solar_divergence_f: 4.0
+  tent_rh_excess_pct: 6.0
+  tent_ah_excess_gm3: 0.35
+  condensation_dew_spread_f: 3.5
+  sensors:
+    - id: "a"
+      file: "thermo_hygro_a.csv"
+      zip_glob: "thermo_hygro_a*.zip"
+      label: "Sensor A"
+    - id: "b"
+      file: "thermo_hygro_b.csv"
+      zip_glob: "thermo_hygro_b*.zip"
+      label: "Sensor B"
 
+biometrics:
+  enabled: true
+  include_in_manifest: true
+  include_in_excel: true
+  include_hourly_sheet: false
+  source_priority:
+    - "garmin_watch"
+    - "health_connect"
+    - "fitbit"
+    - "ifit"
+    - "omron_connect"
+    - "libreview_cgm"
+  takeout_zip_glob: "takeout*.zip"
+  garmin_fit_glob: "*.fit"
+  rest_cadence_max_spm: 15.0
+  vehicle_speed_mph: 7.5
+  vehicle_max_steps_per_mi: 300.0
+  glucose_low_mg_dl: 70.0
+  glucose_high_mg_dl: 180.0
+  glucose_very_high_mg_dl: 250.0
+  libreview:
+    enabled: true
+    file_glob: "*_glucose_*.csv"
+    source_id: "libreview_cgm"
+    home_timezone: "UTC"
+    fallback_utc_offset_hours: 0.0
+    timezone_windows: []
 
-# -----------------------------------------------------------------------------
-# Contact Sheet Rendering (`cairn units --sheets`)
-# -----------------------------------------------------------------------------
-contact_sheet:
-  enabled: false                 # Fast default; override per run with --sheets / --no-sheets
-  cols: 4
-  cell_img_w: 560
-  cell_img_h: 420
-  jpeg_quality: 88
+energy:
+  enabled: true
+  include_in_manifest: true
+  include_in_excel: true
+  include_hourly_sheet: false
+  include_tef: true
+  tef_fraction: 0.1
+  default_terrain_factor: 1.2
+  camp_active_kcal_per_step: 0.045
+  min_grade_window_m: 25.0
+  grade_clamp_pct: 45.0
 
-
-# -----------------------------------------------------------------------------
-# Annotated Topo Map Cards (`cairn maps`)
-# -----------------------------------------------------------------------------
-maps:
-  output_subdir: "_maps"
-  archive_source_gpx: false      # Opt-in: copy source .gpx into _maps/ (unneeded in trips/<slug>/)
-  sync_units_from_output: true   # Honor manual output/<date>/DayXX_YY/ splits & culls on disk
-  basemap: "Esri.TopoHybrid"     # Esri.TopoHybrid | USGS.Hybrid | USGS.USTopo | USGS.USImagery | Esri.Hybrid | OpenTopoMap
-  show_gnis_features: true       # Overlay cached USGS GNIS geographic feature names
-  contour_source: "3dep_dem"     # 3dep_dem | usgs_raster
-  contour_mode: "auto"           # auto | index | full | off
-  contour_label_spacing_px: 56
-  contour_max_labels: 36
-  contour_color: "#BAE6FD"       # Pale ice cyan; "#F1F5F9" off-white; or "original"
-  contour_casing: true
-  contour_casing_opacity: 0.45
-  contour_opacity: 0.78
-  contour_max_density: 0.12
-  tile_cache_dir: ".cache/map_tiles"
-  include_day_overview: true
-  include_elevation_profile: true
-  use_descriptions: true
-  parse_caption_directions: true
-  include_gps_status_pins: false
-  min_unit_span_mi: 0.35
-  pin_cluster_px: 28
-  width_px: 1600
-  height_px: 1200
-  dpi: 150
-  jpeg_quality: 90
-  track_context_color: "#CBD5E1"
-  track_highlight_color: "#FF6B2B"
-  pin_photo_color: "#2563EB"
-  pin_video_color: "#9333EA"
-  wedge_color: "#FACC15"
-
-
-# -----------------------------------------------------------------------------
-# Annotated GPX Exports for onX Backcountry (`cairn maps --gpx`)
-# -----------------------------------------------------------------------------
-annotated_gpx:
-  enabled: false
-  include_full_day_track: true
-  include_unit_tracks: true
-  include_unit_waypoints: true
-  combine_trip_file: false
-
-
-# -----------------------------------------------------------------------------
-# Photo-to-GPX Synthesis & Google Timeline Fusion (`cairn synth`)
-# -----------------------------------------------------------------------------
 photo_gpx:
-  mode: "breadcrumb"             # breadcrumb (offline zero-key) | routed (api.heigit.org ORS v2)
-  profile: "auto"                # auto | hike | drive
-  elevation_source: "auto"       # auto (3dep -> ors -> exif) | 3dep | ors | exif | none
-  output_dir: null               # null = inherit active trip's gpx/ directory
-  cache_dir: ".cache/ors_routes"
-  stop_radius_ft: 50.0
-  min_dwell_sec: 30.0
-  teleport_speed_mph: 150.0
-  drive_speed_threshold_mph: 8.0
-  drive_dist_threshold_mi: 10.0
+  mode: "breadcrumb"
+  profile: "auto"
+  elevation_source: "auto"
+  output_dir: "gpx"
+  cache_dir: ".cache/ors"
+  stop_radius_ft: 125.0
+  min_dwell_sec: 90.0
+  teleport_speed_mph: 85.0
+  drive_speed_threshold_mph: 7.5
+  drive_dist_threshold_mi: 8.0
+  snap_radius_hike_m: 1500
+  snap_radius_drive_m: 3000
   max_detour_ratio: 3.5
-  snap_radius_hike_m: 350
-  snap_radius_drive_m: 500
-  include_gps_status_photos: false
+  include_gps_status_photos: true
   include_stop_waypoints: false
   timeline_max_accuracy_m: 100.0
-  timeline_include_raw_signals: true
   timeline_photo_priority_sec: 120.0
+  timeline_include_raw_signals: true
   timeline_use_activity_profiles: true
   timeline_allow_photo_free_days: false
   timeline_clip_to_photos_min: null
 
+story_units:
+  target_min_items: 4
+  target_ideal_low: 6
+  target_ideal_high: 10
+  max_items_per_unit: 10
+  hard_break_minutes: 25.0
+  hard_break_miles: 0.45
+  hard_break_ele_ft: 300.0
+  burst_merge_seconds: 90.0
+  burst_merge_feet: 75.0
+  offsite_distance_miles: 1.0
+  boundary_reward_scale: 5.0
+  w_time: 1.0
+  w_dist: 1.3
+  w_ele: 1.0
+  w_phase: 3.0
+  waypoint_match_feet: 600.0
+  copy_descriptions_to_review: false
+  include_field_notes: true
+  include_private_notes: false
+  manual_splits: {}
 
-# -----------------------------------------------------------------------------
-# Google Drive & Google Sheets Sync Defaults (`cairn excel`)
-# -----------------------------------------------------------------------------
-google_drive:
-  default_sheet_title: null      # Typically set per trip in trips/<slug>/trip.yml
-  default_drive_folder: null
+contact_sheets:
+  columns: 5
+  thumb_width: 360
+  thumb_height: 270
+  label_height: 48
+  header_height: 58
+  padding: 12
+  jpeg_quality: 85
 
+excel_upload:
+  output_filename: "gpx_tracks.xlsx"
+  drive_sheet_title: "cairn-log GPX Tracks"
+  drive_folder_id: null
+  include_waypoints_sheet: true
 
-# -----------------------------------------------------------------------------
-# Media Metadata Tagging (`cairn tag`)
-# -----------------------------------------------------------------------------
-tagging:
-  sync_to_review: false          # Opt-in: copy descriptions into _review/ (unneeded in trips/<slug>/)
-  tag_overview_maps: false       # Opt-in: embed DayXX_summary.md into DayXX_overview_map.jpg via ExifTool
-  google_photos_warn_chars: 1000
-  iptc_max_bytes: 2000
-  instagram_story_max_chars: 2200
+maps:
+  basemap: "usgs_imagery_topo"
+  show_gnis_features: true
+  contour_source: "3dep_dem"
+  contour_mode: "auto"
+  contour_color: "#BAE6FD"
+  contour_casing: true
+  contour_casing_opacity: 0.72
+  contour_opacity: 0.88
+  contour_max_density: 0.22
+  contour_labels: true
+  contour_max_labels: 12
+  tile_cache_dir: ".cache/tiles"
+  output_subdir: "_maps"
+  archive_source_gpx: false
+  width_px: 1600
+  height_px: 1100
+  dpi: 150
+  jpeg_quality: 90
+  min_unit_span_mi: 0.18
+  pin_cluster_px: 26
+  include_day_overview: true
+  include_elevation_profile: true
+  include_gps_status_pins: false
+  use_descriptions: true
+  sync_units_from_output: true
+  parse_caption_directions: true
+  track_highlight_color: "#FF6B2B"
+  track_context_color: "#94A3B8"
+  pin_photo_color: "#2563EB"
+  pin_video_color: "#9333EA"
+  wedge_color: "#FACC15"
 
+annotated_gpx:
+  enabled: false
+  combine_trip_file: false
+  track_color: "orange"
+  start_waypoint_color: "green"
+  photo_waypoint_color: "blue"
+  camp_waypoint_color: "yellow"
 
-# -----------------------------------------------------------------------------
-# Pre-Flight Alignment Diagnostics (`cairn check`)
-# -----------------------------------------------------------------------------
-alignment:
-  outlier_threshold_ft: 100.0
-  gpx_gap_warn_min: 15.0
-  max_outliers_per_track: 10
-
-
-# -----------------------------------------------------------------------------
-# Unified SQLite Telemetry Database (`shared/telemetry.sqlite`)
-# -----------------------------------------------------------------------------
-telemetry_db:
-  journal_mode: "WAL"                    # WAL (fast local SSD) | DELETE (use if shared/ is cloud-synced or SMB)
-  archive_slice_format: "csv"            # Writes human-readable tall UTC CSV slices into trips/<slug>/
-
-
-# -----------------------------------------------------------------------------
-# Weather & Microclimate Telemetry (`cairn weather`, `units`, `excel`, `bundle`)
-# -----------------------------------------------------------------------------
-weather:
-  enabled: true
-  # Timezone used by the phone/app AT EXPORT TIME for Govee CSVs.
-  # Govee exports all rows in one fixed export timezone (unlike LibreView), so
-  # weather ingestion intentionally does NOT apply Timeline.json travel windows.
-  export_timezone: "America/Chicago"
-  export_timezone_fallback_offset_hours: -6
-
-  # Sensor metadata & legacy filename mappings.
-  # Read precedence: trips/<slug>/weather/ CSV slice -> shared/telemetry.sqlite -> legacy shared/ CSVs.
-  sensors:
-    - id: "a"
-      name: "Thermo-Hygrometer"
-      file: "thermo_hygro_a.csv"
-    - id: "b"
-      name: "H5074_BA7B"
-      file: "thermo_hygro_b.csv"
-
-  # Multi-day indoor calibration baseline (eliminates sensor-to-sensor offset)
-  calibration:
-    auto_detect: true                    # Scans quiet indoor hours within ±search_days of trip
-    window: null                         # Optional explicit override in trip.yml: ["2026-12-03", "2026-12-10"]
-    search_days: 14
-    indoor_temp_range_f: [62.0, 80.0]
-    max_hourly_drift_f: 0.5
-
-  # Analysis windows in trip-local time
-  windows:
-    deep_sleep: ["00:00", "05:30"]       # Psychrometric inside/outside placement classifier window
-    overnight: ["20:00", "07:00"]        # Core overnight lows vs. post-dawn shaded camp stays
-
-  # Dual-sensor psychrometric classification & anomaly thresholds
-  classification:
-    tent_delta_ah_g_m3: 0.45             # Calibrated |ΔAH| threshold (g/m^3) for enclosed tent
-    tent_min_fraction: 0.70              # Fraction of deep-sleep minutes exceeding threshold
-    near_gear_delta_t_f: 1.0             # Open-air warm-gear threshold (e.g., cowboy camp near quilts)
-    daytime_spike_delta_f: 8.0           # Solar pack-lid divergence threshold between sensors (°F)
-    camp_pulse_jump_f: 5.0               # Sudden camp warmth/handling pulse threshold (°F)
-    camp_pulse_window_min: 10            # Time window (minutes) for detecting brief camp pulses
-
-  # Downstream pipeline integration toggles (silently no-op when no weather data exists)
-  manifest_injection: true               # Inject `## Weather & Microclimate` into each day's manifest.md
-  summary_injection: true                # Inject compact trip weather summary into trip_summary_input.md
-  excel_summary: true                    # Add `Weather_Summary` tab to gpx_tracks.xlsx
-  excel_hourly: false                    # Optional `Weather_Hourly` tab (or pass `cairn excel --weather-hourly`)
-
-  # Optional per-night shelter/placement overrides (set per trip in trips/<slug>/trip.yml)
-  nights: {}
-
-
-# -----------------------------------------------------------------------------
-# Biometrics, CGM & Movement Telemetry (`cairn biometrics`, `units`, `excel`, `bundle`)
-# -----------------------------------------------------------------------------
-biometrics:
-  enabled: true
-  # Highest-to-lowest device priority when multiple sources overlap on the same
-  # metric (steps, HR, sleep, CGM). Applied per metric so CGM (`libreview_cgm`)
-  # never displaces step or heart-rate devices.
-  source_priority:
-    - "garmin_fenix9"
-    - "fitbit"
-    - "samsung_SM-S938U_healthconnect"
-    - "samsung_SM-S908U"
-    - "samsung_SM-N960U"
-    - "ifit"
-    - "omron_connect"
-    - "libreview_cgm"
-
-  # Google Fit Takeout adapter filters (only Fenix-9-compatible streams are imported)
-  google_fit:
-    include_historical_hr: true          # Import 2022–2024 Fitbit/iFit HR into bio_samples
-    include_historical_sleep: true       # Import 2023 Fitbit sleep segments into bio_sleep
-    drop_zero_step_intervals: true       # Strip 0-step sensor heartbeats on ingest
-
-  # Abbott FreeStyle Libre / LibreView CGM CSV adapter (`cairn biometrics --ingest`)
-  # Timezone precedence for floating wall-clock `Device Timestamp` values:
-  #   1. CLI `--tz-window`  2. `trip.yml` / config `timezone_windows`
-  #   3. `shared/timezone_windows.yml`  4. Auto-inferred from `shared/Timeline.json`
-  #   5. `home_timezone` below (also used to ignore normal home DST transitions)
-  libreview:
-    home_timezone: "America/Chicago"
-    home_timezone_fallback_offset_hours: -6
-    include_scans: true                  # Store Record Type 1 manual scans as `glucose_scan_mg_dl`
-    source_id: "libreview_cgm"           # Canonical device_id collapsing cross-serial phone upgrades
-    use_timeline_tz: true                # Auto-infer travel spans from shared/Timeline.json (snap to CSV flips)
-    timezone_windows: []                 # Keep personal travel dates in shared/timezone_windows.yml (gitignored)
-
-  # Trail movement, rest, vehicle, and terrain-roughness analysis parameters
-  analysis:
-    active_window_min: 2.0               # Rolling bin size (minutes) for active vs. rest detection
-    active_min_cadence_spm: 15.0         # Bins >= this steps/min count as active movement
-    vehicle_min_speed_mph: 8.0           # Combined with max_steps_per_mile to flag vehicle segments
-    vehicle_max_steps_per_mile: 400.0
-    roughness_window_min: 3.0            # Rolling bin size (minutes) for grade-normalized stride
-    archive_buffer_days: 1               # Include ±N buffer days around trip in --archive-slice
-    pack_weight_lbs: null                # Optional per-trip static pack-weight override in trip.yml
-
-  # Downstream pipeline integration toggles (silently no-op when no biometrics exist)
-  manifest_injection: true               # Inject `## Biometrics & Movement` into each day's manifest.md
-  summary_injection: true                # Inject compact biometrics/CGM table into trip_summary_input.md
-  excel_summary: true                    # Add `Biometrics_Summary` tab to gpx_tracks.xlsx
-  excel_hourly: false                    # Optional `Biometrics_Hourly` tab (or `cairn excel --biometrics-hourly`)
-
-
-# -----------------------------------------------------------------------------
-# Energy, Fueling & Pack-Weight Modeling (`cairn energy`, `units`, `excel`, `bundle`)
-# -----------------------------------------------------------------------------
-energy:
-  enabled: true
-  default_terrain_factor: 1.20           # Default LCDA eta (1.0=paved, 1.1=dirt, 1.2=rocky trail, 1.5=sand)
-  standing_cost_w_per_kg: 0.21           # Unified Looney LCDA (2024) net standing cost (W/kg)
-  sleep_bmr_multiplier: 0.95             # Overnight sleep metabolic multiplier vs. BMR
-  camp_rest_bmr_multiplier: 1.05         # Seated/waking camp rest multiplier vs. BMR
-  vehicle_bmr_multiplier: 1.10           # Vehicle transit multiplier vs. BMR
-  include_tef: true                      # Include ~10% Thermic Effect of Food in daily TDEE
-  tef_fraction: 0.10                     # Fraction of daily caloric intake added as TEF
-  default_sleep_window: ["21:30", "06:00"]  # Fallback sleep window when no bio_sleep segments exist
-  default_drink_l_per_hr_trail: 0.45     # Default trail drinking rate (L/hr) between water refills
-  default_drink_l_per_hr_camp: 0.15      # Default awake camp drinking rate (L/hr)
-  grade_clamp_pct: [-40.0, 45.0]         # Validated Looney LCDA percent-grade bounds
-  max_walk_speed_mps: 2.2                # Upper walking speed clamp (m/s) before vehicle cutoff
-
-  # Downstream pipeline integration toggles (silently no-op when no fuel_log.yml exists)
-  manifest_injection: true               # Inject `## Energy & Pack Weight` into each day's manifest.md
-  summary_injection: true                # Inject compact energy table into trip_summary_input.md
-  excel_summary: true                    # Add `Energy_Summary` tab to gpx_tracks.xlsx
-  excel_hourly: false                    # Optional `Energy_Hourly` tab (or pass `cairn excel --energy-hourly`)
-
-
-# -----------------------------------------------------------------------------
-# Interactive Static HTML Trip Journal (`cairn journal`)
-# -----------------------------------------------------------------------------
 journal:
-  media_mode: "web"                      # web (self-contained WebP) | link-local (relative links to output/<date>/)
-  thumb_max_px: 480                      # Long-edge pixel cap for lazy-loaded grid thumbnails
-  thumb_webp_quality: 80                 # Pillow WebP quality (1-100) for grid thumbnails
-  full_max_px: 1920                      # Long-edge pixel cap for full-screen lightbox photos
-  full_webp_quality: 84                  # Pillow WebP quality (1-100) for lightbox photos
-  map_webp_quality: 86                   # Pillow WebP quality (1-100) for static topo map cards
-  transcode_video: false                 # Opt-in: transcode videos via ffmpeg (720p H.264 +faststart) when available
-  video_warn_mb: 25.0                    # Warn when a copied video exceeds Cloudflare Pages' 25 MB per-file cap
-  video_hard_warn_mb: 100.0              # Warn when a copied video exceeds GitHub Pages' 100 MB per-file cap
-  default_basemap: "Esri.Hybrid"         # Esri.Hybrid | USGS.USTopo | USGS.USImagery | OpenTopoMap | Offline.Grid
-  show_gps_status_default: true          # Initial state of the GPS Status screenshot toggle chip
-  include_weather: true                  # Show daily trail & overnight camp weather chips when available
-  include_notes: false                   # Privacy default: omit non-private field_notes.md unless opted in
-  include_private_notes: false           # Privacy default: omit [private] field_notes.md unless opted in
-  include_biometrics: false              # Privacy default: omit personal steps/HR/CGM telemetry unless opted in
-  include_energy: false                  # Privacy default: omit personal kcal/pack-weight telemetry unless opted in
-  base_url: null                         # Optional public URL (e.g., "https://example.com/trips/gc-2026") for absolute OpenGraph tags
-  og_image: null                         # Optional hero photo filename or path for 1200x630 media/og_preview.jpg link card
+  output_subdir: "_journal"
+  base_url: null
+  og_image: null
+  media_mode: "web"
+  default_basemap: "Esri.Hybrid"
+  thumb_max_px: 480
+  full_max_px: 1920
+  webp_quality: 84
+  track_max_points_per_day: 900
+  show_gps_status_default: true
+  include_weather: true
+  include_biometrics: false
+  include_energy: false
+  include_field_notes: false
+  include_private_notes: false
+
+tagging:
+  iptc_max_bytes: 2000
+  instagram_max_chars: 2200
+  write_title: true
+  write_tags: true
+  tag_overview_maps: true
+  verify_after_write: false

@@ -1,284 +1,247 @@
 """
-cairn-log :: Google Fit / Health Takeout Vendor Adapter
-=======================================================
+cairn-log :: Google Fit Takeout ZIP Adapter
+===========================================
 
-Pure standard-library parser for Google Takeout ``Fit/`` ``.zip`` archives.
-Extracts strictly Fenix-9-compatible biometric streams:
-  - Step intervals from ``estimated_steps.json`` -> ``BioStepRow`` (no ``distance_m``)
-  - Optional historical heart rate from ``merge_heart_rate_bpm.json`` -> ``BioSampleRow``
-  - Optional historical sleep stages from ``sleep.segment_...merged.json`` -> ``BioSleepRow``
-
-Google-only metrics (``heart_minutes``, ``active_minutes``, ``blood_pressure``,
-``distance.delta``) are intentionally ignored so storage remains aligned with
-Garmin Fenix 9 telemetry. Strictly decoupled from ``sqlite3`` and ``pipeline/``.
+Parses Google Takeout ``Fit/All Data/*.json`` streams (step intervals, heart
+rate, blood pressure, oxygen saturation, weight, and sleep segments) into
+generic vendor-normalized ``BioStepRow``, ``BioSampleRow``, and ``BioSleepRow``
+records without embedding personal hardware serial numbers as source keys.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
-import math
+from pathlib import Path
 import re
 import zipfile
-from dataclasses import dataclass
-from pathlib import Path
 
-from cairn_log.core.telemetry_db import BioSampleRow, BioSleepRow, BioStepRow, DeviceRecord
-
-STEPS_MEMBER_SUFFIX = "derived_com.google.step_count.delta_com.google.android.gms_estimated_steps.json"
-HR_MEMBER_SUFFIX = "derived_com.google.heart_rate.bpm_com.google.android.gms_merge_heart_rate_bpm.json"
-SLEEP_MEMBER_SUFFIX = "derived_com.google.sleep.segment_com.google.android.gms_merged.json"
-
-_SAMSUNG_MODEL_RE = re.compile(r"samsung:(SM-[A-Z0-9]+)", re.IGNORECASE)
+from cairn_log.domain.telemetry_models import (
+    BioSampleRow,
+    BioSleepRow,
+    BioStepRow,
+    DeviceRecord,
+)
 
 GOOGLE_FIT_SLEEP_STAGE_MAP: dict[int, str] = {
-    0: "unknown",
     1: "awake",
-    2: "unknown",
+    2: "sleep",
     3: "awake",
     4: "light",
     5: "deep",
     6: "rem",
 }
 
+HARDWARE_PAIR_RE = re.compile(r":([A-Za-z0-9_-]+):([A-Za-z0-9._-]+):[^:]*$")
+
 
 @dataclass(frozen=True)
 class GoogleFitParseResult:
-    """Normalized parse summary for a Google Fit Takeout ``.zip`` archive."""
+    """Normalized biometrics rows extracted from a Google Fit Takeout ZIP archive."""
 
-    source_path: Path
-    steps: tuple[BioStepRow, ...]
-    samples: tuple[BioSampleRow, ...]
-    sleep: tuple[BioSleepRow, ...]
-    devices: tuple[DeviceRecord, ...]
-    raw_step_points: int
-    skipped_step_points: int
-    raw_hr_points: int
-    skipped_hr_points: int
-    raw_sleep_points: int
-    skipped_sleep_points: int
+    devices: list[DeviceRecord]
+    steps: list[BioStepRow]
+    samples: list[BioSampleRow]
+    sleep: list[BioSleepRow]
     min_ts_ms: int | None
     max_ts_ms: int | None
 
 
-def normalize_google_fit_source(raw_id: str) -> str:
-    """Collapse verbose Google Fit ``originDataSourceId`` strings into stable device IDs."""
-    if not raw_id:
-        return "google_fit_unknown"
-    low = raw_id.lower()
-    if "ifit" in low:
-        return "ifit"
-    if "fitbit" in low:
-        return "fitbit"
-    if "omron" in low:
-        return "omron_connect"
+def normalize_google_fit_source(origin_id: str) -> tuple[str, str, str | None, str | None]:
+    """Map a Google Fit ``originDataSourceId`` string to ``(source_id, label, vendor, model)``."""
+    raw = (origin_id or "").strip()
+    low = raw.lower()
+    vendor: str | None = None
+    model: str | None = None
+    hw_match = HARDWARE_PAIR_RE.search(raw)
+    if hw_match:
+        cand_v, cand_m = hw_match.group(1), hw_match.group(2)
+        if cand_v.lower() not in ("raw", "derived", "com", "android", "gms"):
+            vendor, model = cand_v, cand_m
+
     if "garmin" in low:
-        return "garmin_connect"
-    m = _SAMSUNG_MODEL_RE.search(raw_id)
-    if m:
-        model = m.group(1).upper()
-        if "health_platform" in low or "healthconnect" in low:
-            return f"samsung_{model}_healthconnect"
-        return f"samsung_{model}"
-    if "shealth" in low:
-        return "samsung_health"
-    cleaned = re.sub(r"[^a-z0-9_]+", "_", low).strip("_")
-    return cleaned[:48] or "google_fit_unknown"
+        return "garmin_watch", "Garmin Watch", vendor or "garmin", model
+    if "healthconnect" in low or "health_connect" in low:
+        lbl = f"Health Connect ({vendor} {model})" if (vendor and model) else "Android Health Connect"
+        return "health_connect", lbl, vendor or "android", model
+    if "fitbit" in low:
+        return "fitbit", "Fitbit", "fitbit", model
+    if "ifit" in low:
+        return "ifit", "iFit", "ifit", model
+    if "omron" in low:
+        return "omron_connect", "Omron Connect", "omron", model
+    if vendor and model:
+        clean_v = re.sub(r"[^a-z0-9]+", "_", vendor.lower()).strip("_")
+        clean_m = re.sub(r"[^A-Za-z0-9_-]+", "_", model).strip("_")
+        return f"{clean_v}_{clean_m}", f"{vendor} {model}", vendor, model
+    return "google_fit", "Google Fit", "google", None
 
 
-def make_google_fit_device_record(source_id: str) -> DeviceRecord:
-    """Build a ``DeviceRecord`` describing a normalized Google Fit biometric source."""
-    sid = source_id.strip()
-    if sid == "fitbit":
-        return DeviceRecord(device_id=sid, display_name="Fitbit", domain="biometrics", vendor="fitbit")
-    if sid == "ifit":
-        return DeviceRecord(device_id=sid, display_name="iFit Ergometer", domain="biometrics", vendor="ifit")
-    if sid == "omron_connect":
-        return DeviceRecord(device_id=sid, display_name="Omron Connect", domain="biometrics", vendor="omron")
-    if sid.startswith("samsung_"):
-        parts = sid.split("_")
-        model = parts[1] if len(parts) >= 2 else None
-        hc = " (Health Connect)" if "healthconnect" in sid else ""
-        disp = f"Samsung {model}{hc}" if model else "Samsung Phone"
-        return DeviceRecord(device_id=sid, display_name=disp, domain="biometrics", vendor="samsung", model=model)
-    return DeviceRecord(device_id=sid, display_name=sid, domain="biometrics", vendor="google_fit")
+def is_google_fit_takeout_zip(path: Path) -> bool:
+    """Return ``True`` if ``path`` is a Google Takeout ZIP containing ``Fit/All Data/`` JSON files."""
+    if not path.is_file() or path.suffix.lower() != ".zip":
+        return False
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            return any(
+                "fit/all data/" in info.filename.replace("\\", "/").lower()
+                and info.filename.lower().endswith(".json")
+                for info in zf.infolist()
+            )
+    except (OSError, zipfile.BadZipFile):
+        return False
 
 
-def _find_member_by_suffix(zf: zipfile.ZipFile, suffix: str) -> str | None:
-    """Locate a zip member matching ``suffix`` regardless of top-level archive folder."""
-    for name in zf.namelist():
-        if name.endswith(suffix):
-            return name
+def _extract_numeric_val(val_obj: dict) -> float | None:
+    """Extract ``fpVal`` or ``intVal`` from a Google Fit ``fitValue`` entry."""
+    inner = val_obj.get("value") if isinstance(val_obj, dict) else None
+    if not isinstance(inner, dict):
+        return None
+    if inner.get("fpVal") is not None:
+        return float(inner["fpVal"])
+    if inner.get("intVal") is not None:
+        return float(inner["intVal"])
     return None
 
 
-def _extract_numeric_fit_val(pt: dict) -> float | None:
-    """Extract the first numeric ``intVal`` or ``fpVal`` from a Google Fit ``Data Point``."""
-    fvs = pt.get("fitValue")
-    if not isinstance(fvs, list) or not fvs:
-        return None
-    val_obj = fvs[0].get("value")
-    if not isinstance(val_obj, dict):
-        return None
-    raw = val_obj.get("intVal")
-    if raw is None:
-        raw = val_obj.get("fpVal")
-    if raw is None:
-        return None
-    try:
-        num = float(raw)
-    except (TypeError, ValueError):
-        return None
-    return num if math.isfinite(num) else None
-
-
-def is_google_fit_takeout_zip(zip_path: Path) -> bool:
-    """Return ``True`` when ``zip_path`` contains Google Fit ``estimated_steps.json``."""
-    if not zip_path.is_file() or zip_path.suffix.lower() != ".zip":
-        return False
-    try:
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            return _find_member_by_suffix(zf, STEPS_MEMBER_SUFFIX) is not None
-    except zipfile.BadZipFile:
-        return False
-
-
-def parse_google_fit_takeout_zip(
-    zip_path: Path,
-    drop_zero_steps: bool = True,
-    include_hr: bool = True,
-    include_sleep: bool = True,
-) -> GoogleFitParseResult:
-    """Parse a Google Fit Takeout ``.zip`` archive into canonical Fenix-compatible biometric rows."""
-    if not zip_path.is_file():
-        raise FileNotFoundError(f"Google Fit Takeout ZIP not found: {zip_path.resolve()}")
-
+def parse_google_fit_takeout_zip(path: Path) -> GoogleFitParseResult:
+    """Parse step counts, heart rate, SpO2, blood pressure, and sleep from a Google Fit Takeout ZIP."""
+    devices_by_id: dict[str, DeviceRecord] = {}
     steps_by_key: dict[tuple[int, int, str], BioStepRow] = {}
-    samples_by_key: dict[tuple[str, int, str], BioSampleRow] = {}
-    sleep_by_key: dict[tuple[int, int, str], BioSleepRow] = {}
-    source_ids: set[str] = set()
+    samples_by_key: dict[tuple[int, str, str], BioSampleRow] = {}
+    sleep_by_key: dict[tuple[int, str], BioSleepRow] = {}
 
-    raw_step_pts = 0
-    skipped_step_pts = 0
-    raw_hr_pts = 0
-    skipped_hr_pts = 0
-    raw_sleep_pts = 0
-    skipped_sleep_pts = 0
-
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        steps_member = _find_member_by_suffix(zf, STEPS_MEMBER_SUFFIX)
-        if steps_member is None:
-            raise FileNotFoundError(
-                f"Could not find Google Fit step file (*{STEPS_MEMBER_SUFFIX}) inside {zip_path.name}"
+    def _reg_source(origin: str) -> str:
+        """Register and return the canonical ``source_id`` for ``origin``."""
+        src_id, label, vendor, model = normalize_google_fit_source(origin)
+        if src_id not in devices_by_id:
+            devices_by_id[src_id] = DeviceRecord(
+                device_id=src_id,
+                label=label,
+                domain="biometrics",
+                vendor=vendor,
+                model=model,
             )
+        return src_id
 
-        step_payload = json.loads(zf.read(steps_member).decode("utf-8", errors="replace"))
-        for pt in step_payload.get("Data Points", []):
-            raw_step_pts += 1
-            num = _extract_numeric_fit_val(pt)
-            if num is None:
-                skipped_step_pts += 1
+    with zipfile.ZipFile(path, "r") as zf:
+        for info in sorted(zf.infolist(), key=lambda item: item.filename.lower()):
+            norm_name = info.filename.replace("\\", "/").lower()
+            if info.is_dir() or "fit/all data/" not in norm_name or not norm_name.endswith(".json"):
                 continue
-            steps_val = int(round(num))
-            if steps_val < 0 or (drop_zero_steps and steps_val == 0):
-                skipped_step_pts += 1
+
+            is_steps = "step_count.delta" in norm_name
+            is_hr = "heart_rate.bpm" in norm_name
+            is_spo2 = "oxygen_saturation" in norm_name
+            is_bp = "blood_pressure" in norm_name
+            is_weight = "weight" in norm_name and "pack" not in norm_name
+            is_sleep = "sleep.segment" in norm_name
+            if not (is_steps or is_hr or is_spo2 or is_bp or is_weight or is_sleep):
                 continue
+
             try:
-                s_ms = int(pt["startTimeNanos"]) // 1_000_000
-                e_ms = int(pt["endTimeNanos"]) // 1_000_000
-            except (KeyError, TypeError, ValueError):
-                skipped_step_pts += 1
+                payload = json.loads(zf.read(info).decode("utf-8", errors="replace"))
+            except (ValueError, UnicodeDecodeError):
                 continue
-            if e_ms < s_ms:
-                skipped_step_pts += 1
+            points = payload.get("Data Points") if isinstance(payload, dict) else None
+            if not isinstance(points, list):
                 continue
-            src = normalize_google_fit_source(str(pt.get("originDataSourceId") or ""))
-            source_ids.add(src)
-            steps_by_key[(s_ms, e_ms, src)] = BioStepRow(
-                start_ms=s_ms,
-                end_ms=e_ms,
-                source=src,
-                steps=steps_val,
-            )
 
-        if include_hr:
-            hr_member = _find_member_by_suffix(zf, HR_MEMBER_SUFFIX)
-            if hr_member is not None:
-                hr_payload = json.loads(zf.read(hr_member).decode("utf-8", errors="replace"))
-                for pt in hr_payload.get("Data Points", []):
-                    raw_hr_pts += 1
-                    bpm = _extract_numeric_fit_val(pt)
-                    if bpm is None or not (25.0 <= bpm <= 250.0):
-                        skipped_hr_pts += 1
-                        continue
-                    try:
-                        ts_ms = int(pt["startTimeNanos"]) // 1_000_000
-                    except (KeyError, TypeError, ValueError):
-                        skipped_hr_pts += 1
-                        continue
-                    src = normalize_google_fit_source(str(pt.get("originDataSourceId") or ""))
-                    source_ids.add(src)
-                    samples_by_key[("hr_bpm", ts_ms, src)] = BioSampleRow(
-                        metric="hr_bpm",
-                        ts_ms=ts_ms,
-                        source=src,
-                        value=bpm,
-                        quality=None,
-                    )
+            for pt in points:
+                if not isinstance(pt, dict):
+                    continue
+                try:
+                    s_ms = int(pt["startTimeNanos"]) // 1_000_000
+                    e_ms = int(pt.get("endTimeNanos", pt["startTimeNanos"])) // 1_000_000
+                except (KeyError, TypeError, ValueError):
+                    continue
+                fit_vals = pt.get("fitValue")
+                if not isinstance(fit_vals, list) or not fit_vals:
+                    continue
+                origin = str(pt.get("originDataSourceId") or pt.get("dataTypeName") or "")
+                src_id = _reg_source(origin)
 
-        if include_sleep:
-            sleep_member = _find_member_by_suffix(zf, SLEEP_MEMBER_SUFFIX)
-            if sleep_member is not None:
-                sleep_payload = json.loads(zf.read(sleep_member).decode("utf-8", errors="replace"))
-                for pt in sleep_payload.get("Data Points", []):
-                    raw_sleep_pts += 1
-                    code_f = _extract_numeric_fit_val(pt)
-                    if code_f is None:
-                        skipped_sleep_pts += 1
+                if is_steps:
+                    val = _extract_numeric_val(fit_vals[0])
+                    if val is None or val <= 0 or e_ms <= s_ms:
                         continue
-                    stage = GOOGLE_FIT_SLEEP_STAGE_MAP.get(int(round(code_f)), "unknown")
-                    try:
-                        s_ms = int(pt["startTimeNanos"]) // 1_000_000
-                        e_ms = int(pt["endTimeNanos"]) // 1_000_000
-                    except (KeyError, TypeError, ValueError):
-                        skipped_sleep_pts += 1
+                    steps_cnt = int(round(val))
+                    if steps_cnt <= 0:
                         continue
-                    if e_ms <= s_ms:
-                        skipped_sleep_pts += 1
-                        continue
-                    src = normalize_google_fit_source(str(pt.get("originDataSourceId") or ""))
-                    source_ids.add(src)
-                    sleep_by_key[(s_ms, e_ms, src)] = BioSleepRow(
+                    steps_by_key[(s_ms, e_ms, src_id)] = BioStepRow(
                         start_ms=s_ms,
                         end_ms=e_ms,
-                        source=src,
-                        stage=stage,
+                        source=src_id,
+                        steps=steps_cnt,
                     )
+                elif is_hr:
+                    val = _extract_numeric_val(fit_vals[0])
+                    if val is None or not (25.0 <= val <= 245.0):
+                        continue
+                    ts_ms = e_ms if e_ms >= s_ms else s_ms
+                    samples_by_key[(ts_ms, src_id, "hr_bpm")] = BioSampleRow(
+                        ts_ms=ts_ms,
+                        source=src_id,
+                        metric="hr_bpm",
+                        value=round(val, 1),
+                    )
+                elif is_spo2:
+                    val = _extract_numeric_val(fit_vals[0])
+                    if val is None or not (50.0 <= val <= 100.0):
+                        continue
+                    samples_by_key[(s_ms, src_id, "spo2_pct")] = BioSampleRow(
+                        ts_ms=s_ms,
+                        source=src_id,
+                        metric="spo2_pct",
+                        value=round(val, 1),
+                    )
+                elif is_bp and len(fit_vals) >= 2:
+                    sys_v = _extract_numeric_val(fit_vals[0])
+                    dia_v = _extract_numeric_val(fit_vals[1])
+                    if sys_v and 50.0 <= sys_v <= 260.0:
+                        samples_by_key[(s_ms, src_id, "bp_sys_mmhg")] = BioSampleRow(
+                            ts_ms=s_ms, source=src_id, metric="bp_sys_mmhg", value=round(sys_v, 1)
+                        )
+                    if dia_v and 30.0 <= dia_v <= 180.0:
+                        samples_by_key[(s_ms, src_id, "bp_dia_mmhg")] = BioSampleRow(
+                            ts_ms=s_ms, source=src_id, metric="bp_dia_mmhg", value=round(dia_v, 1)
+                        )
+                elif is_weight:
+                    val = _extract_numeric_val(fit_vals[0])
+                    if val is not None and 20.0 <= val <= 300.0:
+                        samples_by_key[(s_ms, src_id, "weight_kg")] = BioSampleRow(
+                            ts_ms=s_ms, source=src_id, metric="weight_kg", value=round(val, 2)
+                        )
+                elif is_sleep:
+                    val = _extract_numeric_val(fit_vals[0])
+                    if val is None or e_ms <= s_ms:
+                        continue
+                    stage = GOOGLE_FIT_SLEEP_STAGE_MAP.get(int(round(val)))
+                    if stage:
+                        sleep_by_key[(s_ms, src_id)] = BioSleepRow(
+                            start_ms=s_ms,
+                            end_ms=e_ms,
+                            source=src_id,
+                            stage=stage,
+                        )
 
-    steps_sorted = tuple(steps_by_key[k] for k in sorted(steps_by_key.keys()))
-    samples_sorted = tuple(samples_by_key[k] for k in sorted(samples_by_key.keys()))
-    sleep_sorted = tuple(sleep_by_key[k] for k in sorted(sleep_by_key.keys()))
-    devices = tuple(make_google_fit_device_record(sid) for sid in sorted(source_ids))
+    step_rows = sorted(steps_by_key.values(), key=lambda r: (r.start_ms, r.end_ms, r.source))
+    sample_rows = sorted(samples_by_key.values(), key=lambda r: (r.ts_ms, r.source, r.metric))
+    sleep_rows = sorted(sleep_by_key.values(), key=lambda r: (r.start_ms, r.source))
 
-    ts_candidates: list[int] = []
-    if steps_sorted:
-        ts_candidates.extend([steps_sorted[0].start_ms, steps_sorted[-1].end_ms])
-    if samples_sorted:
-        ts_candidates.extend([min(r.ts_ms for r in samples_sorted), max(r.ts_ms for r in samples_sorted)])
-    if sleep_sorted:
-        ts_candidates.extend([sleep_sorted[0].start_ms, sleep_sorted[-1].end_ms])
+    all_ts: list[int] = []
+    for st in step_rows:
+        all_ts.extend((st.start_ms, st.end_ms))
+    for sm in sample_rows:
+        all_ts.append(sm.ts_ms)
+    for sl in sleep_rows:
+        all_ts.extend((sl.start_ms, sl.end_ms))
 
     return GoogleFitParseResult(
-        source_path=zip_path,
-        steps=steps_sorted,
-        samples=samples_sorted,
-        sleep=sleep_sorted,
-        devices=devices,
-        raw_step_points=raw_step_pts,
-        skipped_step_points=skipped_step_pts,
-        raw_hr_points=raw_hr_pts,
-        skipped_hr_points=skipped_hr_pts,
-        raw_sleep_points=raw_sleep_pts,
-        skipped_sleep_points=skipped_sleep_pts,
-        min_ts_ms=min(ts_candidates) if ts_candidates else None,
-        max_ts_ms=max(ts_candidates) if ts_candidates else None,
+        devices=sorted(devices_by_id.values(), key=lambda d: d.device_id),
+        steps=step_rows,
+        samples=sample_rows,
+        sleep=sleep_rows,
+        min_ts_ms=min(all_ts) if all_ts else None,
+        max_ts_ms=max(all_ts) if all_ts else None,
     )

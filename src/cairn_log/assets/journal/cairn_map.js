@@ -1,51 +1,57 @@
-/*!
- * cairn-log :: Self-Contained Leaflet 2D Slippy Map Engine (EPSG:3857)
- * Zero external image dependencies, file:// and https:// compatible, maxNativeZoom overzooming.
+/**
+ * cairn-log :: First-Party 2D Web Mercator Slippy Map Engine (`cairn_map.js`)
+ * Self-contained EPSG:3857 tile, SVG polyline/wedge, HTML pin, and Offline.Grid renderer
+ * compatible with both `file://` archives and `https://` static hosts.
  */
 (function (global) {
   "use strict";
 
-  var TILE_SIZE = 256;
-  var MAX_LAT = 85.05112878;
-  var EARTH_R = 6378137.0;
-  var SVG_NS = "http://www.w3.org/2000/svg";
+  let TILE_SIZE = 256;
+  let MAX_LAT = 85.05112878;
+  let EARTH_R = 6378137.0;
+  let SVG_NS = "http://www.w3.org/2000/svg";
 
+  /** Clamp numeric value `v` to the closed interval `[lo, hi]`. */
   function clamp(v, lo, hi) {
     return Math.max(lo, Math.min(hi, v));
   }
 
+  /** Project WGS84 `(lat, lng)` in degrees to EPSG:3857 world pixel coordinates at `zoom`. */
   function latLngToWorld(lat, lng, zoom) {
-    var scale = TILE_SIZE * Math.pow(2, zoom);
-    var cLat = clamp(lat, -MAX_LAT, MAX_LAT);
-    var x = ((lng + 180.0) / 360.0) * scale;
-    var sinLat = Math.sin((cLat * Math.PI) / 180.0);
-    var y = (0.5 - Math.log((1.0 + sinLat) / (1.0 - sinLat)) / (4.0 * Math.PI)) * scale;
+    let scale = TILE_SIZE * Math.pow(2, zoom);
+    let cLat = clamp(lat, -MAX_LAT, MAX_LAT);
+    let x = ((lng + 180.0) / 360.0) * scale;
+    let sinLat = Math.sin((cLat * Math.PI) / 180.0);
+    let y = (0.5 - Math.log((1.0 + sinLat) / (1.0 - sinLat)) / (4.0 * Math.PI)) * scale;
     return { x: x, y: y };
   }
 
+  /** Unproject EPSG:3857 world pixel `(wx, wy)` at `zoom` back to WGS84 `{lat, lng}`. */
   function worldToLatLng(wx, wy, zoom) {
-    var scale = TILE_SIZE * Math.pow(2, zoom);
-    var lng = (wx / scale) * 360.0 - 180.0;
-    var n = Math.PI - (2.0 * Math.PI * wy) / scale;
-    var lat = (180.0 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+    let scale = TILE_SIZE * Math.pow(2, zoom);
+    let lng = (wx / scale) * 360.0 - 180.0;
+    let n = Math.PI - (2.0 * Math.PI * wy) / scale;
+    let lat = (180.0 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
     return { lat: clamp(lat, -MAX_LAT, MAX_LAT), lng: lng };
   }
 
+  /** Construct an extensible geographic bounding box over optional `[lat, lng]` points. */
   function LatLngBounds(points) {
     this.minLat = Infinity;
     this.maxLat = -Infinity;
     this.minLng = Infinity;
     this.maxLng = -Infinity;
     if (Array.isArray(points)) {
-      for (var i = 0; i < points.length; i++) {
+      for (let i = 0; i < points.length; i++) {
         this.extend(points[i]);
       }
     }
   }
+  /** Expand this bounding box in place to include `pt` (`[lat, lng]` or `{lat, lng}`). */
   LatLngBounds.prototype.extend = function (pt) {
     if (!pt) return this;
-    var lat = Array.isArray(pt) ? pt[0] : pt.lat;
-    var lng = Array.isArray(pt) ? pt[1] : pt.lng;
+    let lat = Array.isArray(pt) ? pt[0] : pt.lat;
+    let lng = Array.isArray(pt) ? pt[1] : pt.lng;
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) return this;
     if (lat < this.minLat) this.minLat = lat;
     if (lat > this.maxLat) this.maxLat = lat;
@@ -53,9 +59,11 @@
     if (lng > this.maxLng) this.maxLng = lng;
     return this;
   };
+  /** Return `true` when at least one finite coordinate has been added. */
   LatLngBounds.prototype.isValid = function () {
     return Number.isFinite(this.minLat) && Number.isFinite(this.minLng);
   };
+  /** Return the geographic midpoint `{lat, lng}` of this bounding box. */
   LatLngBounds.prototype.getCenter = function () {
     return {
       lat: 0.5 * (this.minLat + this.maxLat),
@@ -63,6 +71,7 @@
     };
   };
 
+  /** Construct an XYZ slippy raster tile layer (with `maxNativeZoom` overzooming) or `Offline.Grid` canvas. */
   function TileLayer(urlTemplate, options) {
     this.urlTemplate = urlTemplate;
     this.options = Object.assign({
@@ -80,20 +89,22 @@
     this._canvas = null;
   }
 
+  /** Attach this tile layer to `map` and return `this`. */
   TileLayer.prototype.addTo = function (map) {
     map.addLayer(this);
     return this;
   };
 
+  /** Create the DOM pane container (and graticule `<canvas>` when `isGrid` is enabled). */
   TileLayer.prototype._onAdd = function (map) {
     this._map = map;
-    var el = document.createElement("div");
-    el.className = "leaflet-pane";
+    let el = document.createElement("div");
+    el.className = "cairn-map-pane";
     el.style.zIndex = String(100 + (this.options.zIndex || 1));
     el.style.opacity = String(this.options.opacity);
     if (this.options.isGrid) {
-      var cv = document.createElement("canvas");
-      cv.className = "leaflet-grid-canvas";
+      let cv = document.createElement("canvas");
+      cv.className = "cairn-map-grid-canvas";
       el.appendChild(cv);
       this._canvas = cv;
     }
@@ -102,6 +113,7 @@
     this._update();
   };
 
+  /** Detach all active tile elements and release the DOM container. */
   TileLayer.prototype._onRemove = function () {
     if (this._container && this._container.parentNode) {
       this._container.parentNode.removeChild(this._container);
@@ -112,31 +124,32 @@
     this._map = null;
   };
 
+  /** Render the zero-network WGS84 coordinate graticule fallback onto `<canvas>`. */
   TileLayer.prototype._renderGrid = function () {
-    var map = this._map;
-    var cv = this._canvas;
+    let map = this._map;
+    let cv = this._canvas;
     if (!map || !cv) return;
-    var w = map._width;
-    var h = map._height;
+    let w = map._width;
+    let h = map._height;
     if (w <= 0 || h <= 0) return;
-    var dpr = window.devicePixelRatio || 1;
+    let dpr = window.devicePixelRatio || 1;
     cv.width = Math.round(w * dpr);
     cv.height = Math.round(h * dpr);
-    var ctx = cv.getContext("2d");
+    let ctx = cv.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    var grad = ctx.createLinearGradient(0, 0, 0, h);
+    let grad = ctx.createLinearGradient(0, 0, 0, h);
     grad.addColorStop(0, "#101824");
     grad.addColorStop(1, "#162131");
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, w, h);
 
-    var tl = map.containerPointToLatLng(0, 0);
-    var br = map.containerPointToLatLng(w, h);
-    var spanDeg = Math.abs(br.lng - tl.lng);
-    var step = 0.01;
-    var steps = [0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0];
-    for (var i = 0; i < steps.length; i++) {
+    let tl = map.containerPointToLatLng(0, 0);
+    let br = map.containerPointToLatLng(w, h);
+    let spanDeg = Math.abs(br.lng - tl.lng);
+    let step = 0.01;
+    let steps = [0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0];
+    for (let i = 0; i < steps.length; i++) {
       if (spanDeg / steps[i] <= 7) {
         step = steps[i];
         break;
@@ -148,10 +161,10 @@
     ctx.fillStyle = "rgba(148, 163, 184, 0.58)";
     ctx.font = "10px ui-monospace, SFMono-Regular, Consolas, monospace";
 
-    var lngStart = Math.floor(Math.min(tl.lng, br.lng) / step) * step;
-    var lngEnd = Math.ceil(Math.max(tl.lng, br.lng) / step) * step;
-    for (var lng = lngStart; lng <= lngEnd + 1e-9; lng += step) {
-      var ptX = map.latLngToContainerPoint(tl.lat, lng);
+    let lngStart = Math.floor(Math.min(tl.lng, br.lng) / step) * step;
+    let lngEnd = Math.ceil(Math.max(tl.lng, br.lng) / step) * step;
+    for (let lng = lngStart; lng <= lngEnd + 1e-9; lng += step) {
+      let ptX = map.latLngToContainerPoint(tl.lat, lng);
       ctx.beginPath();
       ctx.moveTo(Math.round(ptX.x) + 0.5, 0);
       ctx.lineTo(Math.round(ptX.x) + 0.5, h);
@@ -159,10 +172,10 @@
       ctx.fillText(lng.toFixed(step < 0.01 ? 3 : 2) + "°", ptX.x + 4, 14);
     }
 
-    var latStart = Math.floor(Math.min(tl.lat, br.lat) / step) * step;
-    var latEnd = Math.ceil(Math.max(tl.lat, br.lat) / step) * step;
-    for (var lat = latStart; lat <= latEnd + 1e-9; lat += step) {
-      var ptY = map.latLngToContainerPoint(lat, tl.lng);
+    let latStart = Math.floor(Math.min(tl.lat, br.lat) / step) * step;
+    let latEnd = Math.ceil(Math.max(tl.lat, br.lat) / step) * step;
+    for (let lat = latStart; lat <= latEnd + 1e-9; lat += step) {
+      let ptY = map.latLngToContainerPoint(lat, tl.lng);
       ctx.beginPath();
       ctx.moveTo(0, Math.round(ptY.y) + 0.5);
       ctx.lineTo(w, Math.round(ptY.y) + 0.5);
@@ -171,61 +184,62 @@
     }
   };
 
+  /** Reconcile visible XYZ tile `<img>` nodes and CSS 3D transforms for the current viewport. */
   TileLayer.prototype._update = function () {
-    var map = this._map;
+    let map = this._map;
     if (!map || !this._container) return;
     if (this.options.isGrid) {
       this._renderGrid();
       return;
     }
-    var w = map._width;
-    var h = map._height;
+    let w = map._width;
+    let h = map._height;
     if (w <= 0 || h <= 0) return;
 
-    var z = map._zoom;
-    var zInt = Math.max(this.options.minZoom, Math.min(this.options.maxZoom, Math.round(z)));
-    var nativeZ = Math.min(zInt, this.options.maxNativeZoom || zInt);
-    var scale = Math.pow(2, z - nativeZ);
-    var tileSpanPx = TILE_SIZE * scale;
-    var maxTileIdx = Math.pow(2, nativeZ);
+    let z = map._zoom;
+    let zInt = Math.max(this.options.minZoom, Math.min(this.options.maxZoom, Math.round(z)));
+    let nativeZ = Math.min(zInt, this.options.maxNativeZoom || zInt);
+    let scale = Math.pow(2, z - nativeZ);
+    let tileSpanPx = TILE_SIZE * scale;
+    let maxTileIdx = Math.pow(2, nativeZ);
 
-    var centerWorld = latLngToWorld(map._center.lat, map._center.lng, nativeZ);
-    var halfW = (w / 2.0) / scale;
-    var halfH = (h / 2.0) / scale;
+    let centerWorld = latLngToWorld(map._center.lat, map._center.lng, nativeZ);
+    let halfW = (w / 2.0) / scale;
+    let halfH = (h / 2.0) / scale;
 
-    var minWorldX = centerWorld.x - halfW;
-    var maxWorldX = centerWorld.x + halfW;
-    var minWorldY = centerWorld.y - halfH;
-    var maxWorldY = centerWorld.y + halfH;
+    let minWorldX = centerWorld.x - halfW;
+    let maxWorldX = centerWorld.x + halfW;
+    let minWorldY = centerWorld.y - halfH;
+    let maxWorldY = centerWorld.y + halfH;
 
-    var minTx = Math.floor(minWorldX / TILE_SIZE);
-    var maxTx = Math.floor(maxWorldX / TILE_SIZE);
-    var minTy = Math.max(0, Math.floor(minWorldY / TILE_SIZE));
-    var maxTy = Math.min(maxTileIdx - 1, Math.floor(maxWorldY / TILE_SIZE));
+    let minTx = Math.floor(minWorldX / TILE_SIZE);
+    let maxTx = Math.floor(maxWorldX / TILE_SIZE);
+    let minTy = Math.max(0, Math.floor(minWorldY / TILE_SIZE));
+    let maxTy = Math.min(maxTileIdx - 1, Math.floor(maxWorldY / TILE_SIZE));
 
-    var activeKeys = new Set();
-    for (var ty = minTy; ty <= maxTy; ty++) {
-      for (var tx = minTx; tx <= maxTx; tx++) {
-        var wrappedX = ((tx % maxTileIdx) + maxTileIdx) % maxTileIdx;
-        var key = nativeZ + "/" + tx + "/" + ty;
+    let activeKeys = new Set();
+    for (let ty = minTy; ty <= maxTy; ty++) {
+      for (let tx = minTx; tx <= maxTx; tx++) {
+        let wrappedX = ((tx % maxTileIdx) + maxTileIdx) % maxTileIdx;
+        let key = nativeZ + "/" + tx + "/" + ty;
         activeKeys.add(key);
-        var img = this._tiles.get(key);
+        let img = this._tiles.get(key);
         if (!img) {
           img = document.createElement("img");
-          img.className = "leaflet-tile";
+          img.className = "cairn-map-tile";
           img.alt = "";
           img.decoding = "async";
           img.referrerPolicy = "no-referrer-when-downgrade";
-          var subs = this.options.subdomains || ["a", "b", "c"];
-          var s = subs[Math.abs(tx + ty) % subs.length];
-          var url = this.urlTemplate
+          let subs = this.options.subdomains || ["a", "b", "c"];
+          let s = subs[Math.abs(tx + ty) % subs.length];
+          let url = this.urlTemplate
             .replace("{s}", s)
             .replace("{z}", String(nativeZ))
             .replace("{x}", String(wrappedX))
             .replace("{y}", String(ty));
           (function (tileEl) {
             tileEl.onload = function () {
-              tileEl.classList.add("leaflet-tile-loaded");
+              tileEl.classList.add("cairn-map-tile-loaded");
             };
             tileEl.onerror = function () {
               tileEl.style.display = "none";
@@ -235,16 +249,16 @@
           this._container.appendChild(img);
           this._tiles.set(key, img);
         }
-        var screenX = (tx * TILE_SIZE - centerWorld.x) * scale + w / 2.0;
-        var screenY = (ty * TILE_SIZE - centerWorld.y) * scale + h / 2.0;
-        var pxSize = Math.ceil(tileSpanPx + 0.75);
+        let screenX = (tx * TILE_SIZE - centerWorld.x) * scale + w / 2.0;
+        let screenY = (ty * TILE_SIZE - centerWorld.y) * scale + h / 2.0;
+        let pxSize = Math.ceil(tileSpanPx + 0.75);
         img.style.width = pxSize + "px";
         img.style.height = pxSize + "px";
         img.style.transform = "translate3d(" + screenX.toFixed(2) + "px," + screenY.toFixed(2) + "px,0)";
       }
     }
 
-    var self = this;
+    let self = this;
     this._tiles.forEach(function (tileEl, key) {
       if (!activeKeys.has(key)) {
         if (tileEl.parentNode) tileEl.parentNode.removeChild(tileEl);
@@ -253,48 +267,56 @@
     });
   };
 
+  /** Construct a composite container managing a list of child map layers as a unit. */
   function LayerGroup(layers) {
     this._layers = [];
     this._map = null;
     if (Array.isArray(layers)) {
-      for (var i = 0; i < layers.length; i++) this.addLayer(layers[i]);
+      for (let i = 0; i < layers.length; i++) this.addLayer(layers[i]);
     }
   }
+  /** Append `layer` to this group and mount it if the group is already on a map. */
   LayerGroup.prototype.addLayer = function (layer) {
     if (!layer) return this;
     this._layers.push(layer);
     if (this._map) this._map.addLayer(layer);
     return this;
   };
+  /** Unmount and remove all child layers from this group. */
   LayerGroup.prototype.clearLayers = function () {
     if (this._map) {
-      for (var i = 0; i < this._layers.length; i++) {
+      for (let i = 0; i < this._layers.length; i++) {
         this._map.removeLayer(this._layers[i]);
       }
     }
     this._layers = [];
     return this;
   };
+  /** Mount this layer group onto `map` and return `this`. */
   LayerGroup.prototype.addTo = function (map) {
     map.addLayer(this);
     return this;
   };
+  /** Mount every child layer in this group onto `map`. */
   LayerGroup.prototype._onAdd = function (map) {
     this._map = map;
-    for (var i = 0; i < this._layers.length; i++) {
+    for (let i = 0; i < this._layers.length; i++) {
       map.addLayer(this._layers[i]);
     }
   };
+  /** Unmount every child layer in this group from its active map. */
   LayerGroup.prototype._onRemove = function () {
     if (this._map) {
-      for (var i = 0; i < this._layers.length; i++) {
+      for (let i = 0; i < this._layers.length; i++) {
         this._map.removeLayer(this._layers[i]);
       }
     }
     this._map = null;
   };
+  /** No-op group update hook (individual child layers update directly on the map). */
   LayerGroup.prototype._update = function () {};
 
+  /** Construct an SVG vector polyline or filled polygon overlay from `[lat, lng]` vertices. */
   function Polyline(latlngs, options) {
     this.latlngs = latlngs || [];
     this.options = Object.assign({
@@ -312,17 +334,20 @@
     this._path = null;
     this._handlers = {};
   }
+  /** Register an event listener (`click`, etc.) on this SVG path. */
   Polyline.prototype.on = function (evt, fn) {
     this._handlers[evt] = fn;
     return this;
   };
+  /** Mount this vector path onto `map` and return `this`. */
   Polyline.prototype.addTo = function (map) {
     map.addLayer(this);
     return this;
   };
+  /** Create the `<path>` element inside the shared map overlay `<svg>` layer. */
   Polyline.prototype._onAdd = function (map) {
     this._map = map;
-    var path = document.createElementNS(SVG_NS, "path");
+    let path = document.createElementNS(SVG_NS, "path");
     path.setAttribute("fill", this.options.fill ? (this.options.fillColor || this.options.color) : "none");
     if (this.options.fill) {
       path.setAttribute("fill-opacity", String(this.options.fillOpacity));
@@ -335,14 +360,14 @@
     if (this.options.dashArray) {
       path.setAttribute("stroke-dasharray", this.options.dashArray);
     }
-    var cls = [];
+    let cls = [];
     if (this.options.interactive) {
-      cls.push(this.options.fill ? "leaflet-wedge-interactive" : "leaflet-interactive");
+      cls.push(this.options.fill ? "cairn-map-wedge-interactive" : "cairn-map-interactive");
     }
     if (this.options.className) cls.push(this.options.className);
     if (cls.length) path.setAttribute("class", cls.join(" "));
 
-    var self = this;
+    let self = this;
     Object.keys(this._handlers).forEach(function (evName) {
       path.addEventListener(evName, function (e) {
         e.stopPropagation();
@@ -354,6 +379,7 @@
     map._svg.appendChild(path);
     this._update();
   };
+  /** Remove this `<path>` element from the map overlay `<svg>`. */
   Polyline.prototype._onRemove = function () {
     if (this._path && this._path.parentNode) {
       this._path.parentNode.removeChild(this._path);
@@ -361,6 +387,7 @@
     this._path = null;
     this._map = null;
   };
+  /** Update stroke/fill style properties on the mounted SVG `<path>`. */
   Polyline.prototype.setStyle = function (style) {
     Object.assign(this.options, style || {});
     if (this._path) {
@@ -376,26 +403,29 @@
     }
     return this;
   };
+  /** Move this SVG `<path>` to the top of the vector overlay stacking order. */
   Polyline.prototype.bringToFront = function () {
     if (this._path && this._path.parentNode) {
       this._path.parentNode.appendChild(this._path);
     }
     return this;
   };
+  /** Project `[lat, lng]` vertices into viewport container coordinates and update `d`. */
   Polyline.prototype._update = function () {
     if (!this._map || !this._path || !this.latlngs.length) return;
-    var parts = [];
-    for (var i = 0; i < this.latlngs.length; i++) {
-      var pt = this.latlngs[i];
-      var lat = Array.isArray(pt) ? pt[0] : pt.lat;
-      var lng = Array.isArray(pt) ? pt[1] : pt.lng;
-      var p = this._map.latLngToContainerPoint(lat, lng);
+    let parts = [];
+    for (let i = 0; i < this.latlngs.length; i++) {
+      let pt = this.latlngs[i];
+      let lat = Array.isArray(pt) ? pt[0] : pt.lat;
+      let lng = Array.isArray(pt) ? pt[1] : pt.lng;
+      let p = this._map.latLngToContainerPoint(lat, lng);
       parts.push((i === 0 ? "M" : "L") + p.x.toFixed(1) + "," + p.y.toFixed(1));
     }
     if (this.options.fill && parts.length > 2) parts.push("Z");
     this._path.setAttribute("d", parts.join(" "));
   };
 
+  /** Construct an HTML `divIcon` pin marker anchored at `[lat, lng]`. */
   function Marker(latlng, options) {
     this._lat = Array.isArray(latlng) ? latlng[0] : latlng.lat;
     this._lng = Array.isArray(latlng) ? latlng[1] : latlng.lng;
@@ -408,27 +438,32 @@
     this._el = null;
     this._handlers = {};
   }
+  /** Register a DOM event handler (`click`, etc.) on this marker. */
   Marker.prototype.on = function (evt, fn) {
     this._handlers[evt] = fn;
     return this;
   };
+  /** Mount this HTML marker onto `map` and return `this`. */
   Marker.prototype.addTo = function (map) {
     map.addLayer(this);
     return this;
   };
+  /** Move this marker to a new `[lat, lng]` position and update its transform. */
   Marker.prototype.setLatLng = function (latlng) {
     this._lat = Array.isArray(latlng) ? latlng[0] : latlng.lat;
     this._lng = Array.isArray(latlng) ? latlng[1] : latlng.lng;
     this._update();
     return this;
   };
+  /** Return the mounted marker DOM element (or `null` before mounting). */
   Marker.prototype.getElement = function () {
     return this._el;
   };
+  /** Create the positioned marker DOM node inside the map marker pane. */
   Marker.prototype._onAdd = function (map) {
     this._map = map;
-    var el = document.createElement("div");
-    el.className = "leaflet-marker-el";
+    let el = document.createElement("div");
+    el.className = "cairn-map-marker-el";
     if (this.options.icon && this.options.icon.className) {
       el.className += " " + this.options.icon.className;
     }
@@ -436,7 +471,7 @@
     if (this.options.icon && this.options.icon.html !== undefined) {
       el.innerHTML = this.options.icon.html;
     }
-    var self = this;
+    let self = this;
     Object.keys(this._handlers).forEach(function (evName) {
       el.addEventListener(evName, function (e) {
         e.stopPropagation();
@@ -447,6 +482,7 @@
     map._markerPane.appendChild(el);
     this._update();
   };
+  /** Detach the marker DOM node from the map marker pane. */
   Marker.prototype._onRemove = function () {
     if (this._el && this._el.parentNode) {
       this._el.parentNode.removeChild(this._el);
@@ -454,15 +490,17 @@
     this._el = null;
     this._map = null;
   };
+  /** Position the marker DOM node at its projected viewport pixel coordinates. */
   Marker.prototype._update = function () {
     if (!this._map || !this._el) return;
-    var p = this._map.latLngToContainerPoint(this._lat, this._lng);
+    let p = this._map.latLngToContainerPoint(this._lat, this._lng);
     this._el.style.zIndex = String(Math.round(p.y) + (this.options.zIndexOffset || 0));
     this._el.style.transform = "translate3d(" + p.x.toFixed(1) + "px," + p.y.toFixed(1) + "px,0) translate(-50%,-50%)";
   };
 
-  function CairnMap(containerOrId, options) {
-    var el = typeof containerOrId === "string" ? document.getElementById(containerOrId) : containerOrId;
+  /** Construct an interactive 2D slippy map viewport inside `containerOrId`. */
+  function CairnMapViewport(containerOrId, options) {
+    let el = typeof containerOrId === "string" ? document.getElementById(containerOrId) : containerOrId;
     if (!el) throw new Error("Map container not found");
     this._container = el;
     this.options = Object.assign({
@@ -481,23 +519,23 @@
     this._animFrame = null;
     this._handlers = {};
 
-    el.classList.add("leaflet-container");
+    el.classList.add("cairn-map-container");
     el.innerHTML = "";
 
     this._tilePane = document.createElement("div");
-    this._tilePane.className = "leaflet-pane leaflet-tile-pane";
+    this._tilePane.className = "cairn-map-pane cairn-map-tile-pane";
 
     this._overlayPane = document.createElement("div");
-    this._overlayPane.className = "leaflet-pane leaflet-overlay-pane";
+    this._overlayPane.className = "cairn-map-pane cairn-map-overlay-pane";
     this._svg = document.createElementNS(SVG_NS, "svg");
-    this._svg.setAttribute("class", "leaflet-svg-layer");
+    this._svg.setAttribute("class", "cairn-map-svg-layer");
     this._overlayPane.appendChild(this._svg);
 
     this._markerPane = document.createElement("div");
-    this._markerPane.className = "leaflet-pane leaflet-marker-pane";
+    this._markerPane.className = "cairn-map-pane cairn-map-marker-pane";
 
     this._uiPane = document.createElement("div");
-    this._uiPane.className = "leaflet-ui-pane";
+    this._uiPane.className = "cairn-map-ui-pane";
 
     el.appendChild(this._tilePane);
     el.appendChild(this._overlayPane);
@@ -510,7 +548,7 @@
     this._buildControls();
     this._bindInteractions();
 
-    var self = this;
+    let self = this;
     if (typeof ResizeObserver !== "undefined") {
       this._ro = new ResizeObserver(function () {
         self.invalidateSize();
@@ -523,29 +561,32 @@
     }
   }
 
-  CairnMap.prototype.on = function (evt, fn) {
+  /** Subscribe listener `fn` to map lifecycle/UI event `evt`. */
+  CairnMapViewport.prototype.on = function (evt, fn) {
     if (!this._handlers[evt]) this._handlers[evt] = [];
     this._handlers[evt].push(fn);
     return this;
   };
 
-  CairnMap.prototype._fire = function (evt, data) {
-    var list = this._handlers[evt];
+  /** Dispatch map event `evt` with `data` to all registered listeners. */
+  CairnMapViewport.prototype._fire = function (evt, data) {
+    let list = this._handlers[evt];
     if (!list) return;
-    for (var i = 0; i < list.length; i++) list[i](data || {});
+    for (let i = 0; i < list.length; i++) list[i](data || {});
   };
 
-  CairnMap.prototype._buildControls = function () {
-    var self = this;
-    var tl = document.createElement("div");
-    tl.className = "leaflet-ctrl-top-left";
+  /** Create zoom/fit controls, dynamic scale bar, attribution pill, and top-right slot. */
+  CairnMapViewport.prototype._buildControls = function () {
+    let self = this;
+    let tl = document.createElement("div");
+    tl.className = "cairn-map-ctrl-top-left";
 
-    var zg = document.createElement("div");
-    zg.className = "leaflet-zoom-group";
+    let zg = document.createElement("div");
+    zg.className = "cairn-map-zoom-group";
 
-    var btnIn = document.createElement("button");
+    let btnIn = document.createElement("button");
     btnIn.type = "button";
-    btnIn.className = "leaflet-btn";
+    btnIn.className = "cairn-map-btn";
     btnIn.title = "Zoom in";
     btnIn.setAttribute("aria-label", "Zoom in");
     btnIn.textContent = "+";
@@ -553,9 +594,9 @@
       self.setZoom(Math.min(self.options.maxZoom, Math.round(self._zoom + 1)));
     });
 
-    var btnOut = document.createElement("button");
+    let btnOut = document.createElement("button");
     btnOut.type = "button";
-    btnOut.className = "leaflet-btn";
+    btnOut.className = "cairn-map-btn";
     btnOut.title = "Zoom out";
     btnOut.setAttribute("aria-label", "Zoom out");
     btnOut.textContent = "−";
@@ -563,9 +604,9 @@
       self.setZoom(Math.max(self.options.minZoom, Math.round(self._zoom - 1)));
     });
 
-    var btnFit = document.createElement("button");
+    let btnFit = document.createElement("button");
     btnFit.type = "button";
-    btnFit.className = "leaflet-btn";
+    btnFit.className = "cairn-map-btn";
     btnFit.title = "Reset view to active bounds";
     btnFit.setAttribute("aria-label", "Reset view");
     btnFit.textContent = "⊡";
@@ -579,18 +620,18 @@
     tl.appendChild(zg);
 
     this._topRight = document.createElement("div");
-    this._topRight.className = "leaflet-ctrl-top-right";
+    this._topRight.className = "cairn-map-ctrl-top-right";
 
-    var bl = document.createElement("div");
-    bl.className = "leaflet-ctrl-bottom-left";
+    let bl = document.createElement("div");
+    bl.className = "cairn-map-ctrl-bottom-left";
     this._scaleEl = document.createElement("div");
-    this._scaleEl.className = "leaflet-scale-box";
+    this._scaleEl.className = "cairn-map-scale-box";
     bl.appendChild(this._scaleEl);
 
-    var br = document.createElement("div");
-    br.className = "leaflet-ctrl-bottom-right";
+    let br = document.createElement("div");
+    br.className = "cairn-map-ctrl-bottom-right";
     this._attribEl = document.createElement("div");
-    this._attribEl.className = "leaflet-attrib";
+    this._attribEl.className = "cairn-map-attrib";
     br.appendChild(this._attribEl);
 
     this._uiPane.appendChild(tl);
@@ -599,34 +640,37 @@
     this._uiPane.appendChild(br);
   };
 
-  CairnMap.prototype.getTopRightControlSlot = function () {
+  /** Return the top-right UI control container used for the basemap `<select>`. */
+  CairnMapViewport.prototype.getTopRightControlSlot = function () {
     return this._topRight;
   };
 
-  CairnMap.prototype.setAttribution = function (text) {
+  /** Update the bottom-right map attribution text. */
+  CairnMapViewport.prototype.setAttribution = function (text) {
     if (this._attribEl) this._attribEl.textContent = text || "";
   };
 
-  CairnMap.prototype._bindInteractions = function () {
-    var self = this;
-    var el = this._container;
-    var dragging = false;
-    var lastX = 0;
-    var lastY = 0;
+  /** Bind mouse drag, wheel zoom, double-click zoom, and 1/2-finger touch pan/pinch handlers. */
+  CairnMapViewport.prototype._bindInteractions = function () {
+    let self = this;
+    let el = this._container;
+    let dragging = false;
+    let lastX = 0;
+    let lastY = 0;
 
     el.addEventListener("mousedown", function (e) {
-      if (e.button !== 0 || e.target.closest(".leaflet-ui-pane") || e.target.closest(".leaflet-marker-el")) return;
+      if (e.button !== 0 || e.target.closest(".cairn-map-ui-pane") || e.target.closest(".cairn-map-marker-el")) return;
       self._cancelAnim();
       dragging = true;
       lastX = e.clientX;
       lastY = e.clientY;
-      el.classList.add("leaflet-dragging");
+      el.classList.add("cairn-map-dragging");
     });
 
     window.addEventListener("mousemove", function (e) {
       if (!dragging) return;
-      var dx = e.clientX - lastX;
-      var dy = e.clientY - lastY;
+      let dx = e.clientX - lastX;
+      let dy = e.clientY - lastY;
       lastX = e.clientX;
       lastY = e.clientY;
       self.panBy(-dx, -dy);
@@ -635,28 +679,28 @@
     window.addEventListener("mouseup", function () {
       if (!dragging) return;
       dragging = false;
-      el.classList.remove("leaflet-dragging");
+      el.classList.remove("cairn-map-dragging");
     });
 
     el.addEventListener("dblclick", function (e) {
-      if (e.target.closest(".leaflet-ui-pane") || e.target.closest(".leaflet-marker-el")) return;
-      var rect = el.getBoundingClientRect();
+      if (e.target.closest(".cairn-map-ui-pane") || e.target.closest(".cairn-map-marker-el")) return;
+      let rect = el.getBoundingClientRect();
       self.zoomAroundPoint(e.clientX - rect.left, e.clientY - rect.top, Math.min(self.options.maxZoom, self._zoom + 1));
     });
 
     el.addEventListener("wheel", function (e) {
       e.preventDefault();
       self._cancelAnim();
-      var rect = el.getBoundingClientRect();
-      var delta = -e.deltaY * 0.0025;
+      let rect = el.getBoundingClientRect();
+      let delta = -e.deltaY * 0.0025;
       delta = clamp(delta, -0.85, 0.85);
-      var targetZ = clamp(self._zoom + delta, self.options.minZoom, self.options.maxZoom);
+      let targetZ = clamp(self._zoom + delta, self.options.minZoom, self.options.maxZoom);
       self.zoomAroundPoint(e.clientX - rect.left, e.clientY - rect.top, targetZ);
     }, { passive: false });
 
-    var pinchDist = 0;
+    let pinchDist = 0;
     el.addEventListener("touchstart", function (e) {
-      if (e.target.closest(".leaflet-ui-pane") || e.target.closest(".leaflet-marker-el")) return;
+      if (e.target.closest(".cairn-map-ui-pane") || e.target.closest(".cairn-map-marker-el")) return;
       self._cancelAnim();
       if (e.touches.length === 1) {
         dragging = true;
@@ -673,21 +717,21 @@
 
     el.addEventListener("touchmove", function (e) {
       if (e.touches.length === 1 && dragging) {
-        var dx = e.touches[0].clientX - lastX;
-        var dy = e.touches[0].clientY - lastY;
+        let dx = e.touches[0].clientX - lastX;
+        let dy = e.touches[0].clientY - lastY;
         lastX = e.touches[0].clientX;
         lastY = e.touches[0].clientY;
         self.panBy(-dx, -dy);
       } else if (e.touches.length === 2 && pinchDist > 0) {
-        var dist = Math.hypot(
+        let dist = Math.hypot(
           e.touches[0].clientX - e.touches[1].clientX,
           e.touches[0].clientY - e.touches[1].clientY
         );
         if (dist > 8) {
-          var rect = el.getBoundingClientRect();
-          var mx = 0.5 * (e.touches[0].clientX + e.touches[1].clientX) - rect.left;
-          var my = 0.5 * (e.touches[0].clientY + e.touches[1].clientY) - rect.top;
-          var zDelta = Math.log2(dist / pinchDist);
+          let rect = el.getBoundingClientRect();
+          let mx = 0.5 * (e.touches[0].clientX + e.touches[1].clientX) - rect.left;
+          let my = 0.5 * (e.touches[0].clientY + e.touches[1].clientY) - rect.top;
+          let zDelta = Math.log2(dist / pinchDist);
           pinchDist = dist;
           self.zoomAroundPoint(mx, my, clamp(self._zoom + zDelta, self.options.minZoom, self.options.maxZoom));
         }
@@ -700,16 +744,18 @@
     });
   };
 
-  CairnMap.prototype._cancelAnim = function () {
+  /** Cancel any active `flyToBounds` `requestAnimationFrame` transition. */
+  CairnMapViewport.prototype._cancelAnim = function () {
     if (this._animFrame) {
       cancelAnimationFrame(this._animFrame);
       this._animFrame = null;
     }
   };
 
-  CairnMap.prototype.invalidateSize = function () {
-    var w = this._container.clientWidth;
-    var h = this._container.clientHeight;
+  /** Re-measure container dimensions and redraw all active layers. */
+  CairnMapViewport.prototype.invalidateSize = function () {
+    let w = this._container.clientWidth;
+    let h = this._container.clientHeight;
     if (w > 0 && h > 0) {
       this._width = w;
       this._height = h;
@@ -718,45 +764,51 @@
     return this;
   };
 
-  CairnMap.prototype.latLngToContainerPoint = function (lat, lng) {
-    var cw = latLngToWorld(this._center.lat, this._center.lng, this._zoom);
-    var pw = latLngToWorld(lat, lng, this._zoom);
+  /** Convert WGS84 `(lat, lng)` to viewport container pixel `{x, y}`. */
+  CairnMapViewport.prototype.latLngToContainerPoint = function (lat, lng) {
+    let cw = latLngToWorld(this._center.lat, this._center.lng, this._zoom);
+    let pw = latLngToWorld(lat, lng, this._zoom);
     return {
       x: pw.x - cw.x + this._width / 2.0,
       y: pw.y - cw.y + this._height / 2.0
     };
   };
 
-  CairnMap.prototype.containerPointToLatLng = function (x, y) {
-    var cw = latLngToWorld(this._center.lat, this._center.lng, this._zoom);
+  /** Convert viewport container pixel `(x, y)` to WGS84 `{lat, lng}`. */
+  CairnMapViewport.prototype.containerPointToLatLng = function (x, y) {
+    let cw = latLngToWorld(this._center.lat, this._center.lng, this._zoom);
     return worldToLatLng(cw.x + (x - this._width / 2.0), cw.y + (y - this._height / 2.0), this._zoom);
   };
 
-  CairnMap.prototype.panBy = function (dx, dy) {
-    var cw = latLngToWorld(this._center.lat, this._center.lng, this._zoom);
+  /** Pan the map center by `(dx, dy)` viewport pixels and redraw. */
+  CairnMapViewport.prototype.panBy = function (dx, dy) {
+    let cw = latLngToWorld(this._center.lat, this._center.lng, this._zoom);
     this._center = worldToLatLng(cw.x + dx, cw.y + dy, this._zoom);
     this._redraw();
     return this;
   };
 
-  CairnMap.prototype.zoomAroundPoint = function (px, py, targetZoom) {
-    var anchor = this.containerPointToLatLng(px, py);
+  /** Zoom to `targetZoom` while keeping container pixel `(px, py)` anchored. */
+  CairnMapViewport.prototype.zoomAroundPoint = function (px, py, targetZoom) {
+    let anchor = this.containerPointToLatLng(px, py);
     this._zoom = clamp(targetZoom, this.options.minZoom, this.options.maxZoom);
-    var aw = latLngToWorld(anchor.lat, anchor.lng, this._zoom);
-    var cwX = aw.x - (px - this._width / 2.0);
-    var cwY = aw.y - (py - this._height / 2.0);
+    let aw = latLngToWorld(anchor.lat, anchor.lng, this._zoom);
+    let cwX = aw.x - (px - this._width / 2.0);
+    let cwY = aw.y - (py - this._height / 2.0);
     this._center = worldToLatLng(cwX, cwY, this._zoom);
     this._redraw();
     return this;
   };
 
-  CairnMap.prototype.setZoom = function (z) {
+  /** Clamp and apply zoom level `z` around the current center. */
+  CairnMapViewport.prototype.setZoom = function (z) {
     this._zoom = clamp(z, this.options.minZoom, this.options.maxZoom);
     this._redraw();
     return this;
   };
 
-  CairnMap.prototype.setView = function (center, zoom) {
+  /** Jump immediately to `center` and optional `zoom`. */
+  CairnMapViewport.prototype.setView = function (center, zoom) {
     this._cancelAnim();
     this._center = {
       lat: Array.isArray(center) ? center[0] : center.lat,
@@ -769,55 +821,59 @@
     return this;
   };
 
-  CairnMap.prototype._computeBoundsView = function (bounds, options) {
-    var opts = Object.assign({ padding: [44, 44], maxZoom: 17.2 }, options || {});
-    var padX = Array.isArray(opts.padding) ? opts.padding[0] : opts.padding;
-    var padY = Array.isArray(opts.padding) ? opts.padding[1] : opts.padding;
-    var availW = Math.max(80, this._width - 2 * padX);
-    var availH = Math.max(80, this._height - 2 * padY);
+  /** Compute `{center, zoom}` fitting `bounds` inside padded viewport dimensions. */
+  CairnMapViewport.prototype._computeBoundsView = function (bounds, options) {
+    let opts = Object.assign({ padding: [44, 44], maxZoom: 17.2 }, options || {});
+    let padX = Array.isArray(opts.padding) ? opts.padding[0] : opts.padding;
+    let padY = Array.isArray(opts.padding) ? opts.padding[1] : opts.padding;
+    let availW = Math.max(80, this._width - 2 * padX);
+    let availH = Math.max(80, this._height - 2 * padY);
 
-    var nw0 = latLngToWorld(bounds.maxLat, bounds.minLng, 0);
-    var se0 = latLngToWorld(bounds.minLat, bounds.maxLng, 0);
-    var spanX = Math.max(1e-6, Math.abs(se0.x - nw0.x));
-    var spanY = Math.max(1e-6, Math.abs(se0.y - nw0.y));
+    let nw0 = latLngToWorld(bounds.maxLat, bounds.minLng, 0);
+    let se0 = latLngToWorld(bounds.minLat, bounds.maxLng, 0);
+    let spanX = Math.max(1e-6, Math.abs(se0.x - nw0.x));
+    let spanY = Math.max(1e-6, Math.abs(se0.y - nw0.y));
 
-    var zx = Math.log2(availW / spanX);
-    var zy = Math.log2(availH / spanY);
-    var z = clamp(Math.min(zx, zy, opts.maxZoom), this.options.minZoom, this.options.maxZoom);
-    var midWorld0X = 0.5 * (nw0.x + se0.x);
-    var midWorld0Y = 0.5 * (nw0.y + se0.y);
-    var center = worldToLatLng(midWorld0X, midWorld0Y, 0);
+    let zx = Math.log2(availW / spanX);
+    let zy = Math.log2(availH / spanY);
+    let z = clamp(Math.min(zx, zy, opts.maxZoom), this.options.minZoom, this.options.maxZoom);
+    let midWorld0X = 0.5 * (nw0.x + se0.x);
+    let midWorld0Y = 0.5 * (nw0.y + se0.y);
+    let center = worldToLatLng(midWorld0X, midWorld0Y, 0);
     return { center: center, zoom: z };
   };
 
-  CairnMap.prototype.fitBounds = function (boundsInput, options) {
-    var b = boundsInput instanceof LatLngBounds ? boundsInput : new LatLngBounds(boundsInput);
+  /** Fit `boundsInput` immediately without animation. */
+  CairnMapViewport.prototype.fitBounds = function (boundsInput, options) {
+    let b = boundsInput instanceof LatLngBounds ? boundsInput : new LatLngBounds(boundsInput);
     if (!b.isValid()) return this;
-    var target = this._computeBoundsView(b, options);
+    let target = this._computeBoundsView(b, options);
     return this.setView(target.center, target.zoom);
   };
 
-  CairnMap.prototype.flyToBounds = function (boundsInput, options) {
-    var b = boundsInput instanceof LatLngBounds ? boundsInput : new LatLngBounds(boundsInput);
+  /** Animate viewport smoothly to `boundsInput` (respecting `prefers-reduced-motion`). */
+  CairnMapViewport.prototype.flyToBounds = function (boundsInput, options) {
+    let b = boundsInput instanceof LatLngBounds ? boundsInput : new LatLngBounds(boundsInput);
     if (!b.isValid()) return this;
-    var opts = Object.assign({ duration: 0.42 }, options || {});
-    var target = this._computeBoundsView(b, opts);
-    var reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    let opts = Object.assign({ duration: 0.42 }, options || {});
+    let target = this._computeBoundsView(b, opts);
+    let reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (reduced || opts.duration <= 0.05) {
       return this.setView(target.center, target.zoom);
     }
 
     this._cancelAnim();
-    var startLat = this._center.lat;
-    var startLng = this._center.lng;
-    var startZ = this._zoom;
-    var t0 = performance.now();
-    var durMs = opts.duration * 1000.0;
-    var self = this;
+    let startLat = this._center.lat;
+    let startLng = this._center.lng;
+    let startZ = this._zoom;
+    let t0 = performance.now();
+    let durMs = opts.duration * 1000.0;
+    let self = this;
 
+    /** Advance cubic ease-out `flyToBounds` interpolation frame at timestamp `now`. */
     function step(now) {
-      var u = clamp((now - t0) / durMs, 0, 1);
-      var ease = 1 - Math.pow(1 - u, 3);
+      let u = clamp((now - t0) / durMs, 0, 1);
+      let ease = 1 - Math.pow(1 - u, 3);
       self._center = {
         lat: startLat + (target.center.lat - startLat) * ease,
         lng: startLng + (target.center.lng - startLng) * ease
@@ -834,40 +890,43 @@
     return this;
   };
 
-  CairnMap.prototype.addLayer = function (layer) {
+  /** Mount `layer` onto this map if not already present. */
+  CairnMapViewport.prototype.addLayer = function (layer) {
     if (!layer || this._layers.has(layer)) return this;
     this._layers.add(layer);
     if (layer._onAdd) layer._onAdd(this);
     return this;
   };
 
-  CairnMap.prototype.removeLayer = function (layer) {
+  /** Unmount and remove `layer` from this map. */
+  CairnMapViewport.prototype.removeLayer = function (layer) {
     if (!layer || !this._layers.has(layer)) return this;
     if (layer._onRemove) layer._onRemove(this);
     this._layers.delete(layer);
     return this;
   };
 
-  CairnMap.prototype._updateScaleBar = function () {
+  /** Recompute imperial (`ft` / `mi`) ground-resolution scale bar width and label. */
+  CairnMapViewport.prototype._updateScaleBar = function () {
     if (!this._scaleEl) return;
-    var metersPerPx = (Math.cos((this._center.lat * Math.PI) / 180.0) * 2.0 * Math.PI * EARTH_R) / (TILE_SIZE * Math.pow(2, this._zoom));
-    var maxMeters = metersPerPx * 105;
-    var feet = maxMeters * 3.2808399;
-    var label = "";
-    var barPx = 80;
+    let metersPerPx = (Math.cos((this._center.lat * Math.PI) / 180.0) * 2.0 * Math.PI * EARTH_R) / (TILE_SIZE * Math.pow(2, this._zoom));
+    let maxMeters = metersPerPx * 105;
+    let feet = maxMeters * 3.2808399;
+    let label = "";
+    let barPx = 80;
     if (feet >= 5280 * 0.4) {
-      var miles = feet / 5280.0;
-      var niceMi = [0.25, 0.5, 1, 2, 5, 10, 20, 50, 100];
-      var chosenMi = niceMi[0];
-      for (var i = 0; i < niceMi.length; i++) {
+      let miles = feet / 5280.0;
+      let niceMi = [0.25, 0.5, 1, 2, 5, 10, 20, 50, 100];
+      let chosenMi = niceMi[0];
+      for (let i = 0; i < niceMi.length; i++) {
         if (niceMi[i] <= miles) chosenMi = niceMi[i];
       }
       barPx = Math.round((chosenMi * 1609.344) / metersPerPx);
       label = chosenMi + " mi";
     } else {
-      var niceFt = [50, 100, 200, 500, 1000, 2000];
-      var chosenFt = niceFt[0];
-      for (var j = 0; j < niceFt.length; j++) {
+      let niceFt = [50, 100, 200, 500, 1000, 2000];
+      let chosenFt = niceFt[0];
+      for (let j = 0; j < niceFt.length; j++) {
         if (niceFt[j] <= feet) chosenFt = niceFt[j];
       }
       barPx = Math.round((chosenFt / 3.2808399) / metersPerPx);
@@ -877,8 +936,9 @@
     this._scaleEl.textContent = label;
   };
 
-  CairnMap.prototype._redraw = function () {
-    var attrib = "";
+  /** Redraw all mounted layers, attribution text, and dynamic scale bar. */
+  CairnMapViewport.prototype._redraw = function () {
+    let attrib = "";
     this._layers.forEach(function (layer) {
       if (layer._update) layer._update();
       if (layer.options && layer.options.attribution && !attrib) {
@@ -889,9 +949,8 @@
     this._updateScaleBar();
   };
 
-  global.L = {
-    version: "1.9.4-cairn-2d",
-    map: function (id, opts) { return new CairnMap(id, opts); },
+  global.CairnMap = {
+    map: function (id, opts) { return new CairnMapViewport(id, opts); },
     tileLayer: function (url, opts) { return new TileLayer(url, opts); },
     gridLayer: function (opts) { return new TileLayer("", Object.assign({ isGrid: true }, opts || {})); },
     layerGroup: function (layers) { return new LayerGroup(layers); },

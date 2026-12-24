@@ -1,0 +1,67 @@
+# trips/<slug>/fuel_log.yml — Pack mass, water carry & backcountry ration ledger (gitignored)
+# Inherits shared/athlete_profile.yml and shared/food_catalog.yml (or inline `athlete:` / `food_catalog:`).
+pack:
+  base_weight_lb: 18.5
+  food_container_lb: 0.5
+  initial_water_l: 2.5
+  max_water_capacity_l: 6.0
+  default_terrain_factor: 1.20
+  rest_pack_off: true
+  initial_food_gross_lb: null            # null = sum carried `gross_g` across all logged days automatically
+  drink_l_per_hr_trail: 0.45
+
+days:
+  "2026-08-10":
+    terrain_factor: 1.20
+    notes: "Trailhead breakfast off-pack; afternoon ridge climb to creek camp."
+    water:
+      - time: "08:00"
+        location: "Trailhead Spigot"
+        refill_to_l: 2.5
+      - time: "14:30"
+        location: "Ridge Saddle"
+        remaining_l: 1.0
+      - time: "17:45"
+        location: "Creek Camp"
+        remaining_l: 0.4
+        refill_to_l: 3.0
+        trash_drop: false
+    pack_events:
+      - time: "19:00"
+        kind: "trash_drop"               # Supported kinds: trash_drop, food_giveaway, or base gear delta
+        delta_lb: -0.25
+        note: "Trash offload at Bear Box"
+    intake:
+      - label: "Pre-hike town breakfast"
+        phase: "pre_hike"
+        carried: false
+        kcal: 850
+        carbs_g: 95
+        fat_g: 34
+        protein_g: 38
+        sodium_mg: 920
+      - item: "energy_bar"
+        qty: 3.0
+        phase: "trail"
+        time: "12:15"
+      - item: "trail_meal_pouch"
+        qty: 2.0
+        phase: "camp"
+        time: "18:30"
+        water_mix_ml: 0                  # Optional per-entry override (e.g. 0 when pre-hydrated)
+
+# Counterfactual comparisons: `cairn energy scenario --all` or `cairn energy scenario --name ultralight_kit`
+scenarios:
+  ultralight_kit:
+    label: "Ultralight 13 lb Base Kit"
+    pack:
+      base_weight_lb: 13.0
+      food_container_lb: 0.25
+  lean_rations:
+    label: "Trail Pouches Only (Drop Bars)"
+    extends: "ultralight_kit"
+    pack:
+      initial_food_gross_lb: null
+    intake_rules:
+      keep_items: ["trail_meal_pouch"]
+      keep_off_pack: true

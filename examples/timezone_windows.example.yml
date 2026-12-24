@@ -1,0 +1,17 @@
+# shared/timezone_windows.yml — Travel timezone windows for naive-clock sensor exports (gitignored)
+# Used by `cairn ingest` to convert naive device wall-clock timestamps (e.g., LibreView CGM
+# `Device Timestamp`) to exact UTC whenever your device left `biometrics.libreview.home_timezone`.
+#
+# Precedence (highest -> lowest):
+#   1. CLI `--tz-window "START..END=IANA_TZ"`
+#   2. `trip.yml` / `user.yml` (`biometrics.libreview.timezone_windows`)
+#   3. This file (`shared/timezone_windows.yml`)
+#   4. Auto-inferred spans from `shared/Timeline.json` (unless `--no-timeline-tz`)
+#   5. `biometrics.libreview.home_timezone` (configured in `shared/user.yml`)
+
+timezone_windows:
+  - start: "2026-08-09 22:30"
+    end: "2026-08-15 15:00"
+    timezone: "America/Denver"
+    fallback_offset_hours: -6.0
+    note: "Alpine Loop 2026 (Mountain Daylight Time)"
