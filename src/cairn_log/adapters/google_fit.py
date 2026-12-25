@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 import re
 import zipfile
@@ -93,15 +94,18 @@ def is_google_fit_takeout_zip(path: Path) -> bool:
 
 
 def _extract_numeric_val(val_obj: dict) -> float | None:
-    """Extract ``fpVal`` or ``intVal`` from a Google Fit ``fitValue`` entry."""
+    """Extract a finite ``fpVal`` or ``intVal`` from a Google Fit ``fitValue`` entry."""
     inner = val_obj.get("value") if isinstance(val_obj, dict) else None
     if not isinstance(inner, dict):
         return None
-    if inner.get("fpVal") is not None:
-        return float(inner["fpVal"])
-    if inner.get("intVal") is not None:
-        return float(inner["intVal"])
-    return None
+    raw = inner.get("fpVal") if inner.get("fpVal") is not None else inner.get("intVal")
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        fval = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return fval if math.isfinite(fval) else None
 
 
 def parse_google_fit_takeout_zip(path: Path) -> GoogleFitParseResult:
@@ -217,7 +221,7 @@ def parse_google_fit_takeout_zip(path: Path) -> GoogleFitParseResult:
                     if val is None or e_ms <= s_ms:
                         continue
                     stage = GOOGLE_FIT_SLEEP_STAGE_MAP.get(int(round(val)))
-                    if stage:
+                    if stage and stage != "awake":
                         sleep_by_key[(s_ms, src_id)] = BioSleepRow(
                             start_ms=s_ms,
                             end_ms=e_ms,

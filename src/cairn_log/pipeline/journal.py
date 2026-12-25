@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from cairn_log.config import CairnConfig, save_resolved_config
-from cairn_log.domain.constants import normalize_journal_basemap
+from cairn_log.domain.constants import JOURNAL_BASEMAP_CHOICES, normalize_journal_basemap
 from cairn_log.core.journal_model import compile_journal_trip_data
 from cairn_log.renderers.journal_bundle import write_journal_bundle
 
@@ -79,7 +79,12 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     if args.media_mode is not None:
         jr_updates["media_mode"] = str(args.media_mode)
     if args.basemap is not None:
-        jr_updates["default_basemap"] = normalize_journal_basemap(str(args.basemap))
+        norm_bm = normalize_journal_basemap(str(args.basemap))
+        if norm_bm not in JOURNAL_BASEMAP_CHOICES:
+            raise ValueError(
+                f"Invalid journal basemap {args.basemap!r}; expected one of {JOURNAL_BASEMAP_CHOICES}."
+            )
+        jr_updates["default_basemap"] = norm_bm
     if args.base_url is not None:
         jr_updates["base_url"] = str(args.base_url)
     if args.weather is not None:

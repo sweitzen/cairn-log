@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import csv
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -41,7 +41,7 @@ from cairn_log.domain.telemetry_models import (
     resolve_steps_by_priority,
     utc_ms_to_iso,
 )
-from cairn_log.domain.time_windows import HOUR_MS, iter_utc_hour_bins, local_day_bounds_utc
+from cairn_log.domain.time_windows import HOUR_MS, iter_utc_hour_bins, local_day_bounds_utc, parse_local_hhmm
 
 GRADE_BANDS: tuple[tuple[str, str, float, float], ...] = (
     ("steep_descent", "Steep Descent (≤ -8%)", -999.0, -8.0),
@@ -148,6 +148,8 @@ class TripBiometricsReport:
     resolved_samples: list[BioSampleRow] = field(default_factory=list)
     resolved_sleep: list[BioSleepRow] = field(default_factory=list)
     activities: list[BioActivityRow] = field(default_factory=list)
+    glucose_low_mg_dl: float = 70.0
+    glucose_high_mg_dl: float = 180.0
 
 
 def is_vehicle_segment(
@@ -269,15 +271,13 @@ def analyze_trip_biometrics(
         trk_e_ms = int(round(pts[-1]["ts"] * 1000.0)) if pts else d_e_ms
 
         day_total_steps = int(round(resample_steps_to_bins(res_steps, [(d_s_ms, d_e_ms)])[0]))
-        trail_steps = int(round(resample_steps_to_bins(res_steps, [(trk_s_ms, trk_e_ms)])[0])) if trk_e_ms > trk_s_ms else 0
-        camp_steps = max(0, day_total_steps - trail_steps)
-
         seg_bins = [
             (int(round(pts[i - 1]["ts"] * 1000.0)), int(round(pts[i]["ts"] * 1000.0)))
             for i in range(1, len(pts))
         ]
         seg_steps = resample_steps_to_bins(res_steps, seg_bins) if seg_bins else []
 
+        foot_spans_ms: list[tuple[int, int]] = []
         foot_mi = 0.0
         veh_mi = 0.0
         veh_min = 0.0
@@ -286,18 +286,26 @@ def analyze_trip_biometrics(
         foot_steps_sum = 0.0
 
         for idx, st_cnt in enumerate(seg_steps, start=1):
+            s_ms, e_ms = seg_bins[idx - 1]
             pt = pts[idx]
             dt_s = float(pt.get("step_dt_sec", 0.0))
             d_m = float(pt.get("step_dist_m", 0.0))
             d_mi = m_to_mi(d_m)
             spd_mph = float(pt.get("speed_mph", 0.0))
             grade = float(pt.get("grade_pct", 0.0))
-            if dt_s <= 0.0:
+            if dt_s <= 0.0 or e_ms <= s_ms:
                 continue
             if is_vehicle_segment(d_m, spd_mph, st_cnt, cfg.biometrics, has_step_stream=bool(res_steps)):
                 veh_mi += d_mi
                 veh_min += dt_s / 60.0
                 continue
+            if (e_ms - s_ms) > 1_800_000:
+                continue
+
+            if foot_spans_ms and foot_spans_ms[-1][1] == s_ms:
+                foot_spans_ms[-1] = (foot_spans_ms[-1][0], e_ms)
+            else:
+                foot_spans_ms.append((s_ms, e_ms))
 
             foot_mi += d_mi
             cad = st_cnt / (dt_s / 60.0)
@@ -313,10 +321,20 @@ def analyze_trip_biometrics(
             else:
                 rest_min += dt_s / 60.0
 
+        trail_steps = (
+            int(round(sum(resample_steps_to_bins(res_steps, foot_spans_ms))))
+            if foot_spans_ms
+            else (int(round(resample_steps_to_bins(res_steps, [(trk_s_ms, trk_e_ms)])[0])) if (not seg_bins and trk_e_ms > trk_s_ms) else 0)
+        )
+        camp_steps = max(0, day_total_steps - trail_steps)
+
         avg_cad = round(foot_steps_sum / mov_min, 1) if (mov_min > 0.5 and foot_steps_sum > 0) else None
         avg_str = round((foot_mi * FT_PER_MI) / foot_steps_sum, 2) if (foot_mi > 0.05 and foot_steps_sum > 50) else None
 
-        day_hrs = [s for s in hr_samples if trk_s_ms <= s.ts_ms <= trk_e_ms]
+        if seg_bins:
+            day_hrs = [s for s in hr_samples if any(sp0 <= s.ts_ms <= sp1 for sp0, sp1 in foot_spans_ms)]
+        else:
+            day_hrs = [s for s in hr_samples if trk_s_ms <= s.ts_ms <= trk_e_ms]
         mov_hrs: list[float] = []
         rst_hrs: list[float] = []
         if day_hrs:
@@ -328,8 +346,9 @@ def analyze_trip_biometrics(
                 else:
                     mov_hrs.append(sm.value)
 
-        sl_win_s = d_s_ms - 6 * HOUR_MS
-        sl_win_e = d_s_ms + 12 * HOUR_MS
+        prev_d_str = (datetime.strptime(d_str, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+        sl_win_s = dt_to_utc_ms(parse_local_hhmm(prev_d_str, "18:00", local_tz))
+        sl_win_e = dt_to_utc_ms(parse_local_hhmm(d_str, "18:00", local_tz))
         sl_tot = sl_deep = sl_rem = sl_light = 0.0
         for sl in res_sleep:
             ov_ms = min(sl_win_e, sl.end_ms) - max(sl_win_s, sl.start_ms)
@@ -354,8 +373,21 @@ def analyze_trip_biometrics(
             else None
         )
 
-        day_acts = [a for a in res_acts if d_s_ms <= a.start_ms < d_e_ms and a.active_kcal is not None]
-        g_kcal = float(sum(int(a.active_kcal or 0) for a in day_acts)) if day_acts else None
+        act_kcal_sum = 0.0
+        has_day_act = False
+        for a in res_acts:
+            if a.active_kcal is None:
+                continue
+            if a.end_ms <= a.start_ms:
+                if d_s_ms <= a.start_ms < d_e_ms:
+                    act_kcal_sum += float(a.active_kcal)
+                    has_day_act = True
+                continue
+            ov_act = min(d_e_ms, a.end_ms) - max(d_s_ms, a.start_ms)
+            if ov_act > 0:
+                act_kcal_sum += float(a.active_kcal) * (ov_act / float(a.end_ms - a.start_ms))
+                has_day_act = True
+        g_kcal = round(act_kcal_sum, 1) if has_day_act else None
 
         day_summaries.append(
             DayBiometricsSummary(
@@ -452,6 +484,8 @@ def analyze_trip_biometrics(
         resolved_samples=res_samples,
         resolved_sleep=res_sleep,
         activities=res_acts,
+        glucose_low_mg_dl=cfg.biometrics.glucose_low_mg_dl,
+        glucose_high_mg_dl=cfg.biometrics.glucose_high_mg_dl,
     )
 
 

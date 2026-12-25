@@ -12,8 +12,9 @@ exports GPS-bearing sessions to standard GPX 1.1 files.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import date, datetime, timedelta, timezone, tzinfo
 import hashlib
+import math
 from pathlib import Path
 import re
 from typing import Any
@@ -63,26 +64,30 @@ def is_garmin_fit_file(path: Path) -> bool:
 
 def _fit_ts_to_ms(raw_ts: Any) -> int | None:
     """Convert a Garmin FIT datetime or epoch integer into UTC milliseconds."""
+    if isinstance(raw_ts, bool):
+        return None
     if isinstance(raw_ts, datetime):
         return dt_to_utc_ms(raw_ts)
     if isinstance(raw_ts, (int, float)):
         val = float(raw_ts)
-        if val <= 0 or val >= 0xFFFFFFFF:
+        if not math.isfinite(val) or val <= 0 or val >= 0xFFFFFFFF:
             return None
-        # Values < 1.2e9 are Garmin 1989-12-31 epoch seconds
         unix_sec = val + GARMIN_FIT_EPOCH_OFFSET_SEC if val < 1_300_000_000 else val
         return int(round(unix_sec * 1000.0))
     return None
 
 
 def _clean_uint8(val: Any, *, lo: int = 1, hi: int = 254) -> int | None:
-    """Sanitize a uint8 FIT field, filtering ``0`` and ``255`` invalid sentinels."""
-    if val is None:
+    """Sanitize a uint8 FIT field, filtering ``0``, ``255``, and non-finite invalid sentinels."""
+    if val is None or isinstance(val, bool):
         return None
     try:
-        iv = int(round(float(val)))
+        fv = float(val)
     except (TypeError, ValueError):
         return None
+    if not math.isfinite(fv):
+        return None
+    iv = int(round(fv))
     return iv if lo <= iv <= hi else None
 
 
@@ -93,30 +98,53 @@ def _clean_float(
     hi: float,
     sentinels: tuple[float, ...] = (255.0, 65535.0, 127.0),
 ) -> float | None:
-    """Sanitize a floating-point FIT field against bounds and integer sentinel values."""
-    if val is None:
+    """Sanitize a floating-point FIT field against finiteness, bounds, and integer sentinel values."""
+    if val is None or isinstance(val, bool):
         return None
     try:
         fv = float(val)
     except (TypeError, ValueError):
         return None
-    if any(abs(fv - s) < 1e-6 for s in sentinels):
+    if not math.isfinite(fv) or any(abs(fv - s) < 1e-6 for s in sentinels):
         return None
     return fv if lo <= fv <= hi else None
 
 
-def _semicircles_to_deg(raw_val: Any) -> float | None:
-    """Convert Garmin 32-bit signed semicircle coordinates to WGS84 decimal degrees."""
-    if raw_val is None:
+def _clean_kcal_int(val: Any, *, hi: float = 50000.0) -> int | None:
+    """Sanitize a Garmin integer calorie field, filtering ``65535`` and ``4294967295`` sentinels."""
+    cleaned = _clean_float(val, lo=0.0, hi=hi, sentinels=(65535.0, 4294967295.0))
+    return int(round(cleaned)) if cleaned is not None else None
+
+
+def _semicircles_to_deg(raw_val: Any, *, max_abs: float = 180.0) -> float | None:
+    """Convert Garmin 32-bit signed semicircle coordinates to bounded WGS84 decimal degrees."""
+    if raw_val is None or isinstance(raw_val, bool):
         return None
     try:
-        ival = int(raw_val)
-    except (TypeError, ValueError):
+        fv = float(raw_val)
+        if not math.isfinite(fv):
+            return None
+        ival = int(fv)
+    except (TypeError, ValueError, OverflowError):
         return None
     if ival == 0x7FFFFFFF:
         return None
     deg = ival * SEMICIRCLES_TO_DEGREES
-    return deg if -180.0 <= deg <= 180.0 else None
+    return deg if -max_abs <= deg <= max_abs else None
+
+
+def _resolve_watch_local_tz(messages: dict[str, list[dict[str, Any]]], fallback_tz: tzinfo) -> tzinfo:
+    """Infer watch local timezone offset from ``monitoring_info_mesgs`` when present, else ``fallback_tz``."""
+    for entry in messages.get("monitoring_info_mesgs") or []:
+        if not isinstance(entry, dict):
+            continue
+        utc_ms = _fit_ts_to_ms(entry.get("timestamp"))
+        loc_ms = _fit_ts_to_ms(entry.get("local_timestamp"))
+        if utc_ms is not None and loc_ms is not None:
+            off_min = int(round((loc_ms - utc_ms) / 60_000.0))
+            if -840 <= off_min <= 840:
+                return timezone(timedelta(minutes=off_min))
+    return fallback_tz
 
 
 def _extract_garmin_model_name(messages: dict[str, list[dict[str, Any]]]) -> str | None:
@@ -157,6 +185,7 @@ def parse_garmin_fit_messages(
     *,
     source_path: Path,
     source_id: str = "garmin_watch",
+    local_tz: tzinfo = timezone.utc,
 ) -> GarminFitParseResult:
     """Map decoded Garmin FIT message dictionaries into normalized telemetry rows."""
     model_name = _extract_garmin_model_name(messages)
@@ -237,12 +266,12 @@ def parse_garmin_fit_messages(
             ts_ms = _fit_ts_to_ms(rec.get("timestamp"))
             if ts_ms is None:
                 continue
-            lat = _semicircles_to_deg(rec.get("position_lat"))
-            lon = _semicircles_to_deg(rec.get("position_long"))
-            if lat is None and isinstance(rec.get("lat"), (int, float)):
-                lat = float(rec["lat"])
-            if lon is None and isinstance(rec.get("lon"), (int, float)):
-                lon = float(rec["lon"])
+            lat = _semicircles_to_deg(rec.get("position_lat"), max_abs=90.0)
+            lon = _semicircles_to_deg(rec.get("position_long"), max_abs=180.0)
+            if lat is None:
+                lat = _clean_float(rec.get("lat"), lo=-90.0, hi=90.0, sentinels=(180.0,))
+            if lon is None:
+                lon = _clean_float(rec.get("lon"), lo=-180.0, hi=180.0, sentinels=())
 
             hr = _clean_uint8(rec.get("heart_rate"), lo=25, hi=245)
             if hr is not None:
@@ -250,7 +279,7 @@ def parse_garmin_fit_messages(
 
             cad_base = _clean_uint8(rec.get("cadence"), lo=0, hi=250)
             if cad_base is not None:
-                frac = float(rec.get("fractional_cadence") or 0.0)
+                frac = _clean_float(rec.get("fractional_cadence"), lo=0.0, hi=1.0, sentinels=(255.0,)) or 0.0
                 cad_spm: float | None = round((cad_base + frac) * 2.0, 1)
             else:
                 cad_spm = None
@@ -316,32 +345,46 @@ def parse_garmin_fit_messages(
         for m in mon_mesgs
         if m.get("steps") is not None
     )
-    prev_mon_by_type: dict[str, tuple[int, int]] = {}
+    watch_tz = _resolve_watch_local_tz(messages, local_tz)
+    prev_mon_by_type: dict[str, tuple[int, int, date]] = {}
     steps_by_span: dict[tuple[int, int], int] = {}
 
     for mon in mon_mesgs:
         ts_ms = _fit_ts_to_ms(mon.get("timestamp"))
         if ts_ms is None:
             continue
-        if mon.get("steps") is not None:
+        if mon.get("steps") is not None and not isinstance(mon.get("steps"), bool):
             raw_act_type = str(mon.get("activity_type") or "").strip().lower()
             if not (has_typed_steps and raw_act_type == "all"):
                 type_key = raw_act_type or "all"
-                try:
-                    cur_steps = int(mon["steps"])
-                except (TypeError, ValueError):
-                    cur_steps = -1
+                cleaned_steps = _clean_float(mon["steps"], lo=0.0, hi=200000.0, sentinels=(65535.0, 4294967295.0))
+                cur_steps = int(round(cleaned_steps)) if cleaned_steps is not None else -1
                 if cur_steps >= 0:
-                    prev_pair = prev_mon_by_type.get(type_key)
-                    if prev_pair is not None:
-                        prev_ts, prev_steps = prev_pair
-                        if ts_ms > prev_ts and (ts_ms - prev_ts) <= 6 * 3_600_000:
-                            delta = (cur_steps - prev_steps) if cur_steps >= prev_steps else cur_steps
-                            if 0 < delta <= 20000:
-                                span_k = (prev_ts, ts_ms)
+                    cur_eff_date = (utc_ms_to_dt(ts_ms).astimezone(watch_tz) - timedelta(milliseconds=1)).date()
+                    prev_state = prev_mon_by_type.get(type_key)
+                    new_high_water = cur_steps
+                    if prev_state is not None:
+                        prev_ts, prev_steps, prev_eff_date = prev_state
+                        if ts_ms > prev_ts and (ts_ms - prev_ts) <= 12 * 3_600_000:
+                            if cur_eff_date > prev_eff_date and (cur_eff_date - prev_eff_date).days == 1:
+                                mid_dt = datetime(cur_eff_date.year, cur_eff_date.month, cur_eff_date.day, tzinfo=watch_tz)
+                                span_start = max(prev_ts, dt_to_utc_ms(mid_dt))
+                                delta = cur_steps if ts_ms > span_start else 0
+                            elif cur_eff_date == prev_eff_date and (ts_ms - prev_ts) <= 6 * 3_600_000:
+                                span_start = prev_ts
+                                if cur_steps >= prev_steps:
+                                    delta = cur_steps - prev_steps
+                                else:
+                                    delta = 0
+                                    new_high_water = prev_steps
+                            else:
+                                span_start = prev_ts
+                                delta = 0
+                            if 0 < delta <= 25000 and ts_ms > span_start:
+                                span_k = (span_start, ts_ms)
                                 steps_by_span[span_k] = steps_by_span.get(span_k, 0) + delta
-                    if prev_pair is None or ts_ms >= prev_pair[0]:
-                        prev_mon_by_type[type_key] = (ts_ms, cur_steps)
+                    if prev_state is None or ts_ms >= prev_state[0]:
+                        prev_mon_by_type[type_key] = (ts_ms, new_high_water, cur_eff_date)
 
         hr_mon = _clean_uint8(mon.get("heart_rate"), lo=25, hi=245)
         if hr_mon is not None:
@@ -404,8 +447,8 @@ def parse_garmin_fit_messages(
                 stress_avg=_clean_uint8(ds.get("stress_avg"), lo=0, hi=100),
                 training_readiness=_clean_uint8(ds.get("training_readiness"), lo=0, hi=100),
                 vo2_max=_clean_float(ds.get("vo2_max"), lo=10.0, hi=95.0),
-                active_kcal=int(ds["active_kcal"]) if ds.get("active_kcal") is not None else None,
-                bmr_kcal=int(ds["bmr_kcal"]) if ds.get("bmr_kcal") is not None else None,
+                active_kcal=_clean_kcal_int(ds.get("active_kcal"), hi=50000.0),
+                bmr_kcal=_clean_kcal_int(ds.get("bmr_kcal"), hi=20000.0),
             )
         )
 
@@ -431,7 +474,12 @@ def parse_garmin_fit_messages(
     )
 
 
-def parse_garmin_fit_file(path: Path, *, source_id: str = "garmin_watch") -> GarminFitParseResult:
+def parse_garmin_fit_file(
+    path: Path,
+    *,
+    source_id: str = "garmin_watch",
+    local_tz: tzinfo = timezone.utc,
+) -> GarminFitParseResult:
     """Decode a binary Garmin ``.fit`` file via ``garmin-fit-sdk`` (loaded lazily)."""
     try:
         from garmin_fit_sdk import Decoder, Stream  # type: ignore[import-not-found]
@@ -444,7 +492,7 @@ def parse_garmin_fit_file(path: Path, *, source_id: str = "garmin_watch") -> Gar
     stream = Stream.from_file(str(path))
     decoder = Decoder(stream)
     messages, _errors = decoder.read()
-    return parse_garmin_fit_messages(messages, source_path=path, source_id=source_id)
+    return parse_garmin_fit_messages(messages, source_path=path, source_id=source_id, local_tz=local_tz)
 
 
 def export_garmin_track_to_gpx(
@@ -452,18 +500,29 @@ def export_garmin_track_to_gpx(
     out_dir: Path,
     local_tz: tzinfo = timezone.utc,
 ) -> Path | None:
-    """Serialize GPS-bearing ``activity_records`` from a parsed Garmin FIT session into GPX 1.1."""
-    gps_recs = [r for r in parsed.activity_records if r.lat is not None and r.lon is not None]
-    if len(gps_recs) < 2:
+    """Serialize GPS-bearing ``activity_records`` into GPX 1.1 with one ``<trkseg>`` per session."""
+    by_act: dict[str, list[BioActivityRecordRow]] = {}
+    for rec in parsed.activity_records:
+        if rec.lat is not None and rec.lon is not None:
+            by_act.setdefault(rec.activity_id, []).append(rec)
+
+    ordered_groups = sorted(
+        (grp for grp in by_act.values() if len(grp) >= 2),
+        key=lambda grp: grp[0].ts_ms,
+    )
+    if not ordered_groups:
         return None
 
     import gpxpy.gpx
 
+    first_act_id = ordered_groups[0][0].activity_id
+    act_by_id = {a.activity_id: a for a in parsed.activities}
+    first_act = act_by_id.get(first_act_id) or (parsed.activities[0] if parsed.activities else None)
     sport = "activity"
-    if parsed.activities and parsed.activities[0].sport:
-        sport = re.sub(r"[^a-z0-9]+", "-", parsed.activities[0].sport.lower()).strip("-") or "activity"
+    if first_act is not None and first_act.sport:
+        sport = re.sub(r"[^a-z0-9]+", "-", first_act.sport.lower()).strip("-") or "activity"
 
-    first_local = utc_ms_to_dt(gps_recs[0].ts_ms).astimezone(local_tz)
+    first_local = utc_ms_to_dt(ordered_groups[0][0].ts_ms).astimezone(local_tz)
     compact_date = first_local.strftime("%Y%m%d")
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"garmin-{compact_date}-{sport}.gpx"
@@ -475,22 +534,23 @@ def export_garmin_track_to_gpx(
     gpx.creator = "Garmin Watch (cairn-log FIT export)"
     gpx.name = f"{first_local:%Y-%m-%d} Garmin {sport.title()}"
     trk = gpxpy.gpx.GPXTrack(name=gpx.name)
-    seg = gpxpy.gpx.GPXTrackSegment()
     prev_dt: datetime | None = None
-    for rec in gps_recs:
-        dt_u = utc_ms_to_dt(rec.ts_ms)
-        if prev_dt is not None and dt_u <= prev_dt:
-            dt_u = prev_dt + timedelta(milliseconds=10)
-        prev_dt = dt_u
-        seg.points.append(
-            gpxpy.gpx.GPXTrackPoint(
-                latitude=round(float(rec.lat), 7),
-                longitude=round(float(rec.lon), 7),
-                elevation=round(float(rec.ele_m), 2) if rec.ele_m is not None else None,
-                time=dt_u,
+    for grp in ordered_groups:
+        seg = gpxpy.gpx.GPXTrackSegment()
+        for rec in grp:
+            dt_u = utc_ms_to_dt(rec.ts_ms)
+            if prev_dt is not None and dt_u <= prev_dt:
+                dt_u = prev_dt + timedelta(milliseconds=10)
+            prev_dt = dt_u
+            seg.points.append(
+                gpxpy.gpx.GPXTrackPoint(
+                    latitude=round(float(rec.lat), 7),
+                    longitude=round(float(rec.lon), 7),
+                    elevation=round(float(rec.ele_m), 2) if rec.ele_m is not None else None,
+                    time=dt_u,
+                )
             )
-        )
-    trk.segments.append(seg)
+        trk.segments.append(seg)
     gpx.tracks.append(trk)
     out_path.write_text(gpx.to_xml(version="1.1"), encoding="utf-8")
     return out_path

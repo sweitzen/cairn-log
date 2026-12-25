@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone, tzinfo
 import io
+import math
 from pathlib import Path
 import re
 import struct
@@ -37,20 +38,24 @@ QT_EPOCH_OFFSET_SEC = 2_082_844_800  # Seconds between 1904-01-01 and 1970-01-01
 
 
 def _rational_to_float(val: Any) -> float | None:
-    """Convert a Pillow EXIF IFDRational, ``(num, den)`` tuple, or number to ``float``."""
-    if val is None:
+    """Convert a Pillow EXIF IFDRational, ``(num, den)`` tuple, or number to a finite ``float``."""
+    if val is None or isinstance(val, bool):
         return None
-    if isinstance(val, tuple) and len(val) == 2:
-        den = float(val[1])
-        return (float(val[0]) / den) if den != 0.0 else None
     try:
-        return float(val)
-    except (TypeError, ValueError, ZeroDivisionError):
+        if isinstance(val, tuple) and len(val) == 2:
+            den = float(val[1])
+            if den == 0.0 or not math.isfinite(den):
+                return None
+            res = float(val[0]) / den
+        else:
+            res = float(val)
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
         return None
+    return res if math.isfinite(res) else None
 
 
-def _dms_to_deg(dms: Any, ref: str | None) -> float | None:
-    """Convert an EXIF ``(deg, min, sec)`` tuple and hemisphere reference to signed decimal degrees."""
+def _dms_to_deg(dms: Any, ref: str | None, *, max_abs: float = 180.0) -> float | None:
+    """Convert an EXIF ``(deg, min, sec)`` tuple and hemisphere reference to bounded decimal degrees."""
     if not isinstance(dms, (tuple, list)) or len(dms) < 3:
         return None
     deg = _rational_to_float(dms[0])
@@ -58,14 +63,16 @@ def _dms_to_deg(dms: Any, ref: str | None) -> float | None:
     secs = _rational_to_float(dms[2])
     if deg is None or mins is None or secs is None:
         return None
+    if deg < 0.0 or mins < 0.0 or secs < 0.0 or mins >= 60.0 or secs >= 60.0001:
+        return None
     decimal = deg + mins / 60.0 + secs / 3600.0
     if (ref or "").strip().upper() in ("S", "W"):
         decimal = -decimal
-    return decimal
+    return decimal if (math.isfinite(decimal) and -max_abs <= decimal <= max_abs) else None
 
 
 def _parse_offset_tz(raw_offset: Any) -> tzinfo | None:
-    """Parse an EXIF ``OffsetTimeOriginal`` string like ``'-07:00'`` into a fixed ``tzinfo``."""
+    """Parse an EXIF ``OffsetTimeOriginal`` string like ``'-07:00'`` into a bounded fixed ``tzinfo``."""
     if not raw_offset:
         return None
     match = OFFSET_RE.match(str(raw_offset).strip())
@@ -73,7 +80,12 @@ def _parse_offset_tz(raw_offset: Any) -> tzinfo | None:
         return None
     sign = 1 if match.group(1) == "+" else -1
     hrs, mins = int(match.group(2)), int(match.group(3))
-    return timezone(timedelta(minutes=sign * (hrs * 60 + mins)))
+    if not (0 <= hrs <= 23 and 0 <= mins <= 59):
+        return None
+    total_min = sign * (hrs * 60 + mins)
+    if not (-1440 < total_min < 1440):
+        return None
+    return timezone(timedelta(minutes=total_min))
 
 
 def _parse_exif_datetime(raw_dt: Any, offset_tz: tzinfo | None, fallback_tz: tzinfo) -> datetime | None:
@@ -221,8 +233,8 @@ def extract_media_item(
 
                     gps_ifd = exif.get_ifd(ExifTags.IFD.GPSInfo)
                     if gps_ifd:
-                        lat_v = _dms_to_deg(gps_ifd.get(2), gps_ifd.get(1))
-                        lon_v = _dms_to_deg(gps_ifd.get(4), gps_ifd.get(3))
+                        lat_v = _dms_to_deg(gps_ifd.get(2), gps_ifd.get(1), max_abs=90.0)
+                        lon_v = _dms_to_deg(gps_ifd.get(4), gps_ifd.get(3), max_abs=180.0)
                         if (
                             lat_v is not None
                             and lon_v is not None
@@ -234,7 +246,7 @@ def extract_media_item(
                             if gps_ifd.get(5) in (1, b"\x01"):
                                 alt_m = -abs(alt_m)
                             exif_ele_ft = m_to_ft(alt_m)
-        except OSError:
+        except (OSError, ValueError, TypeError, ZeroDivisionError, OverflowError, AttributeError, struct.error, Image.DecompressionBombError):
             pass
     else:
         qt_dt = _extract_quicktime_creation_utc(path)

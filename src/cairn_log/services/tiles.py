@@ -269,7 +269,10 @@ def _hex_to_rgb(hex_str: str) -> tuple[int, int, int]:
     """Convert a ``'#RRGGBB'`` hex color string to an ``(R, G, B)`` integer tuple."""
     h = hex_str.strip().lstrip("#")
     if len(h) == 6:
-        return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+        try:
+            return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+        except ValueError:
+            return (186, 230, 253)
     return (186, 230, 253)
 
 
@@ -316,6 +319,8 @@ def _stitch_layer(
     height_px: int,
     cache_dir: Path,
     offline: bool,
+    *,
+    require_complete: bool = False,
 ) -> tuple[Image.Image | None, int]:
     """Stitch and crop all tiles of ``layer`` covering ``bounds`` to ``(width_px, height_px)``."""
     xmin, xmax, ymin, ymax = bounds
@@ -339,7 +344,7 @@ def _stitch_layer(
                 mosaic.paste(tile, ((tx - ix0) * TILE_PX, (ty - iy0) * TILE_PX))
                 loaded += 1
 
-    if loaded == 0:
+    if loaded == 0 or (require_complete and loaded < cols * rows):
         return None, 0
 
     crop_box = (
@@ -391,7 +396,15 @@ def fetch_basemap_image(
         layers_to_draw.append(USGS_RASTER_CONTOUR_LAYER)
 
     for idx, layer in enumerate(layers_to_draw):
-        stitched, count = _stitch_layer(layer, bounds, width_px, height_px, cache_dir, offline)
+        stitched, count = _stitch_layer(
+            layer,
+            bounds,
+            width_px,
+            height_px,
+            cache_dir,
+            offline,
+            require_complete=(idx == 0 and not layer.is_contour_overlay),
+        )
         if stitched is None or count == 0:
             if idx == 0:
                 return canvas.convert("RGB"), False

@@ -146,13 +146,19 @@ def extract_exif_bearing(photo_path: Path) -> BearingSample | None:
             if not gps_ifd:
                 return None
             raw_dir = gps_ifd.get(17)
-            if raw_dir is None:
+            if raw_dir is None or isinstance(raw_dir, bool):
                 return None
-            deg = float(raw_dir)
+            if isinstance(raw_dir, tuple) and len(raw_dir) == 2:
+                den = float(raw_dir[1])
+                if den == 0.0 or not math.isfinite(den):
+                    return None
+                deg = float(raw_dir[0]) / den
+            else:
+                deg = float(raw_dir)
             if not math.isfinite(deg):
                 return None
             return BearingSample(bearing_deg=deg % 360.0, sweep_deg=36.0, source="exif")
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (OSError, ValueError, TypeError, ZeroDivisionError, OverflowError, AttributeError, Image.DecompressionBombError):
         return None
 
 

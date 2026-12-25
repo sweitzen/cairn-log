@@ -53,6 +53,17 @@ def resolve_exiftool_binary(cli_path: Path | None, cfg_path: Path | None) -> Pat
     )
 
 
+def _safe_exiftool_source_path(raw_path: str | Path) -> str:
+    """Normalize ``raw_path`` so ExifTool ``-@`` argfiles never misparse leading ``-``, ``#``, or whitespace."""
+    p = Path(str(raw_path))
+    if p.is_absolute():
+        return p.as_posix()
+    posix = p.as_posix()
+    if posix.startswith(("-", "#")) or posix != posix.strip():
+        return f"./{posix}"
+    return posix
+
+
 def build_exiftool_record(
     media_path: Path,
     *,
@@ -65,7 +76,7 @@ def build_exiftool_record(
     """Construct a format-aware ExifTool ``-json`` record for ``media_path``."""
     ext = media_path.suffix.lower()
     clean_tags = [str(t).strip() for t in tags if str(t).strip()]
-    rec: dict[str, Any] = {"SourceFile": media_path.as_posix()}
+    rec: dict[str, Any] = {"SourceFile": _safe_exiftool_source_path(media_path)}
 
     if ext in VIDEO_EXTS:
         rec["XMP-dc:Description"] = caption
@@ -129,9 +140,10 @@ def run_exiftool_batch(exiftool_bin: Path, records: list[dict[str, Any]]) -> str
         tmp = Path(tmp_str)
         json_file = tmp / "records.json"
         args_file = tmp / "files.txt"
-        json_file.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
+        safe_records = [{**r, "SourceFile": _safe_exiftool_source_path(r["SourceFile"])} for r in records]
+        json_file.write_text(json.dumps(safe_records, ensure_ascii=False, indent=2), encoding="utf-8")
         args_file.write_text(
-            "\n".join(str(r["SourceFile"]) for r in records) + "\n",
+            "\n".join(str(r["SourceFile"]) for r in safe_records) + "\n",
             encoding="utf-8",
         )
         cmd = [
@@ -163,7 +175,7 @@ def verify_exiftool_readback(exiftool_bin: Path, records: list[dict[str, Any]]) 
         return []
     with tempfile.TemporaryDirectory(prefix="cairn_verify_") as tmp_str:
         args_file = Path(tmp_str) / "verify_files.txt"
-        args_file.write_text("\n".join(str(r["SourceFile"]) for r in records) + "\n", encoding="utf-8")
+        args_file.write_text("\n".join(_safe_exiftool_source_path(r["SourceFile"]) for r in records) + "\n", encoding="utf-8")
         cmd = [
             str(exiftool_bin),
             "-json",
@@ -191,13 +203,27 @@ def verify_exiftool_readback(exiftool_bin: Path, records: list[dict[str, Any]]) 
             errors.append(f"Missing verification readback for {rec['SourceFile']}.")
             continue
         want_desc = rec.get("XMP-dc:Description")
-        got_desc = got.get("Description") or got.get("XMP-dc:Description") or got.get("Caption-Abstract")
-        if want_desc and got_desc != want_desc:
-            errors.append(f"Caption mismatch on {Path(key).name}: expected {want_desc!r}, got {got_desc!r}.")
+        raw_got_desc = (
+            got["Description"]
+            if got.get("Description") is not None
+            else (
+                got["XMP-dc:Description"]
+                if got.get("XMP-dc:Description") is not None
+                else got.get("Caption-Abstract")
+            )
+        )
+        got_desc = str(raw_got_desc) if raw_got_desc is not None else None
+        if want_desc is not None and want_desc != "" and got_desc != str(want_desc):
+            errors.append(f"Caption mismatch on {Path(key).name}: expected {want_desc!r}, got {raw_got_desc!r}.")
         want_title = rec.get("XMP-dc:Title")
-        got_title = got.get("Title") or got.get("XMP-dc:Title") or got.get("ObjectName")
-        if want_title and got_title != want_title:
-            errors.append(f"Title mismatch on {Path(key).name}: expected {want_title!r}, got {got_title!r}.")
+        raw_got_title = (
+            got["Title"]
+            if got.get("Title") is not None
+            else (got["XMP-dc:Title"] if got.get("XMP-dc:Title") is not None else got.get("ObjectName"))
+        )
+        got_title = str(raw_got_title) if raw_got_title is not None else None
+        if want_title is not None and want_title != "" and got_title != str(want_title):
+            errors.append(f"Title mismatch on {Path(key).name}: expected {want_title!r}, got {raw_got_title!r}.")
         want_tags = rec.get("XMP-dc:Subject")
         if want_tags:
             raw_got_tags = (

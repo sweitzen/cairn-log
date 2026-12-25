@@ -31,6 +31,16 @@ HEADER_FILL = PatternFill(start_color="1F3347", end_color="1F3347", fill_type="s
 HEADER_FONT = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
 BODY_FONT = Font(name="Calibri", size=10)
 INVALID_SHEET_CHARS_RE = re.compile(r"[:\\/?*\[\]]+")
+FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@")
+
+
+def _safe_excel_text(raw: Any) -> str:
+    """Neutralize leading spreadsheet formula characters on user-supplied text cells."""
+    text = str(raw if raw is not None else "")
+    stripped = text.lstrip(" \t\r\n")
+    if stripped.startswith(FORMULA_PREFIXES):
+        return "'" + text
+    return text
 
 
 def make_sheet_name(prefix: str, raw_title: str, used: set[str] | None = None) -> str:
@@ -91,8 +101,12 @@ def build_trip_excel_workbook(
     ws_sum = wb.active
     ws_sum.title = "Summary"
     used_names: set[str] = {"Summary"}
-    first_date = str(gpx_days[0]["date_local"]) if gpx_days else None
-    tz_lbl = cfg.trip.tz_label_for(first_date)
+    day_tzs: list[str] = []
+    for g_day in gpx_days:
+        lbl_d = cfg.trip.tz_label_for(str(g_day["date_local"]))
+        if lbl_d not in day_tzs:
+            day_tzs.append(lbl_d)
+    tz_lbl = "/".join(day_tzs) if day_tzs else cfg.trip.tz_label
 
     sum_headers = [
         "Day",
@@ -119,8 +133,8 @@ def build_trip_excel_workbook(
         ws_sum.append([
             f"Day{day_num:02d}",
             gpx["date_local"],
-            gpx["route_title"],
-            format_gpx_provenance(gpx),
+            _safe_excel_text(gpx["route_title"]),
+            _safe_excel_text(format_gpx_provenance(gpx)),
             gpx["start_local"].strftime("%H:%M:%S"),
             gpx["end_local"].strftime("%H:%M:%S"),
             format_hhmmss(gpx["elapsed_sec"]),
@@ -138,23 +152,24 @@ def build_trip_excel_workbook(
         ])
     _finalize_sheet(ws_sum, sum_headers)
 
-    day_pt_headers = [
-        "Index",
-        "Time_UTC",
-        f"Time_{tz_lbl}",
-        "Source_Tag",
-        "Lat",
-        "Lon",
-        "Ele_Raw_ft",
-        "Ele_Smooth_ft",
-        "Cum_Dist_mi",
-        "Cum_Gain_ft",
-        "Cum_Loss_ft",
-        "Speed_mph",
-        "Grade_pct",
-        "Moving",
-    ]
     for day_num, gpx in enumerate(gpx_days, start=1):
+        day_tz_lbl = cfg.trip.tz_label_for(str(gpx["date_local"]))
+        day_pt_headers = [
+            "Index",
+            "Time_UTC",
+            f"Time_{day_tz_lbl}",
+            "Source_Tag",
+            "Lat",
+            "Lon",
+            "Ele_Raw_ft",
+            "Ele_Smooth_ft",
+            "Cum_Dist_mi",
+            "Cum_Gain_ft",
+            "Cum_Loss_ft",
+            "Speed_mph",
+            "Grade_pct",
+            "Moving",
+        ]
         sh_name = make_sheet_name(f"D{day_num:02d}_{gpx['date_local']}", gpx["route_title"], used_names)
         ws_d = wb.create_sheet(title=sh_name)
         ws_d.append(day_pt_headers)
@@ -163,7 +178,7 @@ def build_trip_excel_workbook(
                 idx,
                 pt["time_utc"].strftime("%Y-%m-%dT%H:%M:%SZ"),
                 pt["time_local"].strftime("%H:%M:%S"),
-                pt.get("source_tag", gpx["gpx_source_tag"]),
+                _safe_excel_text(pt.get("source_tag", gpx["gpx_source_tag"])),
                 round(float(pt["lat"]), 6),
                 round(float(pt["lon"]), 6),
                 round(float(pt["ele_ft"]), 1) if pt.get("ele_ft") is not None else None,
@@ -183,11 +198,11 @@ def build_trip_excel_workbook(
         ws_w.append(w_headers)
         for w in waypoints:
             ws_w.append([
-                w.get("name", ""),
+                _safe_excel_text(w.get("name", "")),
                 round(float(w["lat"]), 6),
                 round(float(w["lon"]), 6),
                 round(float(w["ele_ft"]), 1) if w.get("ele_ft") is not None else None,
-                w.get("source", ""),
+                _safe_excel_text(w.get("source", "")),
             ])
         _finalize_sheet(ws_w, w_headers)
 
@@ -212,7 +227,7 @@ def build_trip_excel_workbook(
             ws_wxs.append([
                 f"Day{d.day_num:02d}",
                 d.date_str,
-                d.route_title,
+                _safe_excel_text(d.route_title),
                 d.trail_min_f,
                 d.trail_max_f,
                 d.trail_avg_f,
@@ -265,7 +280,7 @@ def build_trip_excel_workbook(
             row_b: list[Any] = [
                 f"Day{d.day_num:02d}",
                 d.date_str,
-                d.route_title,
+                _safe_excel_text(d.route_title),
                 d.total_steps,
                 d.trail_steps,
                 d.camp_steps,
@@ -337,7 +352,7 @@ def build_trip_excel_workbook(
             row_e: list[Any] = [
                 f"Day{d.day_num:02d}",
                 d.date_str,
-                d.route_title,
+                _safe_excel_text(d.route_title),
                 d.terrain_factor,
                 d.bmr_kcal,
                 d.trail_active_kcal,

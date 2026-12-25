@@ -67,7 +67,24 @@ def in_date_range(date_str: str, date_range: tuple[str | None, str | None] | Non
     return True
 
 
-def _flatten_exclude_specs(
+def _coerce_manifest_bool(val: Any, label: str, *, default: bool = False) -> bool:
+    """Strictly validate and coerce YAML boolean values in ``sources.yml``."""
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int) and val in (0, 1):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "yes", "on", "1"):
+            return True
+        if low in ("false", "no", "off", "0"):
+            return False
+    raise ValueError(f"Expected a boolean for '{label}', got {val!r}.")
+
+
+def flatten_exclude_specs(
     exclude_files: tuple[str, ...] | dict[str, tuple[str, ...]],
 ) -> list[tuple[str | None, str]]:
     """Expand flat or date-keyed ``exclude_files`` into ``(optional_date, pattern)`` pairs."""
@@ -84,13 +101,16 @@ def match_exclude_pattern(
     filename: str,
     candidate_date: str | None,
     exclude_files: tuple[str, ...] | dict[str, tuple[str, ...]],
+    *,
+    allow_date_scoped: bool = True,
 ) -> str | None:
     """Return the first matching exclude pattern for ``filename`` (and ``candidate_date``), or ``None``."""
     low_name = filename.lower()
     fn_date = candidate_date or extract_date_str(filename)
-    for req_date, pat in _flatten_exclude_specs(exclude_files):
-        if req_date is not None and fn_date is not None and req_date != fn_date:
-            continue
+    for req_date, pat in flatten_exclude_specs(exclude_files):
+        if req_date is not None:
+            if not allow_date_scoped or fn_date is None or req_date != fn_date:
+                continue
         if fnmatch.fnmatch(low_name, pat.lower()):
             return pat
     return None
@@ -160,7 +180,7 @@ def resolve_photo_sources(photos_path: Path) -> SourcePlan:
     if not resolved_dirs:
         raise ValueError(f"No valid photo directories configured in {manifest_file}.")
 
-    recursive = bool(raw.get("recursive", False))
+    recursive = _coerce_manifest_bool(raw.get("recursive"), "sources.yml recursive", default=False)
     raw_excl_dirs = raw.get("exclude_dirs")
     if isinstance(raw_excl_dirs, list):
         excl_dirs = tuple(str(x).strip() for x in raw_excl_dirs if str(x).strip())
@@ -198,12 +218,13 @@ def scan_media_files(
     cfg: CairnConfig,
     *,
     extensions: tuple[str, ...] | frozenset[str] | None = None,
+    allow_date_scoped: bool = True,
 ) -> MediaScanResult:
     """Scan all configured photo source directories and apply ``media.exclude_files``."""
     plan = resolve_photo_sources(photos_path)
     want_exts = frozenset(e.lower() for e in (extensions if extensions is not None else cfg.media.all_media_exts))
 
-    all_Specs = _flatten_exclude_specs(cfg.media.exclude_files)
+    all_Specs = flatten_exclude_specs(cfg.media.exclude_files)
     matched_patterns: set[str] = set()
     kept: list[DiscoveredMediaFile] = []
     excluded: list[Path] = []
@@ -228,7 +249,9 @@ def scan_media_files(
 
             folder_date = extract_date_str(p.parent.name)
             cand_date = folder_date or extract_date_str(p.name)
-            hit_pat = match_exclude_pattern(p.name, cand_date, cfg.media.exclude_files)
+            hit_pat = match_exclude_pattern(
+                p.name, cand_date, cfg.media.exclude_files, allow_date_scoped=allow_date_scoped
+            )
             if hit_pat is not None:
                 matched_patterns.add(hit_pat.lower())
                 excluded.append(rp)

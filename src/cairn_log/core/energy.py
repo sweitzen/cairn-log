@@ -63,7 +63,7 @@ def looney_lcda_w_per_kg(
 
     load_mult = 1.0 + 1.96 * (l_bp ** 1.36)
     standing_cost = 0.28
-    if s < 0.05:
+    if s < 0.08:
         return m_rest_w_per_kg + standing_cost * load_mult
 
     phi_g = 1.0 - (1.05 ** (1.0 - (1.1 ** (g + 32.0))))
@@ -213,11 +213,12 @@ def analyze_trip_energy(
     bio_report: TripBiometricsReport | None = None,
     fuel_model_override: FuelLogModel | None = None,
     include_tef: bool | None = None,
+    prefer_shared: bool = False,
 ) -> TripEnergyReport | None:
     """Run Looney LCDA metabolic modeling and continuous pack-weight simulation across a trip."""
     if not cfg.energy.enabled:
         return None
-    fuel_model = fuel_model_override or load_fuel_log_model(cfg)
+    fuel_model = fuel_model_override or load_fuel_log_model(cfg, prefer_shared=prefer_shared)
     if fuel_model is None:
         return None
 
@@ -250,6 +251,11 @@ def analyze_trip_energy(
     hourly_rows: list[HourlyEnergyRow] = []
     all_seg_burns: list[tuple[int, int, float, float]] = []
     cum_balance = 0.0
+    raw_tot_trail_act = 0.0
+    raw_tot_camp_act = 0.0
+    raw_tot_tef = 0.0
+    raw_tot_tdee = 0.0
+    raw_tot_intake = 0.0
     pack_max_lb = 0.0
 
     for day_num, d_str in enumerate(dates, start=1):
@@ -295,20 +301,22 @@ def analyze_trip_energy(
             pack_lb = snap.total_pack_lb
             pack_max_lb = max(pack_max_lb, pack_lb)
 
+            if (e_ms - s_ms) > 1_800_000 and not is_veh:
+                continue
             rest_k = (e_ms - s_ms) * rest_kcal_per_ms
             if is_veh:
                 veh_min += dt_sec / 60.0
                 act_k = 0.0
             else:
                 foot_m += d_m
-                if (e_ms - s_ms) <= 1_800_000:
-                    trail_pack_weighted += pack_lb * (e_ms - s_ms)
-                    trail_dur_ms += e_ms - s_ms
-                    foot_spans_ms.append((s_ms, e_ms))
-                is_stopped = spd_mps < 0.08 and ((not res_steps) or (st_cnt / max(0.1, dt_sec / 60.0)) <= 5.0)
+                trail_pack_weighted += pack_lb * (e_ms - s_ms)
+                trail_dur_ms += e_ms - s_ms
+                foot_spans_ms.append((s_ms, e_ms))
+                stop_mps = max(0.08, cfg.telemetry.moving_speed_min_mph * 0.44704)
+                is_stopped = spd_mps < stop_mps and ((not res_steps) or (st_cnt / max(0.1, dt_sec / 60.0)) <= 5.0)
                 eff_pack_kg = 0.0 if (is_stopped and fuel_model.rest_pack_off) else (pack_lb * KG_PER_LB)
                 load_ratio = eff_pack_kg / max(30.0, w_kg)
-                gross_w_kg = looney_lcda_w_per_kg(spd_mps, grades[idx], load_ratio, eta, m_rest_w_kg)
+                gross_w_kg = looney_lcda_w_per_kg(0.0 if is_stopped else spd_mps, grades[idx], load_ratio, eta, m_rest_w_kg)
                 net_w = max(0.0, (gross_w_kg - m_rest_w_kg) * w_kg)
                 act_k = (net_w * dt_sec) / 4184.0
 
@@ -362,14 +370,17 @@ def analyze_trip_energy(
             camp_ms = max(0, bin_dur_ms - trail_cov_ms)
             c_rest_k = camp_ms * rest_kcal_per_ms
 
-            # Camp active steps: pro-rate non-trail steps inside [b0_ms, b1_ms) excluding [trk_s_ms, trk_e_ms]
+            # Camp active steps: pro-rate steps inside [b0_ms, b1_ms) uncovered by GPX segments
             camp_sub_bins: list[tuple[int, int]] = []
-            if b0_ms < trk_s_ms:
-                camp_sub_bins.append((b0_ms, min(b1_ms, trk_s_ms)))
-            if b1_ms > trk_e_ms:
-                camp_sub_bins.append((max(b0_ms, trk_e_ms), b1_ms))
-            if not day_segs:
-                camp_sub_bins = [(b0_ms, b1_ms)]
+            cur_c = b0_ms
+            for s0, s1, _, _ in day_segs:
+                if s1 <= cur_c or s0 >= b1_ms:
+                    continue
+                if s0 > cur_c:
+                    camp_sub_bins.append((cur_c, min(b1_ms, s0)))
+                cur_c = max(cur_c, min(b1_ms, s1))
+            if cur_c < b1_ms:
+                camp_sub_bins.append((cur_c, b1_ms))
             camp_steps_hr = sum(resample_steps_to_bins(res_steps, camp_sub_bins)) if (res_steps and camp_sub_bins) else 0.0
             c_act_k = camp_steps_hr * cfg.energy.camp_active_kcal_per_step
 
@@ -440,6 +451,11 @@ def analyze_trip_energy(
         intakes_day = plan.intake if plan is not None else []
         waters_day = plan.water if plan is not None else []
         tdee_day = day_bmr_kcal + day_trail_act_kcal + day_camp_act_kcal + day_tef_kcal
+        raw_tot_trail_act += day_trail_act_kcal
+        raw_tot_camp_act += day_camp_act_kcal
+        raw_tot_tef += day_tef_kcal
+        raw_tot_tdee += tdee_day
+        raw_tot_intake += day_intake_kcal
 
         day_summaries.append(
             DayEnergySummary(
@@ -448,7 +464,7 @@ def analyze_trip_energy(
                 route_title=str(trk.get("route_title") or d_str),
                 terrain_factor=eta,
                 distance_mi=round(m_to_mi(foot_m), 2),
-                trail_hours=round((trail_dur_ms / 3_600_000.0) if day_segs else (max(0.0, trk_e_ts - trk_s_ts) / 3600.0), 2),
+                trail_hours=round(trail_dur_ms / 3_600_000.0, 2),
                 vehicle_min=round(veh_min, 1),
                 bmr_kcal=round(day_bmr_kcal, 1),
                 trail_active_kcal=round(day_trail_act_kcal, 1),
@@ -476,8 +492,8 @@ def analyze_trip_energy(
             )
         )
 
-    tot_tdee = round(sum(r.total_burn_kcal for r in hourly_rows), 1)
-    tot_intake = round(sum(d.intake_kcal for d in day_summaries), 1)
+    tot_tdee = round(raw_tot_tdee, 1)
+    tot_intake = round(raw_tot_intake, 1)
     return TripEnergyReport(
         trip_slug=cfg.trip_slug,
         tz_label=cfg.trip.tz_label_for(dates[0]),
@@ -490,12 +506,12 @@ def analyze_trip_energy(
         pack_start_lb=day_summaries[0].pack_start_lb,
         pack_end_lb=day_summaries[-1].pack_end_lb,
         pack_max_lb=round(pack_max_lb, 2),
-        total_trail_active_kcal=round(sum(d.trail_active_kcal for d in day_summaries), 1),
-        total_camp_active_kcal=round(sum(d.camp_active_kcal for d in day_summaries), 1),
-        total_tef_kcal=round(sum(d.tef_kcal for d in day_summaries), 1),
+        total_trail_active_kcal=round(raw_tot_trail_act, 1),
+        total_camp_active_kcal=round(raw_tot_camp_act, 1),
+        total_tef_kcal=round(raw_tot_tef, 1),
         total_tdee_kcal=tot_tdee,
         total_intake_kcal=tot_intake,
-        total_net_balance_kcal=round(tot_intake - tot_tdee, 1),
+        total_net_balance_kcal=round(raw_tot_intake - raw_tot_tdee, 1),
         days=day_summaries,
         hourly_rows=hourly_rows,
         timeline=timeline,

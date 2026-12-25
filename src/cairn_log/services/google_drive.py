@@ -68,7 +68,8 @@ def upload_workbook_to_google_sheet(
         "trashed = false",
     ]
     if folder_id:
-        q_parts.append(f"'{folder_id}' in parents")
+        escaped_folder = folder_id.replace("\\", "\\\\").replace("'", "\\'")
+        q_parts.append(f"'{escaped_folder}' in parents")
 
     existing = (
         service.files()

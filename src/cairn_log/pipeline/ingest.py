@@ -85,22 +85,14 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
                 removed = db.delete_weather_device_samples(dev_id)
             print(f"Deleted {removed:,} weather row(s) for device '{dev_id}' from {db_path}.")
 
-    if not args.sources:
-        if not args.delete_weather_device:
-            stats = read_telemetry_db_stats(active_cfg.paths.shared_telemetry_db)
-            if stats.exists:
-                print(
-                    f"Telemetry DB: {stats.db_path} ({stats.ingest_count} file(s), "
-                    f"{stats.weather_row_count:,} weather rows, {stats.bio_step_rows:,} step rows)"
-                )
-            else:
-                print("Pass one or more .zip, .csv, or .fit paths to 'cairn ingest <path> ...'.")
+    if not args.sources and args.delete_weather_device:
         return 0
 
     export_dir = Path(args.export_gpx_dir).resolve() if args.export_gpx_dir else None
+    explicit_sources = [Path(p).resolve() for p in args.sources] if args.sources else None
     summary = ingest_telemetry_sources(
         active_cfg,
-        sources=[Path(p).resolve() for p in args.sources],
+        sources=explicit_sources,
         device_override=args.device,
         tz_window_specs=args.tz_window,
         use_timeline_tz=bool(args.timeline_tz),
@@ -108,6 +100,17 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
         force=bool(args.force),
         dry_run=bool(args.dry_run),
     )
+
+    if not args.sources and not summary.items:
+        stats = read_telemetry_db_stats(active_cfg.paths.shared_telemetry_db)
+        if stats.exists:
+            print(
+                f"Telemetry DB: {stats.db_path} ({stats.ingest_count} file(s), "
+                f"{stats.weather_row_count:,} weather rows, {stats.bio_step_rows:,} step rows)"
+            )
+        else:
+            print("Pass one or more .zip, .csv, or .fit paths to 'cairn ingest <path> ...'.")
+        return 0
 
     prefix = "[DRY RUN] " if args.dry_run else ""
     print(f"{prefix}Telemetry Ingest -> {summary.db_path}")

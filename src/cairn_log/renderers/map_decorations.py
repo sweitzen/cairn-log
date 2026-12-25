@@ -10,6 +10,7 @@ grid fallback, and paired smoothed elevation profile panels.
 
 from __future__ import annotations
 
+import bisect
 import io
 import math
 from pathlib import Path
@@ -334,6 +335,35 @@ def draw_elevation_panel(
     ax.fill_between(miles, y_lo, eles, color="#64748B", alpha=0.14 if is_breadcrumb else 0.22, zorder=2)
     ax.plot(miles, eles, color="#94A3B8", linewidth=1.6, linestyle=ele_ls, zorder=3)
 
+    def _slice_profile_segment(ms_raw: float, me_raw: float) -> tuple[list[float], list[float]]:
+        """Extract ``(seg_miles, seg_eles)`` across ``[ms_raw, me_raw]`` with linearly interpolated endpoints."""
+        c0 = max(miles[0], min(miles[-1], ms_raw))
+        c1 = max(c0, min(miles[-1], me_raw))
+
+        def _interp(m_val: float) -> float:
+            """Linearly interpolate elevation (ft) at cumulative mileage ``m_val``."""
+            if m_val <= miles[0]:
+                return eles[0]
+            if m_val >= miles[-1]:
+                return eles[-1]
+            hi = bisect.bisect_right(miles, m_val)
+            lo = max(0, hi - 1)
+            hi = min(len(miles) - 1, hi)
+            span = miles[hi] - miles[lo]
+            frac = ((m_val - miles[lo]) / span) if span > 1e-9 else 0.0
+            return eles[lo] + frac * (eles[hi] - eles[lo])
+
+        sm = [c0]
+        se = [_interp(c0)]
+        for m_i, e_i in zip(miles, eles):
+            if c0 < m_i < c1:
+                sm.append(m_i)
+                se.append(e_i)
+        if c1 > c0:
+            sm.append(c1)
+            se.append(_interp(c1))
+        return sm, se
+
     if overview_units is not None:
         for idx, u in enumerate(overview_units):
             if u.get("is_offsite"):
@@ -347,8 +377,7 @@ def draw_elevation_panel(
             else:
                 ms, me = float(u["mile_start"]), float(u["mile_end"])
                 ax.axvspan(ms, me, color=color, alpha=0.16, zorder=1)
-                seg_m = [m for m in miles if ms <= m <= me]
-                seg_e = [e for m, e in zip(miles, eles) if ms <= m <= me]
+                seg_m, seg_e = _slice_profile_segment(ms, me)
                 if len(seg_m) >= 2:
                     ax.plot(seg_m, seg_e, color=color, linewidth=2.5, linestyle=ele_ls, zorder=5)
                 ax.text(0.5 * (ms + me), y_hi - yrange * 0.04, unit_num, color=color, fontsize=7.4, fontweight="bold", ha="center", va="top", bbox={"facecolor": "#0F172A", "edgecolor": color, "alpha": 0.85, "pad": 1.2, "lw": 0.7}, zorder=7)
@@ -363,8 +392,7 @@ def draw_elevation_panel(
         else:
             ms, me = float(highlight_unit["mile_start"]), float(highlight_unit["mile_end"])
             ax.axvspan(ms, me, color=hl_color, alpha=0.22, zorder=1)
-            seg_m = [m for m in miles if ms <= m <= me]
-            seg_e = [e for m, e in zip(miles, eles) if ms <= m <= me]
+            seg_m, seg_e = _slice_profile_segment(ms, me)
             if len(seg_m) >= 2:
                 ax.fill_between(seg_m, y_lo, seg_e, color=hl_color, alpha=0.24, zorder=3)
                 ax.plot(seg_m, seg_e, color=hl_color, linewidth=2.8, linestyle=ele_ls, zorder=5)

@@ -78,7 +78,7 @@ def archive_trip_workspace(
             out.biometrics_slices = archive_biometrics_slice(cfg, report=bio_rep)
 
     if include_energy and cfg.energy.enabled and tracks:
-        en_rep = analyze_trip_energy(cfg, gpx_tracks=tracks, bio_report=bio_rep)
+        en_rep = analyze_trip_energy(cfg, gpx_tracks=tracks, bio_report=bio_rep, prefer_shared=True)
         if en_rep is not None:
             snap_target = cfg.paths.energy_dir / RESOLVED_ENERGY_FILENAME
             if dry_run:

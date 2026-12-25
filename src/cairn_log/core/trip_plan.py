@@ -23,8 +23,10 @@ from cairn_log.core.gpx_io import (
 )
 from cairn_log.core.media_io import extract_media_item
 from cairn_log.core.photo_sources import (
+    DiscoveredMediaFile,
     MediaScanResult,
     find_filename_collisions,
+    flatten_exclude_specs,
     in_date_range,
     match_exclude_pattern,
     scan_media_files,
@@ -45,12 +47,15 @@ class LocalizedMediaScan:
 
 def scan_localized_media(photos_path: Path, cfg: CairnConfig) -> LocalizedMediaScan:
     """Scan ``photos_path``, extract timestamps/EXIF, localize to ``cfg.trip.tz``, and group by date."""
-    scan = scan_media_files(photos_path, cfg)
+    raw_scan = scan_media_files(photos_path, cfg, allow_date_scoped=False)
     by_date: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    kept_media: list[DiscoveredMediaFile] = []
+    extra_excluded: list[Path] = []
+    extra_matched: set[str] = set()
     unreadable: list[str] = []
     reassigned = 0
 
-    for df in scan.media_files:
+    for df in raw_scan.media_files:
         item = extract_media_item(df.path, df.parent_folder_name, cfg)
         if item is None or item["time_utc"] is None:
             unreadable.append(df.path.name)
@@ -58,20 +63,47 @@ def scan_localized_media(photos_path: Path, cfg: CairnConfig) -> LocalizedMediaS
         item["ts"] = float(item["time_utc"].timestamp())
         item["time_local"] = item["time_utc"].astimezone(cfg.trip.tz)
         local_date = item["time_local"].strftime("%Y-%m-%d")
+        hit_pat = match_exclude_pattern(df.path.name, local_date, cfg.media.exclude_files, allow_date_scoped=True)
+        if hit_pat is not None:
+            extra_excluded.append(df.path)
+            extra_matched.add(hit_pat.lower())
+            continue
+        kept_media.append(df)
         item["local_date"] = local_date
         item["folder_date"] = df.folder_date
-        if not in_date_range(local_date, scan.plan.date_range):
+        if not in_date_range(local_date, raw_scan.plan.date_range):
             continue
         if df.folder_date and df.folder_date != local_date:
             reassigned += 1
         by_date[local_date].append(item)
+
+    if extra_excluded or isinstance(cfg.media.exclude_files, dict):
+        still_unmatched: list[str] = []
+        seen_unmatched: set[str] = set()
+        already_matched = {
+            pat.lower()
+            for _, pat in flatten_exclude_specs(cfg.media.exclude_files)
+            if pat not in raw_scan.unmatched_exclude_patterns
+        } | extra_matched
+        for _, pat in flatten_exclude_specs(cfg.media.exclude_files):
+            if pat.lower() not in already_matched and pat not in seen_unmatched:
+                still_unmatched.append(pat)
+                seen_unmatched.add(pat)
+        resolved_scan = MediaScanResult(
+            plan=raw_scan.plan,
+            media_files=kept_media,
+            excluded_files=[*raw_scan.excluded_files, *extra_excluded],
+            unmatched_exclude_patterns=still_unmatched,
+        )
+    else:
+        resolved_scan = raw_scan
 
     ordered = {
         d_str: sorted(items, key=lambda x: (float(x["ts"]), str(x["filename"])))
         for d_str, items in sorted(by_date.items())
     }
     return LocalizedMediaScan(
-        scan=scan,
+        scan=resolved_scan,
         items_by_date=ordered,
         unreadable_files=unreadable,
         reassigned_midnight_count=reassigned,
@@ -407,8 +439,10 @@ def sync_day_units_from_output_folders(
                 continue
             if cfg.media.exclude_files and match_exclude_pattern(p.name, date_str, cfg.media.exclude_files):
                 continue
-            it = aligned_by_name.get(p.name.lower())
-            if it is None:
+            base_it = aligned_by_name.get(p.name.lower())
+            if base_it is not None:
+                it: dict[str, Any] | None = {**base_it, "path": p}
+            else:
                 it = extract_media_item(p, unit_dir.name, cfg)
                 if it is None or it["time_utc"] is None:
                     continue

@@ -23,7 +23,7 @@ import urllib.error
 import urllib.request
 
 from cairn_log.domain.constants import USER_AGENT
-from cairn_log.adapters.google_timeline import TimelineActivity
+from cairn_log.domain.telemetry_models import TimelineActivity
 from cairn_log.config import CairnConfig
 from cairn_log.domain.geo import (
     compute_framed_mercator_bounds,
@@ -454,12 +454,13 @@ def route_stops_ors(
 
 def _enrich_elevations_3dep(pts: list[TrackPointRec], cfg: CairnConfig, offline: bool) -> int:
     """Populate ``ele_m`` from cached chunked USGS 3DEP 10 m DEM rasters."""
-    if not pts or not coords_in_us_3dep_bounds([(p.lat, p.lon) for p in pts]):
+    us_pts = [p for p in pts if coords_in_us_3dep_bounds([(p.lat, p.lon)])]
+    if not us_pts:
         return 0
     chunks: list[list[TrackPointRec]] = []
     cur: list[TrackPointRec] = []
     min_lat = max_lat = min_lon = max_lon = 0.0
-    for pt in pts:
+    for pt in us_pts:
         if not cur:
             cur = [pt]
             min_lat = max_lat = pt.lat
@@ -467,7 +468,7 @@ def _enrich_elevations_3dep(pts: list[TrackPointRec], cfg: CairnConfig, offline:
             continue
         c_min_lat, c_max_lat = min(min_lat, pt.lat), max(max_lat, pt.lat)
         c_min_lon, c_max_lon = min(min_lon, pt.lon), max(max_lon, pt.lon)
-        if m_to_mi(haversine_m(c_min_lat, c_min_lon, c_max_lat, c_max_lon)) > 12.0 and len(chunks) < 18:
+        if m_to_mi(haversine_m(c_min_lat, c_min_lon, c_max_lat, c_max_lon)) > 12.0:
             chunks.append(cur)
             cur = [pt]
             min_lat = max_lat = pt.lat

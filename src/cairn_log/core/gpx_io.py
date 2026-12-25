@@ -172,6 +172,7 @@ def _enrich_kinematics(
     cum_gain_ft = 0.0
     cum_loss_ft = 0.0
     moving_sec = 0.0
+    moving_m = 0.0
     max_speed_mph = 0.0
     max_gap_sec = 0.0
     source_counts: dict[str, int] = defaultdict(int)
@@ -211,6 +212,7 @@ def _enrich_kinematics(
             is_mov = spd_mph >= moving_min_mph and dt_s <= 600.0
             if is_mov:
                 moving_sec += dt_s
+                moving_m += d_2d
                 if spd_mph < 120.0:
                     max_speed_mph = max(max_speed_mph, spd_mph)
 
@@ -281,7 +283,7 @@ def _enrich_kinematics(
         "total_gain_ft": cum_gain_ft,
         "total_loss_ft": cum_loss_ft,
         "avg_speed_mph": (total_mi / (elapsed_sec / 3600.0)) if elapsed_sec > 0.0 else 0.0,
-        "avg_moving_speed_mph": (total_mi / (moving_sec / 3600.0)) if moving_sec > 0.0 else 0.0,
+        "avg_moving_speed_mph": (m_to_mi(moving_m) / (moving_sec / 3600.0)) if moving_sec > 0.0 else 0.0,
         "max_speed_mph": max_speed_mph,
     }
 
@@ -531,17 +533,19 @@ def slice_gpx_points_for_unit(gpx_dict: dict[str, Any], unit: dict[str, Any]) ->
     if not pts or t1 < pts[0]["ts"] or t0 > pts[-1]["ts"]:
         return []
 
-    start_i = interpolate_gpx(gpx_dict, max(t0, pts[0]["ts"]))
-    end_i = interpolate_gpx(gpx_dict, min(t1, pts[-1]["ts"]))
-    interior = [p for p in pts if t0 < p["ts"] < t1]
+    eff_t0 = max(t0, float(pts[0]["ts"]))
+    eff_t1 = min(t1, float(pts[-1]["ts"]))
+    start_i = interpolate_gpx(gpx_dict, eff_t0)
+    end_i = interpolate_gpx(gpx_dict, eff_t1)
+    interior = [p for p in pts if eff_t0 < p["ts"] < eff_t1]
 
     sliced: list[dict[str, Any]] = [
-        {"lat": start_i["gpx_lat"], "lon": start_i["gpx_lon"], "smooth_ele_ft": start_i["ele_ft"], "cum_mi": start_i["cum_mi"], "ts": t0}
+        {"lat": start_i["gpx_lat"], "lon": start_i["gpx_lon"], "smooth_ele_ft": start_i["ele_ft"], "cum_mi": start_i["cum_mi"], "ts": eff_t0}
     ]
     sliced.extend(interior)
-    if t1 > t0 or not interior:
+    if eff_t1 > eff_t0:
         sliced.append(
-            {"lat": end_i["gpx_lat"], "lon": end_i["gpx_lon"], "smooth_ele_ft": end_i["ele_ft"], "cum_mi": end_i["cum_mi"], "ts": t1}
+            {"lat": end_i["gpx_lat"], "lon": end_i["gpx_lon"], "smooth_ele_ft": end_i["ele_ft"], "cum_mi": end_i["cum_mi"], "ts": eff_t1}
         )
     return sliced
 
@@ -566,6 +570,10 @@ def load_optional_waypoints(waypoints_csv: Path | None) -> list[dict[str, Any]]:
                     ele_s = norm.get("ele_ft") or norm.get("elevation_ft") or ""
                     ele_ft = float(ele_s) if ele_s else None
                 except ValueError:
+                    continue
+                if not (math.isfinite(lat_v) and math.isfinite(lon_v) and -90.0 <= lat_v <= 90.0 and -180.0 <= lon_v <= 180.0):
+                    continue
+                if ele_ft is not None and not math.isfinite(ele_ft):
                     continue
                 out.append({"name": name, "lat": lat_v, "lon": lon_v, "ele_ft": ele_ft, "source": waypoints_csv.name})
     except OSError:

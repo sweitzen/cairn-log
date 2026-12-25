@@ -72,14 +72,28 @@ def extract_timeline_tz_windows(
     active_off: int | None = None
     active_start_utc: datetime | None = None
     active_end_utc: datetime | None = None
+    active_prev_tz: tzinfo | None = None
+    last_seen_tz: tzinfo | None = None
 
-    def _flush_active() -> None:
-        """Emit an open away-from-home offset span as a snappable ``TravelTzWindow``."""
-        nonlocal active_off, active_start_utc, active_end_utc
+    def _flush_active(next_tz: tzinfo | None) -> None:
+        """Emit an open away-from-home offset span without overlapping adjacent naive wall clocks."""
+        nonlocal active_off, active_start_utc, active_end_utc, active_prev_tz
         if active_off is not None and active_start_utc is not None and active_end_utc is not None:
             dest_tz, dest_lbl = _offset_min_label(active_off)
-            s_naive = active_start_utc.astimezone(dest_tz).replace(tzinfo=None)
-            e_naive = active_end_utc.astimezone(dest_tz).replace(tzinfo=None)
+            s_dest = active_start_utc.astimezone(dest_tz).replace(tzinfo=None)
+            e_dest = active_end_utc.astimezone(dest_tz).replace(tzinfo=None)
+            s_naive = s_dest
+            if active_prev_tz is not None:
+                s_prev = active_start_utc.astimezone(active_prev_tz).replace(tzinfo=None)
+                if s_prev > s_naive:
+                    s_naive = s_prev
+            e_naive = e_dest
+            if next_tz is not None:
+                e_next = active_end_utc.astimezone(next_tz).replace(tzinfo=None)
+                if e_next < e_naive:
+                    e_naive = e_next - timedelta(seconds=1)
+            if e_naive < s_naive and e_dest >= s_dest:
+                s_naive, e_naive = s_dest, e_dest
             if e_naive >= s_naive:
                 windows.append(
                     TravelTzWindow(
@@ -93,6 +107,7 @@ def extract_timeline_tz_windows(
         active_off = None
         active_start_utc = None
         active_end_utc = None
+        active_prev_tz = None
 
     for dt_u, seg_off in points:
         home_off_td = dt_u.astimezone(home_tz).utcoffset() or timedelta(0)
@@ -100,22 +115,28 @@ def extract_timeline_tz_windows(
         if seg_off == home_off_min:
             if active_off is not None:
                 active_end_utc = dt_u
-                _flush_active()
+                _flush_active(home_tz)
+            last_seen_tz = home_tz
         else:
+            seg_tz, _ = _offset_min_label(seg_off)
             if active_off is None:
                 active_off = seg_off
                 active_start_utc = dt_u
                 active_end_utc = dt_u
+                active_prev_tz = last_seen_tz
             elif active_off == seg_off:
                 active_end_utc = dt_u
             else:
+                prev_dest_tz, _ = _offset_min_label(active_off)
                 active_end_utc = dt_u
-                _flush_active()
+                _flush_active(seg_tz)
                 active_off = seg_off
                 active_start_utc = dt_u
                 active_end_utc = dt_u
+                active_prev_tz = prev_dest_tz
+            last_seen_tz = seg_tz
 
-    _flush_active()
+    _flush_active(None)
     return windows
 
 

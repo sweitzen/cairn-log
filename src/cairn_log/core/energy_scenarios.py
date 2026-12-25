@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
+import math
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,8 @@ from cairn_log.config import CairnConfig
 from cairn_log.core.biometrics import analyze_trip_biometrics
 from cairn_log.core.energy import TripEnergyReport, analyze_trip_energy
 from cairn_log.core.gpx_io import load_gpx_dir_resolved
-from cairn_log.core.pack_state import load_fuel_log_model, resolve_energy_snapshot_path
+from cairn_log.core.pack_state import coerce_fuel_bool, load_fuel_log_model, resolve_energy_snapshot_path
+from cairn_log.core.trip_plan import select_date_strings
 from cairn_log.domain.yaml_io import load_yaml_file
 
 SWEEP_PARAM_ALIASES: dict[str, str] = {
@@ -87,21 +89,25 @@ def parse_sweep_spec(spec: str) -> tuple[str, list[float]]:
     values: list[float] = []
     if ":" in val_str:
         parts = [float(p.strip()) for p in val_str.split(":")]
-        if len(parts) != 3 or parts[2] <= 0.0 or parts[1] < parts[0]:
+        if len(parts) != 3 or not all(math.isfinite(p) for p in parts) or parts[2] <= 0.0 or parts[1] < parts[0]:
             raise ValueError(f"Invalid sweep range {val_str!r}; expected 'start:stop:step' with step > 0.")
         start, stop, step = parts
+        if ((stop - start) / step) > 200.0 + 1e-9:
+            raise ValueError(f"Sweep range {val_str!r} exceeds maximum of 200 evaluation points.")
         cur = start
-        guard = 0
-        while cur <= stop + 1e-9 and guard < 200:
+        while cur <= stop + 1e-9:
             values.append(round(cur, 4))
             cur += step
-            guard += 1
     else:
-        values = [round(float(tok.strip()), 4) for tok in val_str.split(",") if tok.strip()]
+        raw_list = [float(tok.strip()) for tok in val_str.split(",") if tok.strip()]
+        if not all(math.isfinite(v) for v in raw_list):
+            raise ValueError(f"Non-finite value in sweep specification {spec!r}.")
+        values = [round(v, 4) for v in raw_list]
 
-    if len(values) < 2:
-        raise ValueError(f"Parameter sweep {spec!r} requires at least 2 distinct evaluation points.")
-    return key, values
+    unique_sorted = sorted(set(values))
+    if len(unique_sorted) < 2 or len(unique_sorted) > 200:
+        raise ValueError(f"Parameter sweep {spec!r} requires between 2 and 200 distinct evaluation points.")
+    return key, unique_sorted
 
 
 @dataclass(frozen=True)
@@ -227,7 +233,7 @@ def apply_scenario_overlay(base_fuel: dict[str, Any], overlay: dict[str, Any]) -
         rules["scale_qty"] = float(overlay["intake_scale"])
     keep_items = {str(x).strip() for x in (rules.get("keep_items") or []) if str(x).strip()}
     drop_items = {str(x).strip() for x in (rules.get("drop_items") or []) if str(x).strip()}
-    keep_off_pack = bool(rules.get("keep_off_pack", True))
+    keep_off_pack = coerce_fuel_bool(rules.get("keep_off_pack"), True)
     scale_qty = float(rules.get("scale_qty", 1.0))
     has_scale = abs(scale_qty - 1.0) > 1e-6
 
@@ -248,7 +254,7 @@ def apply_scenario_overlay(base_fuel: dict[str, Any], overlay: dict[str, Any]) -
                 if not isinstance(ent, dict):
                     continue
                 it_name = str(ent.get("item") or "").strip()
-                is_carried = bool(ent.get("carried", str(ent.get("phase") or "trail") != "pre_hike"))
+                is_carried = coerce_fuel_bool(ent.get("carried"), str(ent.get("phase") or "trail") != "pre_hike")
                 if keep_items and it_name not in keep_items:
                     if is_carried or not keep_off_pack:
                         continue
@@ -281,8 +287,40 @@ def apply_scenario_overlay(base_fuel: dict[str, Any], overlay: dict[str, Any]) -
                 d_spec["intake"].extend(copy.deepcopy(day_patch["add_intake"]))
             if isinstance(day_patch.get("water"), list):
                 d_spec["water"] = copy.deepcopy(day_patch["water"])
+            if isinstance(day_patch.get("pack_events"), list):
+                d_spec["pack_events"] = copy.deepcopy(day_patch["pack_events"])
+
+    for d_key, day_patch in ov_days.items():
+        if d_key in raw_days or not isinstance(day_patch, dict):
+            continue
+        new_spec: dict[str, Any] = {}
+        if global_tf_override is not None:
+            new_spec["terrain_factor"] = global_tf_override
+        if "terrain_factor" in day_patch:
+            new_spec["terrain_factor"] = day_patch["terrain_factor"]
+        if isinstance(day_patch.get("replace_intake"), list):
+            new_spec["intake"] = copy.deepcopy(day_patch["replace_intake"])
+        elif isinstance(day_patch.get("intake"), list):
+            new_spec["intake"] = copy.deepcopy(day_patch["intake"])
+        if isinstance(day_patch.get("add_intake"), list):
+            new_spec.setdefault("intake", [])
+            new_spec["intake"].extend(copy.deepcopy(day_patch["add_intake"]))
+        if isinstance(day_patch.get("water"), list):
+            new_spec["water"] = copy.deepcopy(day_patch["water"])
+        if isinstance(day_patch.get("pack_events"), list):
+            new_spec["pack_events"] = copy.deepcopy(day_patch["pack_events"])
+        out.setdefault("days", {})[str(d_key).strip()] = new_spec
 
     return out
+
+
+def _load_filtered_tracks(cfg: CairnConfig) -> list[dict[str, Any]]:
+    """Load resolved GPX tracks filtered by ``cfg.trip.default_days`` when configured."""
+    tracks = load_gpx_dir_resolved(cfg.paths.gpx_dir, cfg)
+    if tracks and cfg.trip.default_days:
+        keep_dates = set(select_date_strings(sorted({str(t["date_local"]) for t in tracks}), None, False, cfg))
+        tracks = [t for t in tracks if str(t["date_local"]) in keep_dates]
+    return tracks
 
 
 def run_scenario_comparison(
@@ -298,7 +336,7 @@ def run_scenario_comparison(
     """Evaluate baseline plus named and/or ad-hoc counterfactual fueling scenarios."""
     raw_base, target_path = _load_base_fuel_dict(cfg, fuel_log_path)
 
-    tracks = load_gpx_dir_resolved(cfg.paths.gpx_dir, cfg)
+    tracks = _load_filtered_tracks(cfg)
     bio = analyze_trip_biometrics(cfg, gpx_tracks=tracks)
 
     base_model = load_fuel_log_model(cfg, fuel_log_override=raw_base, fuel_log_path=target_path)
@@ -419,7 +457,7 @@ def run_parameter_sweep(
     pretty_name, unit = SWEEP_PARAM_SPECS[param_key]
     raw_base, target_path = _load_base_fuel_dict(cfg, fuel_log_path)
 
-    tracks = load_gpx_dir_resolved(cfg.paths.gpx_dir, cfg)
+    tracks = _load_filtered_tracks(cfg)
     bio = analyze_trip_biometrics(cfg, gpx_tracks=tracks)
 
     base_model = load_fuel_log_model(cfg, fuel_log_override=raw_base, fuel_log_path=target_path)

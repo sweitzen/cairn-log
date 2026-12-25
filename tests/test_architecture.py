@@ -38,31 +38,32 @@ from cairn_log import USER_AGENT as PKG_USER_AGENT, __version__
 import shlex
 
 from cairn_log.cli import build_cli_parser, iter_cli_command_specs
-from cairn_log.config import (
-    DEFAULT_CONFIG,
-    load_config,
-    save_trip_lock,
-)
-from cairn_log.domain.constants import (
-    PACKAGE_VERSION,
-    STATIC_BASEMAP_CHOICES,
-    USER_AGENT,
-    normalize_static_basemap,
-)
-from cairn_log.domain.geo import coords_in_us_3dep_bounds
-from cairn_log.domain.telemetry_models import iso_to_utc_ms, parse_iso_utc
-from cairn_log.domain.time_windows import parse_local_hhmm, parse_local_time_window
-from cairn_log.domain.yaml_io import (
-    load_yaml_file,
-    parse_frontmatter_tags,
-    split_markdown_sections,
-)
+from cairn_log.config import DEFAULT_CONFIG, load_config, save_trip_lock
+from cairn_log.domain.constants import PACKAGE_VERSION, STATIC_BASEMAP_CHOICES, USER_AGENT, normalize_static_basemap
+import hashlib
+import json
+import types
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+from PIL import Image
+
+from cairn_log.adapters.google_timeline import load_google_timeline
+from cairn_log.domain.geo import compute_framed_mercator_bounds, coords_in_us_3dep_bounds, extract_date_str
+from cairn_log.domain.telemetry_models import TimelineActivity, TimelinePoint, TimelineVisit, iso_to_utc_ms, parse_iso_utc
+from cairn_log.domain.time_windows import parse_local_hhmm, parse_local_time_window, parse_tz_window_spec, resolve_timezone
+from cairn_log.domain.yaml_io import dump_yaml_text, load_yaml_file, parse_frontmatter_tags, parse_yaml_text, split_markdown_sections
+from cairn_log.services.dem import bilinear_sample_dem_m, fetch_cached_dem_grid
+from cairn_log.services.exiftool import build_exiftool_record, run_exiftool_batch, verify_exiftool_readback
+from cairn_log.services.google_drive import upload_workbook_to_google_sheet
+from cairn_log.services.ors_routing import TrackPointRec, enrich_track_elevations
+from cairn_log.services.tiles import fetch_basemap_image, resolve_basemap_preset
 
 ALLOWED_LAYER_DEPS: dict[str, frozenset[str]] = {
     "domain": frozenset({"domain"}),
     "config": frozenset({"domain", "config"}),
     "adapters": frozenset({"domain", "adapters"}),
-    "services": frozenset({"domain", "config", "adapters", "services"}),
+    "services": frozenset({"domain", "config", "services"}),
     "core": frozenset({"domain", "config", "adapters", "services", "core"}),
     "renderers": frozenset({"domain", "config", "adapters", "services", "core", "renderers"}),
     "pipeline": frozenset({"domain", "config", "adapters", "services", "core", "renderers"}),
@@ -77,14 +78,8 @@ FORBIDDEN_LAYER_LIBS: dict[str, frozenset[str]] = {
 }
 
 FORBIDDEN_PERSONAL_TOKENS: tuple[str, ...] = (
-    "H50" + "74",
-    "BA" + "7B",
-    "SM-" + "S938U",
-    "SM-" + "S908U",
-    "SM-" + "N960U",
-    "garmin_" + "fenix9",
-    "America/" + "Chicago",
-    "America/" + "Phoenix",
+    "H50" + "74", "BA" + "7B", "SM-" + "S938U", "SM-" + "S908U",
+    "SM-" + "N960U", "garmin_" + "fenix9", "America/" + "Chicago", "America/" + "Phoenix",
 )
 
 EVOLUTIONARY_RE = re.compile(
@@ -528,6 +523,153 @@ class TestArchitectureAndDrift(unittest.TestCase):
             self.assertEqual(aug_cfg.trip.tz_label, "MDT")
             self.assertEqual(nov_cfg.trip.tz_label, "MST")
 
+    def test_yaml_fallback_dates_dst_spring_offsets_and_config_guards(self) -> None:
+        """Verify YAML backslash/drive/flow parsing, calendar dates, spring-forward DST, and config bounds."""
+        win_obj = {"dir": r"C:\new_photos\tab\test", "note": r"literal \n token"}
+        self.assertEqual(parse_yaml_text(dump_yaml_text(win_obj)), win_obj)
+        parsed_flow = parse_yaml_text(
+            'date_range: {start: "2026-08-10", end: "2026-08-14"}\n'
+            'tags: ["canyon, rim", "alpine: high"]\n'
+            '"08:00": "Trailhead"\n'
+            "directories:\n  - C:/Users/alice/Photos/2026-08-10\n  - https://example.org/archive\n"
+        )
+        self.assertEqual(parsed_flow["date_range"], {"start": "2026-08-10", "end": "2026-08-14"})
+        self.assertEqual(parsed_flow["tags"], ["canyon, rim", "alpine: high"])
+        self.assertEqual(parsed_flow["08:00"], "Trailhead")
+        self.assertEqual(parsed_flow["directories"], ["C:/Users/alice/Photos/2026-08-10", "https://example.org/archive"])
+
+        self.assertIsNone(extract_date_str("IMG_20260231_120000.jpg"))
+        self.assertIsNone(extract_date_str("2025-02-29_nonleap.gpx"))
+        self.assertEqual(extract_date_str("2024-02-29_leap.gpx"), "2024-02-29")
+        self.assertEqual(extract_date_str("batch_20260001_20260810.gpx"), "2026-08-10")
+        b_neg = compute_framed_mercator_bounds([(-112.14, 36.06)], -1.5, 0.1, 0.2)
+        self.assertGreater(min(b_neg[1] - b_neg[0], b_neg[3] - b_neg[2]), 0.0)
+
+        denver = ZoneInfo("America/Denver")
+        spring_utcs = [
+            parse_local_hhmm("2026-03-08", tok, denver).astimezone(timezone.utc)
+            for tok in ("01:45", "01:59:59", "02:00", "02:30", "02:59:59", "03:00", "03:15")
+        ]
+        self.assertEqual(spring_utcs, sorted(spring_utcs))
+        s0, s1 = parse_local_time_window("02:30-03:15", "2026-03-08", denver)
+        self.assertEqual((s1 - s0).total_seconds(), 900.0)
+        with self.assertRaises(ValueError):
+            parse_local_time_window("02:15-02:45", "2026-03-08", denver)
+        self.assertEqual(
+            resolve_timezone("UTC+25:00", fallback_offset_hours=-7.0).utcoffset(None),
+            datetime(2026, 1, 1, tzinfo=denver).utcoffset(),
+        )
+        for bad_spec in ("2026-08-10..2026-08-12=UTC-07:99", "2026-08-10..2026-08-12=UTC+25:00"):
+            with self.assertRaises(ValueError):
+                parse_tz_window_spec(bad_spec)
+
+        for bad_epoch in (float("nan"), float("inf"), float("-inf"), "99999999999999999999"):
+            self.assertIsNone(parse_iso_utc(bad_epoch))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copy2(REPO_ROOT / "config.yml", root / "config.yml")
+            t_dir = root / "trips" / "2026-08_cfg-guards"
+            t_dir.mkdir(parents=True)
+            for invalid_cfg in (
+                "energy:\n  tef_fraction: .nan\n",
+                "telemetry:\n  moving_speed_min_mph: .inf\n",
+                "trip:\n  fallback_utc_offset_hours: 30.0\n",
+                'maps:\n  contour_color: "#GGGGGG"\n',
+                "biometrics:\n  glucose_low_mg_dl: 190.0\n  glucose_high_mg_dl: 180.0\n",
+                "story_units:\n  target_min_items: 12\n  max_items_per_unit: 8\n",
+            ):
+                (t_dir / "trip.yml").write_text(invalid_cfg, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    load_config(root / "config.yml", trip="2026-08_cfg-guards", require_trip=True)
+
+    def test_timeline_domain_models_and_service_edge_hardening(self) -> None:
+        """Verify Layer-0 Timeline models, NoData DEM masking, 3DEP chunking, tiles, ExifTool, and Drive query escaping."""
+        tp = TimelinePoint(36.1, -112.1, datetime(2026, 8, 10, 12, 0, tzinfo=timezone.utc))
+        tv = TimelineVisit(36.1, -112.1, tp.time_utc, tp.time_utc)
+        ta = TimelineActivity(tp.time_utc, tp.time_utc, "HIKING", "foot-hiking")
+        self.assertEqual((tp.ts > 0.0, tv.lat, ta.mapped_profile), (True, 36.1, "foot-hiking"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tl_p = root / "tl_bad_floats.json"
+            tl_p.write_text(json.dumps({
+                "semanticSegments": [{
+                    "startTime": "2026-08-10T12:00:00Z",
+                    "timelinePath": [{"point": "36.1000, -112.1000", "durationMinutesOffsetFromStartTime": "bad"}],
+                    "activity": {"topCandidate": {"type": "HIKING", "probability": "nan"}, "distanceMeters": "bad"},
+                }]
+            }), encoding="utf-8")
+            self.assertEqual(load_google_timeline(tl_p).total_points_kept, 1)
+
+            bounds = compute_framed_mercator_bounds([(-112.1, 36.1), (-112.0, 36.2)], 1.5, 0.1, 0.2)
+            xmin, xmax, ymin, ymax = bounds
+            cache_key = f"3dep_v1|{xmin:.1f},{ymin:.1f},{xmax:.1f},{ymax:.1f}|64x64"
+            tif_p = root / "cache" / "3dep_dem" / f"{hashlib.sha1(cache_key.encode('utf-8')).hexdigest()[:20]}.tif"
+            tif_p.parent.mkdir(parents=True, exist_ok=True)
+            grid_m = np.full((64, 64), 2000.0, dtype=np.float32)
+            grid_m[:20, :20] = -9999.0
+            Image.fromarray(grid_m, mode="F").save(tif_p, format="TIFF")
+            dem_ft = fetch_cached_dem_grid(bounds, 64, 64, root / "cache", offline=True, max_dim=64)
+            self.assertIsNone(bilinear_sample_dem_m(dem_ft, bounds, 36.21, -112.11))
+            self.assertAlmostEqual(bilinear_sample_dem_m(dem_ft, bounds, 36.10, -112.00) or 0.0, 2000.0, places=1)
+
+            cfg = load_config(REPO_ROOT / "config.yml", require_trip=False)
+            us_pts = [TrackPointRec(35.0 + i * 0.25, -111.0, None, tp.time_utc) for i in range(22)]
+            us_pts.append(TrackPointRec(23.0, -110.0, 800.0, tp.time_utc))
+            with patch("cairn_log.services.ors_routing.fetch_cached_dem_grid", return_value=np.full((8, 8), 3280.839895)) as m_dem:
+                self.assertIn("3dep", enrich_track_elevations(us_pts, cfg, api_key=None, offline=True))
+                self.assertGreaterEqual(m_dem.call_count, 20)
+                self.assertAlmostEqual(us_pts[21].ele_m or 0.0, 1000.0, places=1)
+                self.assertAlmostEqual(us_pts[-1].ele_m or 0.0, 800.0, places=1)
+
+            one_tile = Image.new("RGBA", (256, 256), (40, 60, 80, 255))
+            with patch("cairn_log.services.tiles._fetch_single_tile", side_effect=[one_tile] + [None] * 30):
+                _, had_t = fetch_basemap_image(
+                    resolve_basemap_preset("usgs_topo"), (-1.25e7, -1.24e7, 4.3e6, 4.4e6),
+                    400, 300, root / "tiles", offline=True, contour_color="#GGGGGG",
+                )
+                self.assertFalse(had_t)
+
+            rec_dash = build_exiftool_record(Path("-leading_dash.jpg"), caption="2026", title="10420")
+            self.assertEqual(rec_dash["SourceFile"], "./-leading_dash.jpg")
+            seen_args: list[str] = []
+
+            def fake_exif_run(cmd: list[str], **_kw: object) -> MagicMock:
+                """Capture ExifTool ``-@`` argfile entry and return numeric JSON tags."""
+                seen_args.append(Path(cmd[cmd.index("-@") + 1]).read_text(encoding="utf-8").strip())
+                return MagicMock(returncode=0, stderr="", stdout=json.dumps([{
+                    "SourceFile": Path("./-leading_dash.jpg").resolve().as_posix(), "Description": 2026, "Title": 10420,
+                }]))
+
+            with patch("cairn_log.services.exiftool.subprocess.run", side_effect=fake_exif_run):
+                run_exiftool_batch(Path("/usr/bin/exiftool"), [{"SourceFile": "-leading_dash.jpg"}])
+                self.assertEqual(verify_exiftool_readback(Path("/usr/bin/exiftool"), [rec_dash]), [])
+            self.assertEqual(seen_args, ["./-leading_dash.jpg", "./-leading_dash.jpg"])
+
+            xlsx_p, tok_p = root / "tracks.xlsx", root / "token.json"
+            xlsx_p.write_bytes(b"PK")
+            tok_p.write_text("{}", encoding="utf-8")
+            fake_svc = MagicMock()
+            fake_svc.files.return_value.list.return_value.execute.return_value = {"files": []}
+            fake_svc.files.return_value.create.return_value.execute.return_value = {"id": "id1", "webViewLink": "u"}
+            fake_creds = MagicMock(from_authorized_user_file=MagicMock(return_value=MagicMock(valid=True)))
+            fake_mods = {
+                "google": types.ModuleType("google"),
+                "google.auth": types.ModuleType("google.auth"),
+                "google.auth.transport": types.ModuleType("google.auth.transport"),
+                "google.auth.transport.requests": types.SimpleNamespace(Request=MagicMock()),
+                "google.oauth2": types.ModuleType("google.oauth2"),
+                "google.oauth2.credentials": types.SimpleNamespace(Credentials=fake_creds),
+                "google_auth_oauthlib": types.ModuleType("google_auth_oauthlib"),
+                "google_auth_oauthlib.flow": types.SimpleNamespace(InstalledAppFlow=MagicMock()),
+                "googleapiclient": types.ModuleType("googleapiclient"),
+                "googleapiclient.discovery": types.SimpleNamespace(build=MagicMock(return_value=fake_svc)),
+                "googleapiclient.http": types.SimpleNamespace(MediaFileUpload=MagicMock()),
+            }
+            with patch.dict("sys.modules", fake_mods):
+                upload_workbook_to_google_sheet(xlsx_p, sheet_title="S", credentials_path=root / "c.json", token_path=tok_p, folder_id="dir'1\\2")
+            self.assertIn("'dir\\'1\\\\2' in parents", fake_svc.files.return_value.list.call_args.kwargs["q"])
 
 if __name__ == "__main__":
     unittest.main()

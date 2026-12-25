@@ -12,6 +12,7 @@ Read-only queries (``create=False``) never create an empty database file on disk
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 import sqlite3
 from typing import Iterable
@@ -215,7 +216,8 @@ class TelemetryDB:
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
         else:
-            uri = f"file:{self.db_path.resolve().as_posix()}?mode=ro"
+            esc_p = self.db_path.resolve().as_posix().replace("%", "%25").replace("?", "%3f").replace("#", "%23")
+            uri = f"file:{esc_p}?mode=ro"
             conn = sqlite3.connect(uri, uri=True)
         self._conn = conn
         return self
@@ -284,7 +286,11 @@ class TelemetryDB:
 
     def upsert_weather_samples(self, rows: Iterable[WeatherRow]) -> int:
         """Batch-upsert ``WeatherRow`` items into ``weather_samples``."""
-        payload = [(r.device_id, int(r.ts_ms), float(r.temp_f), float(r.rh_pct)) for r in rows]
+        payload = [
+            (r.device_id, int(r.ts_ms), float(r.temp_f), float(r.rh_pct))
+            for r in rows
+            if math.isfinite(float(r.temp_f)) and math.isfinite(float(r.rh_pct))
+        ]
         if not payload:
             return 0
         self.conn.executemany(
@@ -300,9 +306,16 @@ class TelemetryDB:
         return len(payload)
 
     def delete_weather_device_samples(self, device_id: str) -> int:
-        """Delete all ``weather_samples`` and ``devices`` rows for ``device_id``."""
+        """Delete ``weather_samples``, ``devices``, and matching ``ingest_log`` rows for ``device_id``."""
+        dev_low = device_id.strip().lower()
         cur = self.conn.execute("DELETE FROM weather_samples WHERE device_id = ?", (device_id,))
         self.conn.execute("DELETE FROM devices WHERE device_id = ? AND domain = 'weather'", (device_id,))
+        self.conn.execute(
+            "DELETE FROM ingest_log WHERE lower(adapter) IN (?, ?) "
+            "OR (adapter IN ('govee_csv', 'govee_zip') AND (lower(source_path) LIKE ? "
+            "OR NOT EXISTS (SELECT 1 FROM devices WHERE domain = 'weather')))",
+            (f"govee_csv:{dev_low}", f"govee_zip:{dev_low}", f"%{dev_low}%"),
+        )
         return cur.rowcount
 
     def query_weather_samples(
@@ -365,7 +378,7 @@ class TelemetryDB:
 
     def upsert_bio_samples(self, rows: Iterable[BioSampleRow]) -> int:
         """Batch-upsert scalar ``BioSampleRow`` observations into ``bio_samples``."""
-        payload = [(int(r.ts_ms), r.source, r.metric, float(r.value)) for r in rows]
+        payload = [(int(r.ts_ms), r.source, r.metric, float(r.value)) for r in rows if math.isfinite(float(r.value))]
         if not payload:
             return 0
         self.conn.executemany(

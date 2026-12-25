@@ -18,6 +18,7 @@ from __future__ import annotations
 import copy
 from dataclasses import fields
 from datetime import datetime, timezone
+import math
 from pathlib import Path
 import re
 from typing import Any
@@ -60,6 +61,7 @@ from cairn_log.domain.yaml_io import dump_yaml_text, load_yaml_file
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_CONFIG_PATH = REPO_ROOT / "config.yml"
 YEAR_MONTH_SLUG_RE = re.compile(r"(20\d{2})[-_](0[1-9]|1[0-2])")
+HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
 
 def deep_merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -229,14 +231,33 @@ def _coerce_manual_splits(raw: Any) -> dict[str, tuple[str, ...]]:
     }
 
 
+def _coerce_finite_float(val: Any, label: str) -> float:
+    """Validate and coerce ``val`` into a finite floating-point number."""
+    if isinstance(val, bool):
+        raise ValueError(f"Expected a number for '{label}', got bool.")
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"Expected a finite number for '{label}', got {val!r}.")
+    return fval
+
+
+def _validate_utc_offset_hours(val: float, label: str) -> float:
+    """Verify a fallback UTC offset in hours is finite and strictly within (-24, 24)."""
+    if not math.isfinite(val) or not (-24.0 < val < 24.0):
+        raise ValueError(f"'{label}' must be strictly between -24 and +24 hours, got {val!r}.")
+    return val
+
+
 def _validate_dataclass_fields(cls: type, kwargs: dict[str, Any], section: str) -> Any:
-    """Validate ``choices``, ``min``, and ``max`` field metadata before instantiating ``cls``."""
+    """Validate finiteness, ``choices``, ``min``, and ``max`` field metadata before instantiating ``cls``."""
     for fld in fields(cls):
         if fld.name not in kwargs:
             continue
         val = kwargs[fld.name]
         if val is None:
             continue
+        if isinstance(val, float) and not math.isfinite(val):
+            raise ValueError(f"'{section}.{fld.name}' must be a finite number, got {val!r}.")
         choices = fld.metadata.get("choices")
         if choices and val not in choices:
             raise ValueError(
@@ -321,9 +342,7 @@ def _coerce_simple_section(cls: type, raw_sec: dict[str, Any], section: str) -> 
                 raise ValueError(f"Expected an integer for '{label}', got bool.")
             kwargs[fld.name] = int(val)
         elif isinstance(def_val, float):
-            if isinstance(val, bool):
-                raise ValueError(f"Expected a number for '{label}', got bool.")
-            kwargs[fld.name] = float(val)
+            kwargs[fld.name] = _coerce_finite_float(val, label)
         elif isinstance(def_val, Path):
             kwargs[fld.name] = Path(str(val)).expanduser()
         elif isinstance(def_val, tuple):
@@ -444,9 +463,13 @@ def load_config(
     def_days = tr_raw.get("default_days")
     coerced_days = _coerce_str_tuple(def_days, "trip.default_days") if def_days is not None else None
     ref_date = _infer_trip_reference_date(coerced_days, trip_slug, paths_cfg.gpx_dir if trip_root is not None else None)
+    tr_fb = _validate_utc_offset_hours(
+        _coerce_finite_float(tr_raw.get("fallback_utc_offset_hours", 0.0), "trip.fallback_utc_offset_hours"),
+        "trip.fallback_utc_offset_hours",
+    )
     trip_cfg = TripConfig(
         timezone=str(tr_raw.get("timezone") or "UTC"),
-        fallback_utc_offset_hours=float(tr_raw.get("fallback_utc_offset_hours", 0.0)),
+        fallback_utc_offset_hours=tr_fb,
         timezone_label=str(tr_raw["timezone_label"]).strip() if tr_raw.get("timezone_label") else None,
         default_days=coerced_days,
         reference_date=ref_date,
@@ -487,12 +510,13 @@ def load_config(
         WeatherConfig,
         {
             **wx_raw,
-            "calibration_temp_offset_f": float(cal_t) if cal_t is not None else None,
-            "calibration_rh_offset_pct": float(cal_rh) if cal_rh is not None else None,
+            "calibration_temp_offset_f": _coerce_finite_float(cal_t, "weather.calibration_temp_offset_f") if cal_t is not None else None,
+            "calibration_rh_offset_pct": _coerce_finite_float(cal_rh, "weather.calibration_rh_offset_pct") if cal_rh is not None else None,
             "sensors": (),
         },
         "weather",
     )
+    _validate_utc_offset_hours(wx_base.fallback_utc_offset_hours, "weather.fallback_utc_offset_hours")
     weather_cfg = WeatherConfig(**{**{f.name: getattr(wx_base, f.name) for f in fields(WeatherConfig)}, "sensors": sensors})
 
     bio_raw = dict(_validate_known_keys(BiometricsConfig, merged["biometrics"], "biometrics"))
@@ -500,9 +524,14 @@ def load_config(
     if lr_raw is None:
         lr_raw = {}
     lr_cfg = _coerce_simple_section(LibreViewConfig, lr_raw, "biometrics.libreview")
+    _validate_utc_offset_hours(lr_cfg.fallback_utc_offset_hours, "biometrics.libreview.fallback_utc_offset_hours")
     for spec in lr_cfg.timezone_windows:
         parse_tz_window_spec(spec)
     bio_base = _coerce_simple_section(BiometricsConfig, {**bio_raw, "libreview": lr_cfg}, "biometrics")
+    if not (bio_base.glucose_low_mg_dl < bio_base.glucose_high_mg_dl <= bio_base.glucose_very_high_mg_dl):
+        raise ValueError(
+            "biometrics glucose thresholds must satisfy glucose_low_mg_dl < glucose_high_mg_dl <= glucose_very_high_mg_dl."
+        )
     biometrics_cfg = BiometricsConfig(
         **{**{f.name: getattr(bio_base, f.name) for f in fields(BiometricsConfig)}, "libreview": lr_cfg}
     )
@@ -518,7 +547,7 @@ def load_config(
             **pg_raw,
             "output_dir": pg_out_raw if pg_out_raw.is_absolute() else (base_for_pg / pg_out_raw),
             "cache_dir": pg_cache_raw if pg_cache_raw.is_absolute() else (repo_root / pg_cache_raw),
-            "timeline_clip_to_photos_min": float(clip_raw) if clip_raw is not None else None,
+            "timeline_clip_to_photos_min": _coerce_finite_float(clip_raw, "photo_gpx.timeline_clip_to_photos_min") if clip_raw is not None else None,
         },
         "photo_gpx",
     )
@@ -526,6 +555,10 @@ def load_config(
     su_raw = dict(_validate_known_keys(StoryUnitsConfig, merged["story_units"], "story_units"))
     man_splits = _coerce_manual_splits(su_raw.pop("manual_splits", None))
     su_base = _coerce_simple_section(StoryUnitsConfig, {**su_raw, "manual_splits": {}}, "story_units")
+    if su_base.target_min_items > su_base.max_items_per_unit or su_base.target_ideal_low > su_base.target_ideal_high:
+        raise ValueError(
+            "story_units bounds must satisfy target_min_items <= max_items_per_unit and target_ideal_low <= target_ideal_high."
+        )
     su_cfg = StoryUnitsConfig(
         **{**{f.name: getattr(su_base, f.name) for f in fields(StoryUnitsConfig)}, "manual_splits": man_splits}
     )
@@ -536,6 +569,12 @@ def load_config(
     if mp_raw.get("basemap") is not None:
         mp_raw["basemap"] = normalize_static_basemap(str(mp_raw["basemap"]))
     maps_cfg = _coerce_simple_section(MapsConfig, mp_raw, "maps")
+    if maps_cfg.contour_color.strip().lower() != "original" and not HEX_COLOR_RE.match(maps_cfg.contour_color.strip()):
+        raise ValueError(f"Invalid hex color {maps_cfg.contour_color!r} for 'maps.contour_color'.")
+    for color_fld in ("track_highlight_color", "track_context_color", "pin_photo_color", "pin_video_color", "wedge_color"):
+        c_val = str(getattr(maps_cfg, color_fld)).strip()
+        if not HEX_COLOR_RE.match(c_val):
+            raise ValueError(f"Invalid hex color {c_val!r} for 'maps.{color_fld}'.")
 
     xl_raw = dict(_validate_known_keys(ExcelUploadConfig, merged["excel_upload"], "excel_upload"))
     xl_cfg = _coerce_simple_section(

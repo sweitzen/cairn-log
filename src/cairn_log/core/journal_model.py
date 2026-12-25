@@ -183,6 +183,7 @@ def compile_journal_trip_data(
             media_payload: list[dict[str, Any]] = []
             u_lats: list[float] = []
             u_lons: list[float] = []
+            stem_counts = Counter(Path(it["filename"]).stem.lower() for it in u["items"])
 
             for pos, it in enumerate(u["items"], start=1):
                 total_media += 1
@@ -209,10 +210,13 @@ def compile_journal_trip_data(
                     parse_captions=cfg.maps.parse_caption_directions,
                 )
 
-                stem_safe = f"{uid}_{idx_num:02d}_{Path(fn).stem}"
+                fn_path = Path(fn)
+                ext_tok = fn_path.suffix.lower().lstrip(".")
+                ext_sfx = f"_{ext_tok}" if (ext_tok and stem_counts[fn_path.stem.lower()] > 1) else ""
+                stem_safe = f"{uid}_{pos:02d}_{fn_path.stem}{ext_sfx}"
                 thumb_rel = f"media/thumbs/{stem_safe}.webp"
                 if it["kind"] == "video":
-                    full_rel = f"media/video/{uid}_{fn}"
+                    full_rel = f"media/video/{uid}_{pos:02d}_{fn}"
                     poster_rel = thumb_rel
                     media_jobs.append({
                         "kind": "video",

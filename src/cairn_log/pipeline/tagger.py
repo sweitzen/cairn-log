@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 from pathlib import Path
+import re
 import shutil
 from typing import Any
 
@@ -27,6 +28,9 @@ from cairn_log.core.summaries import (
 )
 from cairn_log.core.trip_plan import select_date_strings
 from cairn_log.domain.constants import ISO_DATE_DIR_RE, UNIT_FOLDER_RE
+from cairn_log.domain.geo import extract_date_str
+
+OVERVIEW_MAP_RE = re.compile(r"^Day(\d+)_overview_map\.jpg$", re.IGNORECASE)
 from cairn_log.services.exiftool import (
     build_exiftool_record,
     resolve_exiftool_binary,
@@ -93,7 +97,10 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
         print(f"Output directory does not exist: {out_root} (run 'cairn units' first).")
         return 0
 
-    date_dirs = sorted(p for p in out_root.iterdir() if p.is_dir() and ISO_DATE_DIR_RE.match(p.name))
+    date_dirs = sorted(
+        p for p in out_root.iterdir()
+        if p.is_dir() and ISO_DATE_DIR_RE.match(p.name) and extract_date_str(p.name) == p.name
+    )
     if not date_dirs:
         print(f"No dated output folders found in {out_root} (run 'cairn units' first).")
         return 0
@@ -122,9 +129,17 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
             continue
         maps_dir = date_dir / active_cfg.maps.output_subdir
         tagged_day_nums: set[int] = set()
+        if maps_dir.is_dir():
+            for mp_file in maps_dir.iterdir():
+                m_ov = OVERVIEW_MAP_RE.match(mp_file.name) if mp_file.is_file() else None
+                if m_ov:
+                    tagged_day_nums.add(int(m_ov.group(1)))
 
         for unit_dir in sorted(p for p in date_dir.iterdir() if p.is_dir() and UNIT_FOLDER_RE.match(p.name)):
             uid = unit_dir.name
+            m_unit = UNIT_FOLDER_RE.match(uid)
+            if m_unit:
+                tagged_day_nums.add(int(m_unit.group(1)))
             if want_units is not None and uid.lower() not in want_units:
                 continue
 
@@ -133,6 +148,7 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
                 warnings.append(f"{uid}: missing description Markdown in {active_cfg.paths.descriptions_dir}")
                 continue
 
+            unit_map = maps_dir / f"{uid}_map.jpg"
             media_files = sorted(
                 p for p in unit_dir.iterdir()
                 if p.is_file() and p.suffix.lower() in active_cfg.media.all_media_exts
@@ -143,6 +159,7 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
                 disk_filenames=disk_names,
                 iptc_max_bytes=tg.iptc_max_bytes,
                 instagram_max_chars=tg.instagram_max_chars,
+                check_story_iptc=unit_map.is_file(),
             )
             errors.extend(u_errs)
             warnings.extend(u_warns)
@@ -167,7 +184,6 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
                     )
                 )
 
-            unit_map = maps_dir / f"{uid}_map.jpg"
             if unit_map.is_file() and desc.story:
                 records.append(
                     build_exiftool_record(
@@ -180,14 +196,14 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
                     )
                 )
 
-            m_unit = UNIT_FOLDER_RE.match(uid)
-            if m_unit:
-                tagged_day_nums.add(int(m_unit.group(1)))
-
         if tag_overview and want_units is None:
+            if not tagged_day_nums:
+                for d_num_cand, dsum_cand in day_sums.items():
+                    if dsum_cand.date == date_str:
+                        tagged_day_nums.add(d_num_cand)
             for d_num in sorted(tagged_day_nums):
                 dsum = day_sums.get(d_num)
-                if dsum is None:
+                if dsum is None or (dsum.date and dsum.date != date_str):
                     continue
                 s_errs, s_warns = validate_day_summary(
                     dsum,

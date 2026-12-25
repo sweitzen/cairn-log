@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import math
 from pathlib import Path
 from typing import Any
 import urllib.error
@@ -130,12 +131,15 @@ def fetch_cached_dem_grid(
     valid_mask = np.isfinite(arr_m) & (arr_m > -500.0) & (arr_m < 9000.0)
     if valid_mask.sum() < arr_m.size * 0.5:
         return None
-    if not valid_mask.all():
-        med_val = float(np.median(arr_m[valid_mask]))
-        arr_m = np.where(valid_mask, arr_m, med_val)
+    if valid_mask.all():
+        smoothed_m = _gaussian_smooth_2d(arr_m, sigma=1.1)
+        return smoothed_m * FT_PER_M
 
-    smoothed_m = _gaussian_smooth_2d(arr_m, sigma=1.1)
-    return smoothed_m * FT_PER_M
+    weights = valid_mask.astype(np.float64)
+    weighted_sum = _gaussian_smooth_2d(np.where(valid_mask, arr_m, 0.0), sigma=1.1)
+    weight_norm = _gaussian_smooth_2d(weights, sigma=1.1)
+    smoothed_m = weighted_sum / np.maximum(1e-6, weight_norm)
+    return np.ma.masked_array(smoothed_m * FT_PER_M, mask=~valid_mask)
 
 
 def bilinear_sample_dem_m(
@@ -144,7 +148,7 @@ def bilinear_sample_dem_m(
     lat: float,
     lon: float,
 ) -> float | None:
-    """Sample ``dem_ft`` bilinearly at ``(lat, lon)`` and return elevation in **meters**."""
+    """Sample ``dem_ft`` bilinearly at ``(lat, lon)`` and return elevation in **meters** (or ``None`` over NoData)."""
     xmin, xmax, ymin, ymax = bounds
     mx, my = lonlat_to_mercator(lon, lat)
     if not (xmin <= mx <= xmax and ymin <= my <= ymax):
@@ -161,9 +165,23 @@ def bilinear_sample_dem_m(
     dx = max(0.0, min(1.0, fx - c0))
     dy = max(0.0, min(1.0, fy - r0))
 
+    mask_arr = getattr(dem_ft, "mask", None)
+    if mask_arr is not None and mask_arr is not False:
+        if (
+            bool(mask_arr[r0, c0])
+            or bool(mask_arr[r0, c0 + 1])
+            or bool(mask_arr[r0 + 1, c0])
+            or bool(mask_arr[r0 + 1, c0 + 1])
+        ):
+            return None
+
     v00 = float(dem_ft[r0, c0])
     v10 = float(dem_ft[r0, c0 + 1])
     v01 = float(dem_ft[r0 + 1, c0])
     v11 = float(dem_ft[r0 + 1, c0 + 1])
+    min_valid_ft = -500.0 * FT_PER_M
+    max_valid_ft = 9000.0 * FT_PER_M
+    if not all(math.isfinite(v) and min_valid_ft < v < max_valid_ft for v in (v00, v10, v01, v11)):
+        return None
     ele_ft = (1.0 - dy) * ((1.0 - dx) * v00 + dx * v10) + dy * ((1.0 - dx) * v01 + dx * v11)
     return ele_ft / FT_PER_M

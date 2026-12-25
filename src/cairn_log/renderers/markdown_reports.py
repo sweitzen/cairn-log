@@ -33,6 +33,11 @@ from cairn_log.core.trip_plan import effective_coords
 from cairn_log.core.weather import TripWeatherReport, slice_unit_weather_metrics
 
 
+def _esc_md_cell(val: object) -> str:
+    """Escape Markdown pipe delimiters and line breaks inside a table cell."""
+    return " ".join(str(val).splitlines()).replace("|", "\\|").strip()
+
+
 def format_weather_log_markdown(report: TripWeatherReport) -> str:
     """Render ``output/_weather_log.md`` from a ``TripWeatherReport``."""
     lines = [
@@ -62,7 +67,7 @@ def format_weather_log_markdown(report: TripWeatherReport) -> str:
     ])
     for d in report.days:
         lines.append(
-            f"| Day {d.day_num:02d} | {d.date_str} | {d.route_title} | "
+            f"| Day {d.day_num:02d} | {d.date_str} | {_esc_md_cell(d.route_title)} | "
             f"{d.trail_min_f:.1f}–{d.trail_max_f:.1f}°F | {d.trail_avg_f:.1f}°F | "
             f"{d.trail_min_rh:.0f}–{d.trail_max_rh:.0f}% | {d.trail_max_vpd_kpa:.2f} | "
             f"{d.day_min_f:.1f} / {d.day_max_f:.1f}°F |"
@@ -96,7 +101,7 @@ def format_weather_log_markdown(report: TripWeatherReport) -> str:
             )
             cond = " (condensation risk)" if n.condensation_risk else ""
             lines.append(
-                f"| Night {n.night_num:02d} | {n.date_evening} → {n.date_morning} | {n.role_label} | "
+                f"| Night {n.night_num:02d} | {n.date_evening} → {n.date_morning} | {_esc_md_cell(n.role_label)} | "
                 f"{n.outside_low_f:.1f}°F ({n.outside_low_local:%H:%M}) | {in_s} | {ben_s} | "
                 f"{n.min_dew_spread_f:.1f}°F{cond} |"
             )
@@ -135,7 +140,7 @@ def format_biometrics_log_markdown(report: TripBiometricsReport) -> str:
             else "—"
         )
         lines.append(
-            f"| Day {d.day_num:02d} | {d.date_str} | {d.route_title} | {d.total_steps:,} | "
+            f"| Day {d.day_num:02d} | {d.date_str} | {_esc_md_cell(d.route_title)} | {d.total_steps:,} | "
             f"{d.trail_steps:,} / {d.camp_steps:,} | {d.foot_distance_mi:.2f} | {str_s} | {cad_s} | {hr_s} |"
         )
 
@@ -150,7 +155,7 @@ def format_biometrics_log_markdown(report: TripBiometricsReport) -> str:
         st_s = f"{b.stride_ft:.2f}" if b.stride_ft is not None else "—"
         cd_s = f"{b.cadence_spm:.1f}" if b.cadence_spm is not None else "—"
         lines.append(
-            f"| {b.label} | {b.distance_mi:.2f} | {b.steps:,} | {b.moving_min:.1f} | {st_s} | {cd_s} |"
+            f"| {_esc_md_cell(b.label)} | {b.distance_mi:.2f} | {b.steps:,} | {b.moving_min:.1f} | {st_s} | {cd_s} |"
         )
 
     if report.has_sleep:
@@ -218,7 +223,7 @@ def format_energy_log_markdown(report: TripEnergyReport) -> str:
         if report.has_garmin:
             g_cell = f" {d.garmin_active_kcal:,.0f} kcal |" if d.garmin_active_kcal is not None else " — |"
         lines.append(
-            f"| Day {d.day_num:02d} | {d.date_str} | {d.route_title} | {d.trail_active_kcal:,.0f} kcal |{g_cell} "
+            f"| Day {d.day_num:02d} | {d.date_str} | {_esc_md_cell(d.route_title)} | {d.trail_active_kcal:,.0f} kcal |{g_cell} "
             f"{d.tdee_kcal:,.0f} kcal | {d.intake_kcal:,.0f} kcal | {d.net_balance_kcal:+,.0f} kcal | "
             f"{d.pack_start_lb:.2f} → {d.pack_end_lb:.2f} lb |"
         )
@@ -252,7 +257,7 @@ def format_scenario_comparison_markdown(results: list[ScenarioRunResult]) -> str
         d_pk = "—" if res.key == "baseline" else f"{res.delta_pack_start_lb:+.2f} lb"
         d_td = "—" if res.key == "baseline" else f"{res.delta_tdee_kcal:+,.0f} kcal"
         lines.append(
-            f"| **{res.label}** | {r.pack_start_lb:.2f} | {d_pk} | {r.total_trail_active_kcal:,.0f} | "
+            f"| **{_esc_md_cell(res.label)}** | {r.pack_start_lb:.2f} | {d_pk} | {r.total_trail_active_kcal:,.0f} | "
             f"{r.total_tdee_kcal:,.0f} | {d_td} | {r.total_intake_kcal:,.0f} | {r.total_net_balance_kcal:+,.0f} kcal |"
         )
     return "\n".join(lines) + "\n"
@@ -464,7 +469,7 @@ def format_day_manifest_markdown(
             ele_s = f"{it['ele_ft']:,.0f} ft" if it.get("ele_ft") is not None else "—"
             kind_s = "GPS" if it.get("is_gps_status") else it["kind"]
             lines.append(
-                f"| #{idx:02d} | `{it['filename']}` | {kind_s} | {it['time_local']:%H:%M:%S} | "
+                f"| #{idx:02d} | `{_esc_md_cell(it['filename'])}` | {kind_s} | {it['time_local']:%H:%M:%S} | "
                 f"{it.get('cum_mi', 0.0):.2f} | {ele_s} | {coord_s} |"
             )
 

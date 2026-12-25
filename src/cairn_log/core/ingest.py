@@ -110,8 +110,11 @@ def _discover_candidate_files(sources: list[Path] | None, cfg: CairnConfig) -> l
                 seen.add(rp)
                 candidates.append(rp)
         elif target.is_dir():
-            for child in sorted(target.iterdir()):
-                if not child.is_file() or child.name.startswith("."):
+            entries = sorted(target.rglob("*")) if explicit_sources else sorted(target.iterdir())
+            for child in entries:
+                if not child.is_file():
+                    continue
+                if any(part.startswith(".") for part in child.relative_to(target).parts):
                     continue
                 if child.suffix.lower() not in (".zip", ".csv", ".fit"):
                     continue
@@ -211,9 +214,13 @@ def ingest_telemetry_sources(
             if adapter in ("govee_zip", "govee_csv"):
                 dev_id, lbl = _resolve_govee_sensor_meta(path, cfg, device_override)
                 parsed_wx = (
-                    parse_govee_zip_file(path, device_id=dev_id, label=lbl, export_tz=cfg.weather.export_tz)
+                    parse_govee_zip_file(
+                        path, device_id=dev_id, label=lbl, export_tz=cfg.weather.export_tz, timezone_windows=tz_windows
+                    )
                     if adapter == "govee_zip"
-                    else parse_govee_csv_file(path, device_id=dev_id, label=lbl, export_tz=cfg.weather.export_tz)
+                    else parse_govee_csv_file(
+                        path, device_id=dev_id, label=lbl, export_tz=cfg.weather.export_tz, timezone_windows=tz_windows
+                    )
                 )
                 n_rows = len(parsed_wx.rows)
                 if db_ctx is not None:
@@ -221,7 +228,9 @@ def ingest_telemetry_sources(
                         db_ctx.register_device(parsed_wx.device)
                         db_ctx.upsert_weather_samples(parsed_wx.rows)
                         db_ctx.record_ingest(
-                            IngestLogRecord(sha, path.name, adapter, now_iso, n_rows, parsed_wx.min_ts_ms, parsed_wx.max_ts_ms)
+                            IngestLogRecord(
+                                sha, path.name, f"{adapter}:{dev_id}", now_iso, n_rows, parsed_wx.min_ts_ms, parsed_wx.max_ts_ms
+                            )
                         )
                 summary.items.append(
                     IngestItemReport(
@@ -290,13 +299,22 @@ def ingest_telemetry_sources(
 
             elif adapter == "garmin_fit":
                 src_id = (device_override or "garmin_watch").strip()
-                parsed_fit = parse_garmin_fit_file(path, source_id=src_id)
+                parsed_fit = parse_garmin_fit_file(path, source_id=src_id, local_tz=cfg.trip.tz)
                 gpx_written: Path | None = None
                 activities_to_save = list(parsed_fit.activities)
                 if export_gpx_dir is not None and not dry_run:
                     gpx_written = export_garmin_track_to_gpx(parsed_fit, export_gpx_dir, cfg.trip.tz)
                     if gpx_written is not None and activities_to_save:
-                        activities_to_save[0] = replace(activities_to_save[0], gpx_exported=gpx_written.name)
+                        gps_counts: dict[str, int] = {}
+                        for rec in parsed_fit.activity_records:
+                            if rec.lat is not None and rec.lon is not None:
+                                gps_counts[rec.activity_id] = gps_counts.get(rec.activity_id, 0) + 1
+                        activities_to_save = [
+                            replace(act, gpx_exported=gpx_written.name)
+                            if gps_counts.get(act.activity_id, 0) >= 2
+                            else act
+                            for act in activities_to_save
+                        ]
 
                 n_rows = (
                     len(parsed_fit.steps)

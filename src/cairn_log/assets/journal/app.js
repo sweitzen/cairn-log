@@ -140,12 +140,26 @@
     return String(rel).replace(/#/g, "%23").replace(/\?/g, "%3F");
   }
 
+  /** Normalize a tag token to a single leading `#` display label (avoiding `##tag`). */
+  function formatHashtagLabel(tag) {
+    let clean = String(tag == null ? "" : tag).trim().replace(/^#+/, "");
+    return clean ? "#" + clean : "";
+  }
+
   /** Convert inline Markdown backticks, bold (`**`), and italics (`*`) to escaped HTML. */
   function formatInlineMarkdown(text) {
     let s = escapeHtml(text);
-    s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+    let codeSpans = [];
+    s = s.replace(/`([^`]+)`/g, function (_m, inner) {
+      let idx = codeSpans.length;
+      codeSpans.push("<code>" + inner + "</code>");
+      return "\u0000CODE" + idx + "\u0000";
+    });
     s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
     s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+    s = s.replace(/\u0000CODE(\d+)\u0000/g, function (_m, idxStr) {
+      return codeSpans[parseInt(idxStr, 10)] || "";
+    });
     return s;
   }
 
@@ -969,7 +983,7 @@
       let pill = document.createElement("button");
       pill.type = "button";
       pill.className = "tag-pill" + (state.activeTag === t.tag ? " active" : "");
-      pill.textContent = t.tag + " (" + t.count + ")";
+      pill.textContent = formatHashtagLabel(t.tag) + " (" + t.count + ")";
       pill.addEventListener("click", function () {
         state.activeTag = state.activeTag === t.tag ? null : t.tag;
         renderAll(false);
@@ -1062,7 +1076,7 @@
       "<h1 class='hero-title'>" + escapeHtml(TRIP.title || TRIP.trip_slug) + "</h1>" +
       (TRIP.tags && TRIP.tags.length
         ? "<div class='telemetry-pills'>" + TRIP.tags.slice(0, 10).map(function (t) {
-            return "<span class='tel-pill'>" + escapeHtml(t) + "</span>";
+            return "<span class='tel-pill'>" + escapeHtml(formatHashtagLabel(t)) + "</span>";
           }).join("") + "</div>"
         : "") +
       "<div class='stats-grid'>" +
@@ -1261,7 +1275,10 @@
       "<div class='media-grid'></div>" +
       (Array.isArray(unit.tags) && unit.tags.length
         ? "<div class='unit-tags'>" + unit.tags.map(function (t) {
-            return "<button type='button' class='unit-tag' data-tag='" + escapeHtml(t) + "'>#" + escapeHtml(t) + "</button>";
+            let lbl = formatHashtagLabel(t);
+            return lbl
+              ? "<button type='button' class='unit-tag' data-tag='" + escapeHtml(t) + "'>" + escapeHtml(lbl) + "</button>"
+              : "";
           }).join("") + "</div>"
         : "");
 
@@ -1288,8 +1305,9 @@
       let btnCopyTags = card.querySelector(".social-copy-tags");
       btnCopyTags.addEventListener("click", function () {
         let hashTags = (unit.tags || []).map(function (t) {
-          return "#" + t.replace(/[^A-Za-z0-9]+/g, "");
-        }).join(" ");
+          let tok = String(t == null ? "" : t).trim().replace(/^#+/, "").replace(/[^A-Za-z0-9_\u00C0-\u024F]+/g, "");
+          return tok ? "#" + tok : "";
+        }).filter(Boolean).join(" ");
         let payload = (unit.story || "") + (hashTags ? "\n\n" + hashTags : "");
         copyTextToClipboard(payload.trim(), btnCopyTags, "Copy + #Tags");
       });
@@ -1495,7 +1513,9 @@
     });
 
     let foundIdx = list.findIndex(function (x) {
-      return x.unit_id === unit.unit_id && x.index === mediaItem.index;
+      if (x.unit_id !== unit.unit_id) return false;
+      if (mediaItem.filename && x.filename) return x.filename === mediaItem.filename;
+      return x.index === mediaItem.index;
     });
     if (foundIdx === -1) return;
     state.lightboxItems = list;
@@ -1725,14 +1745,17 @@
       renderAll(flyMap ? "chapter" : false);
       document.getElementById("story-pane").scrollTop = 0;
     } else if (targetUnit) {
+      let mItem = mediaNum != null
+        ? (targetUnit.media || []).find(function (m) { return m.index === mediaNum; })
+        : null;
+      if (mItem && mItem.is_gps_status && !state.showGpsStatus) {
+        state.showGpsStatus = true;
+      }
       state.chapter = targetUnit._day.day_id;
       state.activeUnitId = targetUnit.unit_id;
       renderAll(false);
       scrollToUnitCard(targetUnit.unit_id, true);
-      if (mediaNum != null) {
-        let mItem = (targetUnit.media || []).find(function (m) { return m.index === mediaNum; });
-        if (mItem) openLightboxForUnitItem(targetUnit, mItem);
-      }
+      if (mItem) openLightboxForUnitItem(targetUnit, mItem);
     } else {
       state.chapter = "overview";
       state.activeUnitId = null;

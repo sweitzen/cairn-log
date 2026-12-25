@@ -24,6 +24,9 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from unittest.mock import patch
+
+import openpyxl
 from PIL import Image
 
 from tests.helpers import (
@@ -34,8 +37,17 @@ from tests.helpers import (
     write_synthetic_gpx,
 )
 
+from cairn_log.config import load_config
 from cairn_log.core.bearings import extract_camera_bearing_deg, parse_caption_bearings
+from cairn_log.core.biometrics import BiometricsStoreInfo, HourlyBiometricsRow, TripBiometricsReport
+from cairn_log.core.gpx_io import load_gpx_file
 from cairn_log.core.telemetry_db import BioStepRow, TelemetryDB, WeatherRow, dt_to_utc_ms
+from cairn_log.core.weather import CalibrationResult, DayWeatherSummary, TripWeatherReport
+from cairn_log.renderers.charts import render_biometrics_chart
+from cairn_log.renderers.contact_sheets import render_unit_contact_sheet
+from cairn_log.renderers.excel_workbook import build_trip_excel_workbook
+from cairn_log.renderers.map_decorations import draw_elevation_panel
+from cairn_log.renderers.markdown_reports import format_weather_log_markdown
 
 ensure_gpxpy_available()
 
@@ -387,6 +399,227 @@ class TestJournalAndBearings(unittest.TestCase):
                 payload_opt["days"][0]["units"][0]["notes"],
                 ["Big horn sheep on sandstone bench #wildlife"],
             )
+
+    def test_journal_orphan_pruning_cache_stamp_stem_disambiguation_and_basemap_guard(self) -> None:
+        """Verify orphaned WebP cleanup, resize cache invalidation, stem disambiguation, and --basemap validation."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config.yml").write_text((REPO_ROOT / "config.yml").read_text(encoding="utf-8"), encoding="utf-8")
+            photos = root / "photos"
+            # Two same-stem files (.jpg and .png) + one photo to be culled later
+            make_geotagged_jpg(photos / "PLATE_01.jpg", "2026:08:10 08:10:00", 36.060, -112.212, tz_offset="+00:00")
+            # Create a timestamped PNG + JPEG pair sharing the exact same stem
+            png_ts = photos / "20260810_082000.png"
+            Image.new("RGB", (900, 600), (80, 110, 140)).save(png_ts, format="PNG")
+            make_geotagged_jpg(photos / "20260810_082000.jpg", "2026:08:10 08:20:00", 36.061, -112.211, tz_offset="+00:00")
+            make_geotagged_jpg(photos / "SECRET.jpg", "2026:08:10 08:35:00", 36.062, -112.210, tz_offset="+00:00")
+
+            run_cli_quiet([
+                "init", "2026-08_journal-hygiene",
+                "--config", str(root / "config.yml"),
+                "--timezone", "UTC",
+                "--source-folder", str(photos),
+            ])
+            trip_dir = root / "trips" / "2026-08_journal-hygiene"
+            write_synthetic_gpx(
+                trip_dir / "gpx" / "2026-08-10.gpx",
+                datetime(2026, 8, 10, 8, 0, tzinfo=timezone.utc),
+                [(36.060, -112.212, 1900.0), (36.065, -112.208, 1940.0)],
+                step_minutes=45.0,
+            )
+            # Author unit description with duplicate bullet index '1.' on two same-stem files
+            (trip_dir / "descriptions" / "Day01_01_description.md").write_text(
+                "---\nunit: Day01_01\ntitle: Same Stem\n---\n\n## Story\nPlates.\n\n## Media\n"
+                "1. `PLATE_01.jpg` — First.\n"
+                "1. `20260810_082000.jpg` — JPEG twin.\n"
+                "1. `20260810_082000.png` — PNG twin.\n"
+                "2. `SECRET.jpg` — To be culled.\n",
+                encoding="utf-8",
+            )
+
+            # Invalid --basemap must fail with exit code 2
+            bad_bm_c, _, bad_bm_e = run_cli_quiet([
+                "journal", "--config", str(root / "config.yml"), "--basemap", "Invalid.Basemap",
+            ])
+            self.assertEqual(bad_bm_c, 2)
+            self.assertIn("Invalid journal basemap", bad_bm_e)
+
+            c1, _, e1 = run_cli_quiet(["journal", "--config", str(root / "config.yml")])
+            self.assertEqual(c1, 0, e1)
+            j_dir = trip_dir / "output" / "_journal"
+            full_webps_1 = sorted(p.name for p in (j_dir / "media" / "full").glob("*.webp"))
+            self.assertEqual(len(full_webps_1), 4)
+            self.assertTrue(any("SECRET" in n for n in full_webps_1))
+
+            # Exclude SECRET.jpg and lower full_max_px to 340 WITHOUT --force:
+            # SECRET WebPs must be pruned and remaining full WebPs must resize to <= 340 px!
+            (trip_dir / "trip.yml").write_text(
+                'trip:\n  timezone: "UTC"\nmedia:\n  exclude_files:\n    - "SECRET.jpg"\n'
+                "journal:\n  full_max_px: 340\n",
+                encoding="utf-8",
+            )
+            c2, out2, e2 = run_cli_quiet(["journal", "--config", str(root / "config.yml")])
+            self.assertEqual(c2, 0, e2)
+            self.assertNotIn("0 encoded", out2)
+            full_webps_2 = sorted((j_dir / "media" / "full").glob("*.webp"))
+            self.assertEqual(len(full_webps_2), 3)
+            self.assertFalse(any("SECRET" in p.name for p in full_webps_2))
+            self.assertFalse(any("SECRET" in p.name for p in (j_dir / "media" / "thumbs").glob("*.webp")))
+            with Image.open(full_webps_2[-1]) as resized_im:
+                self.assertLessEqual(max(resized_im.size), 340)
+
+    def test_renderer_resilience_sparse_elevation_excel_dst_formulas_and_js_invariants(self) -> None:
+        """Verify sparse unit elevation highlight, chart/sheet resilience, Excel DST/formulas, MD pipes, and JS logic."""
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        # F-24a: Sparse 2-point GPX track with Story Unit strictly inside segment [0.4, 1.4] mi
+        fig, ax = plt.subplots()
+        try:
+            cfg0 = load_config(REPO_ROOT / "config.yml", require_trip=False)
+            sparse_gpx = {
+                "is_breadcrumb": False,
+                "gpx_source_tag": "garmin_watch",
+                "total_mi": 2.0,
+                "total_gain_ft": 600.0,
+                "total_loss_ft": 0.0,
+                "points": [
+                    {"cum_mi": 0.0, "smooth_ele_ft": 5000.0},
+                    {"cum_mi": 2.0, "smooth_ele_ft": 5600.0},
+                ],
+            }
+            draw_elevation_panel(
+                ax,
+                sparse_gpx,
+                cfg0,
+                highlight_unit={"is_offsite": False, "is_stationary": False, "mile_start": 0.4, "mile_end": 1.4},
+            )
+            # Base line + highlighted unit line = 2 lines, with interpolated elevations 5120 -> 5420 ft
+            self.assertEqual(len(ax.lines), 2)
+            hl_x = list(ax.lines[1].get_xdata())
+            hl_y = list(ax.lines[1].get_ydata())
+            self.assertAlmostEqual(hl_x[0], 0.4, places=3)
+            self.assertAlmostEqual(hl_x[-1], 1.4, places=3)
+            self.assertAlmostEqual(hl_y[0], 5120.0, places=1)
+            self.assertAlmostEqual(hl_y[-1], 5420.0, places=1)
+        finally:
+            plt.close(fig)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # F-24b: Configured CGM target band + plt.close on savefig failure
+            bio_rep = TripBiometricsReport(
+                trip_slug="t",
+                tz_label="UTC",
+                store=BiometricsStoreInfo("sqlite", ("libreview_cgm",), ("glucose_mg_dl",)),
+                total_trip_steps=1000,
+                total_trail_steps=800,
+                total_camp_steps=200,
+                has_hr=False,
+                has_sleep=False,
+                has_cgm=True,
+                has_garmin_activities=False,
+                days=[],
+                grade_bands=[],
+                hourly_rows=[
+                    HourlyBiometricsRow(
+                        "2026-08-10", 0, datetime(2026, 8, 10, 8, 0, tzinfo=timezone.utc), "trail", 500, 10.0,
+                        glucose_avg_mg_dl=112.0, glucose_min_mg_dl=98.0, glucose_max_mg_dl=128.0,
+                    )
+                ],
+                glucose_low_mg_dl=65.0,
+                glucose_high_mg_dl=155.0,
+            )
+            plt.close("all")
+            with patch("matplotlib.figure.Figure.savefig", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    render_biometrics_chart(bio_rep, root / "fail.png")
+            self.assertEqual(len(plt.get_fignums()), 0)
+
+            # F-24c: Contact sheet tolerates ValueError from corrupt EXIF transpose without aborting
+            bad_img = root / "corrupt.jpg"
+            Image.new("RGB", (40, 30), (50, 60, 70)).save(bad_img, format="JPEG")
+            with patch("cairn_log.renderers.contact_sheets.ImageOps.exif_transpose", side_effect=ValueError("bad exif")):
+                sheet_p = render_unit_contact_sheet(
+                    "Day01_01",
+                    "2026-08-10",
+                    [{"kind": "photo", "path": bad_img, "filename": "corrupt.jpg", "time_local": datetime(2026, 8, 10, 8, 0, tzinfo=timezone.utc), "cum_mi": 0.5}],
+                    root / "sheet.jpg",
+                    cfg0,
+                )
+            self.assertTrue(sheet_p.is_file())
+
+            # F-24d: DST-crossing Excel workbook per-day timezone headers & formula-injection escaping
+            (root / "config.yml").write_text((REPO_ROOT / "config.yml").read_text(encoding="utf-8"), encoding="utf-8")
+            t_dir = root / "trips" / "2026-10_dst-xl"
+            (t_dir / "gpx").mkdir(parents=True)
+            (t_dir / "trip.yml").write_text('trip:\n  timezone: "America/Denver"\n', encoding="utf-8")
+            cfg_dst = load_config(root / "config.yml", trip="2026-10_dst-xl", require_trip=True)
+            p1 = write_synthetic_gpx(
+                t_dir / "gpx" / "2026-10-31.gpx",
+                datetime(2026, 10, 31, 15, 0, tzinfo=timezone.utc),
+                [(37.0, -107.0, 2500.0), (37.01, -107.0, 2520.0)],
+            )
+            p2 = write_synthetic_gpx(
+                t_dir / "gpx" / "2026-11-01.gpx",
+                datetime(2026, 11, 1, 16, 0, tzinfo=timezone.utc),
+                [(37.01, -107.0, 2520.0), (37.02, -107.0, 2540.0)],
+            )
+            g1 = {**load_gpx_file(p1, cfg_dst), "route_title": "=CMD|' /C calc'!A0"}
+            g2 = load_gpx_file(p2, cfg_dst)
+            xl_out = build_trip_excel_workbook(
+                cfg_dst,
+                [g1, g2],
+                root / "dst.xlsx",
+                waypoints=[{"name": "+SUM(1,2)", "lat": 37.0, "lon": -107.0, "ele_ft": -15.5, "source": "@evil.csv"}],
+            )
+            wb = openpyxl.load_workbook(xl_out, read_only=True)
+            try:
+                sum_rows = list(wb["Summary"].iter_rows(values_only=True))
+                self.assertEqual(sum_rows[0][4], "Start_MDT/MST")
+                self.assertTrue(str(sum_rows[1][2]).startswith("'="))
+                d1_hdr = next(wb[wb.sheetnames[1]].iter_rows(max_row=1, values_only=True))
+                d2_hdr = next(wb[wb.sheetnames[2]].iter_rows(max_row=1, values_only=True))
+                self.assertEqual(d1_hdr[2], "Time_MDT")
+                self.assertEqual(d2_hdr[2], "Time_MST")
+                wp_row = list(wb["Waypoints"].iter_rows(min_row=2, values_only=True))[0]
+                self.assertEqual(wp_row[0], "'+SUM(1,2)")
+                self.assertEqual(wp_row[3], -15.5)
+                self.assertEqual(wp_row[4], "'@evil.csv")
+            finally:
+                wb.close()
+
+            # F-24e: Markdown table pipe escaping
+            wx_pipe = TripWeatherReport(
+                trip_slug="t",
+                tz_label="UTC",
+                sources=[],
+                is_dual_sensor=False,
+                primary_id="a",
+                secondary_id=None,
+                calibration=CalibrationResult(False, "single", 0, 0.0, 0.0),
+                days=[DayWeatherSummary(1, "2026-08-10", "Rim | Creek", 10, 50.0, 70.0, 60.0, 20.0, 40.0, 1.2, 45.0, 72.0, 8.0)],
+                nights=[],
+                hourly_rows=[],
+            )
+            md_out = format_weather_log_markdown(wx_pipe)
+            self.assertIn("Rim \\| Creek", md_out)
+
+        # F-25: Verify frontend JS guards (Offline.Grid coarse steps, wrapLng, scale bar, formatHashtagLabel, code-safe italics)
+        assets_dir = REPO_ROOT / "src" / "cairn_log" / "assets" / "journal"
+        cmap_src = (assets_dir / "cairn_map.js").read_text(encoding="utf-8")
+        app_src = (assets_dir / "app.js").read_text(encoding="utf-8")
+        self.assertIn("45.0, 90.0]", cmap_src)
+        self.assertIn("let step = steps[steps.length - 1];", cmap_src)
+        self.assertIn("function wrapLng(lng)", cmap_src)
+        self.assertIn("2000, 5000]", cmap_src)
+        self.assertNotIn("clamp(barPx", cmap_src)
+        self.assertIn("function formatHashtagLabel(tag)", app_src)
+        self.assertNotIn(">#' + escapeHtml(t)", app_src)
+        self.assertIn("codeSpans.push(", app_src)
+        self.assertIn("state.showGpsStatus = true;", app_src)
 
 
 if __name__ == "__main__":

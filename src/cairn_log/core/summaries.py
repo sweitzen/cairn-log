@@ -166,11 +166,11 @@ def validate_day_summary(
     else:
         utf8_len = len(day_sum.summary.encode("utf-8"))
         if utf8_len > iptc_max_bytes:
-            warnings.append(
+            errors.append(
                 f"{day_sum.day}: Summary ({utf8_len} UTF-8 bytes) exceeds {iptc_max_bytes}-byte IPTC ceiling."
             )
         if len(day_sum.summary) > instagram_max_chars:
-            warnings.append(
+            errors.append(
                 f"{day_sum.day}: Summary ({len(day_sum.summary)} chars) exceeds {instagram_max_chars}-char social limit."
             )
     if not day_sum.title:
@@ -191,3 +191,31 @@ def bundle_existing_summaries_text(descriptions_dir: Path) -> tuple[str, list[Pa
 def unbundle_summaries_text(bundle_text: str) -> list[tuple[str, str]]:
     """Unbundle ``trip_summary.md`` and ``DayXX_summary.md`` blocks from a summary bundle."""
     return unbundle_descriptions_text(bundle_text)
+
+
+def validate_unbundled_summary_entry(rel_posix: str, markdown_text: str) -> None:
+    """Validate summary filename, YAML frontmatter, and day identifier before unbundling."""
+    fname = Path(rel_posix).name
+    fm, body = split_frontmatter(markdown_text)
+    secs = _stripped_sections(body)
+    if fname.lower() == "trip_summary.md":
+        if fm.get("days") is not None:
+            if isinstance(fm["days"], bool):
+                raise ValueError("Invalid boolean 'days' in trip_summary.md frontmatter.")
+            int(fm["days"])
+        if not fm and not (secs.get("intro") or secs.get("outro") or secs.get("_preamble")):
+            raise ValueError("Bundled trip_summary.md is empty.")
+        return
+
+    m_file = DAY_SUMMARY_FILENAME_RE.match(fname)
+    if not m_file:
+        raise ValueError(
+            f"Invalid summary filename {fname!r} in bundle (expected trip_summary.md or DayXX_summary.md)."
+        )
+    stem_day = fname.split("_summary", 1)[0]
+    day_id = str(fm.get("day") or stem_day).strip()
+    m_day = DAY_ID_RE.match(day_id)
+    if not m_day or int(m_day.group(1)) != int(m_file.group(1)):
+        raise ValueError(f"Mismatched or invalid frontmatter day {day_id!r} for {fname!r}.")
+    if not fm and not (secs.get("summary") or secs.get("story") or secs.get("_preamble")):
+        raise ValueError(f"Bundled summary {fname!r} is missing frontmatter and ## Summary content.")

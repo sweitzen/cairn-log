@@ -14,11 +14,17 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone, tzinfo
 import json
+import math
 from pathlib import Path
 import re
 from typing import Any
 
-from cairn_log.domain.telemetry_models import parse_iso_utc
+from cairn_log.domain.telemetry_models import (
+    TimelineActivity,
+    TimelinePoint,
+    TimelineVisit,
+    parse_iso_utc,
+)
 
 DEG_PAIR_RE = re.compile(r"([+-]?\d+(?:\.\d+)?)\s*°?\s*,\s*([+-]?\d+(?:\.\d+)?)\s*°?")
 
@@ -33,51 +39,15 @@ FLY_TYPES: frozenset[str] = frozenset({"FLYING", "IN_AIRCRAFT"})
 COARSE_RAW_SOURCES: frozenset[str] = frozenset({"CELL", "UNKNOWN_CELL"})
 
 
-@dataclass(frozen=True)
-class TimelinePoint:
-    """Single timestamped WGS84 breadcrumb or visit edge from Google Timeline."""
-
-    lat: float
-    lon: float
-    time_utc: datetime
-    ele_m: float | None = None
-    accuracy_m: float | None = None
-    source: str = "timeline_path"
-    label: str | None = None
-
-    @property
-    def ts(self) -> float:
-        """UTC Unix timestamp in floating-point seconds."""
-        return self.time_utc.timestamp()
-
-
-@dataclass(frozen=True)
-class TimelineVisit:
-    """Stationary place visit interval from ``semanticSegments`` or ``placeVisit``."""
-
-    lat: float
-    lon: float
-    start_utc: datetime
-    end_utc: datetime
-    name: str | None = None
-    semantic_type: str | None = None
-    probability: float | None = None
-
-
-@dataclass(frozen=True)
-class TimelineActivity:
-    """Travel-mode segment mapped to an OpenRouteService routing profile hint."""
-
-    start_utc: datetime
-    end_utc: datetime
-    activity_type: str
-    mapped_profile: str | None
-    start_lat: float | None = None
-    start_lon: float | None = None
-    end_lat: float | None = None
-    end_lon: float | None = None
-    distance_m: float | None = None
-    probability: float | None = None
+def _opt_finite_float(raw: Any) -> float | None:
+    """Convert ``raw`` to a finite ``float``, returning ``None`` on invalid or non-finite values."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
 
 
 @dataclass
@@ -175,7 +145,8 @@ def load_google_timeline(
     max_accuracy_m: float = 100.0,
 ) -> TimelineLoadResult:
     """Load and bucket Google Timeline breadcrumbs, visits, and activities by local date."""
-    payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    with path.open("r", encoding="utf-8-sig") as handle:
+        payload = json.load(handle)
     days: dict[str, TimelineDayData] = {}
     formats: list[str] = []
     dropped_acc = 0
@@ -208,8 +179,8 @@ def load_google_timeline(
                     continue
                 pt_utc = parse_iso_utc(entry.get("time"))
                 if pt_utc is None and s_utc is not None:
-                    off_min = entry.get("durationMinutesOffsetFromStartTime")
-                    pt_utc = s_utc + timedelta(minutes=float(off_min or (idx * 5)))
+                    off_min = _opt_finite_float(entry.get("durationMinutesOffsetFromStartTime"))
+                    pt_utc = s_utc + timedelta(minutes=off_min if off_min is not None else float(idx * 5))
                 if pt_utc is None:
                     continue
                 d_str = pt_utc.astimezone(local_tz).strftime("%Y-%m-%d")
@@ -224,7 +195,7 @@ def load_google_timeline(
             ll = _parse_latlng_str((top.get("placeLocation") or {}).get("latLng") or top.get("placeLocation"))
             if ll is not None:
                 sem = str(top.get("semanticType") or "").strip() or None
-                prob = float(visit["probability"]) if visit.get("probability") is not None else None
+                prob = _opt_finite_float(visit.get("probability"))
                 for d_str in _iter_spanned_dates(s_utc, e_utc, local_tz):
                     if _want_date(d_str):
                         _day(d_str).visits.append(
@@ -246,8 +217,8 @@ def load_google_timeline(
             prof = _map_activity_profile(act_type)
             s_ll = _parse_latlng_str((act.get("start") or {}).get("latLng") or act.get("start"))
             e_ll = _parse_latlng_str((act.get("end") or {}).get("latLng") or act.get("end"))
-            dist_m = float(act["distanceMeters"]) if act.get("distanceMeters") is not None else None
-            prob = float(top["probability"]) if top.get("probability") is not None else None
+            dist_m = _opt_finite_float(act.get("distanceMeters"))
+            prob = _opt_finite_float(top.get("probability"))
 
             for d_str in _iter_spanned_dates(s_utc, e_utc, local_tz):
                 if _want_date(d_str):
@@ -294,9 +265,8 @@ def load_google_timeline(
                 if src_tag in COARSE_RAW_SOURCES:
                     dropped_src += 1
                     continue
-                acc = float(pos["accuracyMm"]) / 1000.0 if pos.get("accuracyMm") is not None else (
-                    float(pos["accuracyMeters"]) if pos.get("accuracyMeters") is not None else None
-                )
+                acc_mm = _opt_finite_float(pos.get("accuracyMm"))
+                acc = (acc_mm / 1000.0) if acc_mm is not None else _opt_finite_float(pos.get("accuracyMeters"))
                 if acc is not None and acc > max_accuracy_m:
                     dropped_acc += 1
                     continue
@@ -306,7 +276,7 @@ def load_google_timeline(
                     continue
                 d_str = t_u.astimezone(local_tz).strftime("%Y-%m-%d")
                 if _want_date(d_str):
-                    ele_m = float(pos["altitudeMeters"]) if pos.get("altitudeMeters") is not None else None
+                    ele_m = _opt_finite_float(pos.get("altitudeMeters"))
                     _day(d_str).points.append(
                         TimelinePoint(lat=ll[0], lon=ll[1], time_utc=t_u, ele_m=ele_m, accuracy_m=acc, source="raw_signal")
                     )
@@ -316,7 +286,7 @@ def load_google_timeline(
             for loc in payload["locations"]:
                 if not isinstance(loc, dict):
                     continue
-                acc = float(loc["accuracy"]) if loc.get("accuracy") is not None else None
+                acc = _opt_finite_float(loc.get("accuracy"))
                 if acc is not None and acc > max_accuracy_m:
                     dropped_acc += 1
                     continue
@@ -326,7 +296,7 @@ def load_google_timeline(
                     continue
                 d_str = t_u.astimezone(local_tz).strftime("%Y-%m-%d")
                 if _want_date(d_str):
-                    ele_m = float(loc["altitude"]) if loc.get("altitude") is not None else None
+                    ele_m = _opt_finite_float(loc.get("altitude"))
                     _day(d_str).points.append(
                         TimelinePoint(lat=ll[0], lon=ll[1], time_utc=t_u, ele_m=ele_m, accuracy_m=acc, source="takeout_record")
                     )
@@ -419,3 +389,13 @@ def load_google_timeline(
         raw_dropped_accuracy=dropped_acc,
         raw_dropped_source=dropped_src,
     )
+
+
+__all__ = [
+    "TimelineActivity",
+    "TimelineDayData",
+    "TimelineLoadResult",
+    "TimelinePoint",
+    "TimelineVisit",
+    "load_google_timeline",
+]

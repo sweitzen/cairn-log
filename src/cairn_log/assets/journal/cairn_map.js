@@ -16,6 +16,12 @@
     return Math.max(lo, Math.min(hi, v));
   }
 
+  /** Wrap longitude `lng` in degrees into the canonical `[-180, 180]` interval. */
+  function wrapLng(lng) {
+    let w = ((lng + 180.0) % 360.0 + 360.0) % 360.0 - 180.0;
+    return w === -180.0 && lng > 0 ? 180.0 : w;
+  }
+
   /** Project WGS84 `(lat, lng)` in degrees to EPSG:3857 world pixel coordinates at `zoom`. */
   function latLngToWorld(lat, lng, zoom) {
     let scale = TILE_SIZE * Math.pow(2, zoom);
@@ -147,14 +153,15 @@
     let tl = map.containerPointToLatLng(0, 0);
     let br = map.containerPointToLatLng(w, h);
     let spanDeg = Math.abs(br.lng - tl.lng);
-    let step = 0.01;
-    let steps = [0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0];
+    let steps = [0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 45.0, 90.0];
+    let step = steps[steps.length - 1];
     for (let i = 0; i < steps.length; i++) {
       if (spanDeg / steps[i] <= 7) {
         step = steps[i];
         break;
       }
     }
+    let prec = step >= 1.0 ? 0 : (step < 0.01 ? 3 : 2);
 
     ctx.strokeStyle = "rgba(148, 163, 184, 0.16)";
     ctx.lineWidth = 1;
@@ -169,7 +176,7 @@
       ctx.moveTo(Math.round(ptX.x) + 0.5, 0);
       ctx.lineTo(Math.round(ptX.x) + 0.5, h);
       ctx.stroke();
-      ctx.fillText(lng.toFixed(step < 0.01 ? 3 : 2) + "°", ptX.x + 4, 14);
+      ctx.fillText(wrapLng(lng).toFixed(prec) + "°", ptX.x + 4, 14);
     }
 
     let latStart = Math.floor(Math.min(tl.lat, br.lat) / step) * step;
@@ -180,7 +187,7 @@
       ctx.moveTo(0, Math.round(ptY.y) + 0.5);
       ctx.lineTo(w, Math.round(ptY.y) + 0.5);
       ctx.stroke();
-      ctx.fillText(lat.toFixed(step < 0.01 ? 3 : 2) + "°", 6, ptY.y - 4);
+      ctx.fillText(lat.toFixed(prec) + "°", 6, ptY.y - 4);
     }
   };
 
@@ -783,7 +790,8 @@
   /** Pan the map center by `(dx, dy)` viewport pixels and redraw. */
   CairnMapViewport.prototype.panBy = function (dx, dy) {
     let cw = latLngToWorld(this._center.lat, this._center.lng, this._zoom);
-    this._center = worldToLatLng(cw.x + dx, cw.y + dy, this._zoom);
+    let next = worldToLatLng(cw.x + dx, cw.y + dy, this._zoom);
+    this._center = { lat: next.lat, lng: wrapLng(next.lng) };
     this._redraw();
     return this;
   };
@@ -795,7 +803,8 @@
     let aw = latLngToWorld(anchor.lat, anchor.lng, this._zoom);
     let cwX = aw.x - (px - this._width / 2.0);
     let cwY = aw.y - (py - this._height / 2.0);
-    this._center = worldToLatLng(cwX, cwY, this._zoom);
+    let next = worldToLatLng(cwX, cwY, this._zoom);
+    this._center = { lat: next.lat, lng: wrapLng(next.lng) };
     this._redraw();
     return this;
   };
@@ -810,9 +819,11 @@
   /** Jump immediately to `center` and optional `zoom`. */
   CairnMapViewport.prototype.setView = function (center, zoom) {
     this._cancelAnim();
+    let rawLat = Array.isArray(center) ? center[0] : center.lat;
+    let rawLng = Array.isArray(center) ? center[1] : center.lng;
     this._center = {
-      lat: Array.isArray(center) ? center[0] : center.lat,
-      lng: Array.isArray(center) ? center[1] : center.lng
+      lat: clamp(rawLat, -MAX_LAT, MAX_LAT),
+      lng: wrapLng(rawLng)
     };
     if (zoom !== undefined) {
       this._zoom = clamp(zoom, this.options.minZoom, this.options.maxZoom);
@@ -909,30 +920,33 @@
   /** Recompute imperial (`ft` / `mi`) ground-resolution scale bar width and label. */
   CairnMapViewport.prototype._updateScaleBar = function () {
     if (!this._scaleEl) return;
-    let metersPerPx = (Math.cos((this._center.lat * Math.PI) / 180.0) * 2.0 * Math.PI * EARTH_R) / (TILE_SIZE * Math.pow(2, this._zoom));
-    let maxMeters = metersPerPx * 105;
+    let metersPerPx = Math.max(
+      1e-6,
+      (Math.cos((this._center.lat * Math.PI) / 180.0) * 2.0 * Math.PI * EARTH_R) / (TILE_SIZE * Math.pow(2, this._zoom))
+    );
+    let maxMeters = metersPerPx * 115;
     let feet = maxMeters * 3.2808399;
     let label = "";
     let barPx = 80;
-    if (feet >= 5280 * 0.4) {
+    if (feet >= 5280 * 0.25) {
       let miles = feet / 5280.0;
-      let niceMi = [0.25, 0.5, 1, 2, 5, 10, 20, 50, 100];
+      let niceMi = [0.25, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000];
       let chosenMi = niceMi[0];
       for (let i = 0; i < niceMi.length; i++) {
         if (niceMi[i] <= miles) chosenMi = niceMi[i];
       }
-      barPx = Math.round((chosenMi * 1609.344) / metersPerPx);
+      barPx = Math.max(1, Math.round((chosenMi * 1609.344) / metersPerPx));
       label = chosenMi + " mi";
     } else {
-      let niceFt = [50, 100, 200, 500, 1000, 2000];
+      let niceFt = [10, 20, 50, 100, 200, 500, 1000, 2000];
       let chosenFt = niceFt[0];
       for (let j = 0; j < niceFt.length; j++) {
         if (niceFt[j] <= feet) chosenFt = niceFt[j];
       }
-      barPx = Math.round((chosenFt / 3.2808399) / metersPerPx);
+      barPx = Math.max(1, Math.round((chosenFt / 3.2808399) / metersPerPx));
       label = chosenFt + " ft";
     }
-    this._scaleEl.style.width = clamp(barPx, 42, 130) + "px";
+    this._scaleEl.style.width = barPx + "px";
     this._scaleEl.textContent = label;
   };
 

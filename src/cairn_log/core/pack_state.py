@@ -232,11 +232,29 @@ def resolve_energy_snapshot_path(cfg: CairnConfig) -> Path | None:
     return None
 
 
+def coerce_fuel_bool(val: Any, default: bool) -> bool:
+    """Strictly coerce YAML boolean, 0/1 integer, or boolean string tokens in fuel logs."""
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int) and val in (0, 1):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "yes", "on", "1"):
+            return True
+        if low in ("false", "no", "off", "0"):
+            return False
+    raise ValueError(f"Expected a boolean value in fuel_log, got {val!r}.")
+
+
 def load_fuel_log_model(
     cfg: CairnConfig,
     *,
     fuel_log_override: dict[str, Any] | None = None,
     fuel_log_path: Path | None = None,
+    prefer_shared: bool = False,
 ) -> FuelLogModel | None:
     """Load and layer shared athlete/catalog YAML (or locked NAS snapshot) with per-trip ``fuel_log.yml``."""
     target_path = fuel_log_path or cfg.paths.fuel_log
@@ -257,7 +275,7 @@ def load_fuel_log_model(
         if not isinstance(loaded, dict):
             return None
         raw_fuel = loaded
-        scope = "snapshot" if (is_locked_archive and snap_raw is not None) else "fuel_log"
+        scope = "snapshot" if (is_locked_archive and not prefer_shared and snap_raw is not None) else "fuel_log"
     elif snap_raw is not None and isinstance(snap_raw.get("fuel_log"), dict):
         raw_fuel = snap_raw["fuel_log"]
         target_path = snap_path if snap_path is not None else target_path
@@ -265,27 +283,31 @@ def load_fuel_log_model(
     else:
         return None
 
-    prefer_snapshot = is_locked_archive or (scope == "snapshot")
+    prefer_snapshot = (is_locked_archive and not prefer_shared) or (scope == "snapshot")
 
     ath_dict: dict[str, Any] = {}
-    if snap_raw is not None and isinstance(snap_raw.get("athlete"), dict):
+    if prefer_snapshot and snap_raw is not None and isinstance(snap_raw.get("athlete"), dict):
         ath_dict.update(snap_raw["athlete"])
     if (not prefer_snapshot or not ath_dict) and cfg.paths.shared_athlete_profile.is_file():
         raw_ath = load_yaml_file(cfg.paths.shared_athlete_profile)
         if isinstance(raw_ath, dict):
             ath_dict.update(raw_ath)
+    if not ath_dict and snap_raw is not None and isinstance(snap_raw.get("athlete"), dict):
+        ath_dict.update(snap_raw["athlete"])
     if isinstance(raw_fuel.get("athlete"), dict):
         ath_dict.update(raw_fuel["athlete"])
     athlete = _parse_athlete_dict(ath_dict)
 
     catalog: dict[str, FoodItemSpec] = {}
-    if snap_raw is not None and isinstance(snap_raw.get("food_catalog"), dict):
+    if prefer_snapshot and snap_raw is not None and isinstance(snap_raw.get("food_catalog"), dict):
         catalog.update(_parse_catalog_items(snap_raw["food_catalog"]))
     if (not prefer_snapshot or not catalog) and cfg.paths.shared_food_catalog.is_file():
         raw_cat = load_yaml_file(cfg.paths.shared_food_catalog)
         if isinstance(raw_cat, dict):
             items_block = raw_cat.get("items") if isinstance(raw_cat.get("items"), dict) else raw_cat
             catalog.update(_parse_catalog_items(items_block))
+    if not catalog and snap_raw is not None and isinstance(snap_raw.get("food_catalog"), dict):
+        catalog.update(_parse_catalog_items(snap_raw["food_catalog"]))
     for local_key in ("food_catalog", "items"):
         if isinstance(raw_fuel.get(local_key), dict):
             sub = raw_fuel[local_key]
@@ -310,7 +332,7 @@ def load_fuel_log_model(
             item_k = str(entry["item"]).strip() if entry.get("item") else None
             qty = float(entry.get("qty", 1.0))
             phase = str(entry.get("phase") or "trail").strip().lower()
-            carried = bool(entry.get("carried", phase != "pre_hike"))
+            carried = coerce_fuel_bool(entry.get("carried"), phase != "pre_hike")
             t_hhmm = str(entry["time"]).strip() if entry.get("time") else None
 
             if item_k:
@@ -375,7 +397,7 @@ def load_fuel_log_model(
                     remaining_l=float(w_ent["remaining_l"]) if w_ent.get("remaining_l") is not None else None,
                     refill_to_l=float(w_ent["refill_to_l"]) if w_ent.get("refill_to_l") is not None else None,
                     add_l=float(w_ent["add_l"]) if w_ent.get("add_l") is not None else None,
-                    trash_drop=bool(w_ent.get("trash_drop", False)),
+                    trash_drop=coerce_fuel_bool(w_ent.get("trash_drop"), False),
                 )
             )
 
@@ -410,7 +432,7 @@ def load_fuel_log_model(
         initial_water_l=float(pack_raw.get("initial_water_l", 2.0)),
         max_water_capacity_l=float(pack_raw.get("max_water_capacity_l", 8.0)),
         default_terrain_factor=def_tf,
-        rest_pack_off=bool(pack_raw.get("rest_pack_off", True)),
+        rest_pack_off=coerce_fuel_bool(pack_raw.get("rest_pack_off"), True),
         initial_food_gross_lb=float(init_fg) if init_fg is not None else None,
         drink_l_per_hr_trail=float(pack_raw.get("drink_l_per_hr_trail", 0.45)),
         catalog=catalog,
@@ -514,10 +536,37 @@ class PackStateTimeline:
         cur_l = self.model.initial_water_l
         nodes.append((cur_t, cur_l, cur_l))
 
-        # Partition water_obs around remaining_l anchor checkpoints
+        def _active_hr_between(t0: float, t1: float) -> float:
+            """Return active trail hours overlapped by ``[t0, t1]``."""
+            if t1 <= t0:
+                return 0.0
+            return sum(max(0.0, min(t1, sp1) - max(t0, sp0)) / 3600.0 for sp0, sp1 in active_spans)
+
+        def _drain_to(t0: float, l0: float, t1: float, rate_hr: float, *, on_trail_only: bool) -> float:
+            """Advance water from ``(t0, l0)`` to ``t1``, inserting flat camp/sleep boundary nodes."""
+            if t1 <= t0:
+                return l0
+            if not on_trail_only:
+                return max(0.0, l0 - rate_hr * ((t1 - t0) / 3600.0))
+            t_cur, l_cur = t0, l0
+            for sp0, sp1 in active_spans:
+                if sp1 <= t_cur:
+                    continue
+                if sp0 >= t1:
+                    break
+                if sp0 > t_cur:
+                    nodes.append((sp0, l_cur, l_cur))
+                    t_cur = sp0
+                seg_end = min(t1, sp1)
+                if seg_end > t_cur:
+                    l_cur = max(0.0, l_cur - rate_hr * ((seg_end - t_cur) / 3600.0))
+                    t_cur = seg_end
+                    if seg_end < t1:
+                        nodes.append((seg_end, l_cur, l_cur))
+            return l_cur
+
         idx = 0
         while idx < len(water_obs):
-            # Look ahead for next explicit remaining_l observation before any refill_to_l resets level
             anchor_idx: int | None = None
             mix_sum = 0.0
             for j in range(idx, len(water_obs)):
@@ -531,51 +580,38 @@ class PackStateTimeline:
 
             if anchor_idx is not None:
                 anc_t, anc_rem, anc_refill, anc_add = water_obs[anchor_idx]
-                span_dt_hr = max(1e-3, (anc_t - cur_t) / 3600.0)
-                needed_drink = max(0.0, (cur_l + mix_sum) - float(anc_rem))
-                rate_hr = needed_drink / span_dt_hr
+                span_act_hr = _active_hr_between(cur_t, anc_t)
+                use_trail = span_act_hr > 1e-6
+                denom_hr = span_act_hr if use_trail else max(1e-3, (anc_t - cur_t) / 3600.0)
+                rate_hr = max(0.0, (cur_l + mix_sum) - float(anc_rem)) / denom_hr
 
                 for k in range(idx, anchor_idx):
                     kt, _, _, k_add = water_obs[k]
-                    dt_h = max(0.0, (kt - cur_t) / 3600.0)
-                    before_k = max(0.0, cur_l - rate_hr * dt_h)
+                    before_k = _drain_to(cur_t, cur_l, kt, rate_hr, on_trail_only=use_trail)
                     after_k = max(0.0, min(cap_l, before_k + (k_add or 0.0)))
                     nodes.append((kt, before_k, after_k))
                     cur_t, cur_l = kt, after_k
 
+                _drain_to(cur_t, cur_l, anc_t, rate_hr, on_trail_only=use_trail)
                 before_anc = float(anc_rem)
-                after_anc = before_anc
-                if anc_refill is not None:
-                    after_anc = min(cap_l, anc_refill)
-                elif anc_add is not None:
-                    after_anc = max(0.0, min(cap_l, after_anc + anc_add))
+                after_anc = min(cap_l, anc_refill) if anc_refill is not None else (
+                    max(0.0, min(cap_l, before_anc + anc_add)) if anc_add is not None else before_anc
+                )
                 nodes.append((anc_t, before_anc, after_anc))
                 cur_t, cur_l = anc_t, after_anc
                 idx = anchor_idx + 1
             else:
                 wt, _, w_refill, w_add = water_obs[idx]
-                # Active drinking only while inside active trail spans
-                active_hr = sum(
-                    max(0.0, min(wt, sp1) - max(cur_t, sp0)) / 3600.0
-                    for sp0, sp1 in active_spans
+                before_w = _drain_to(cur_t, cur_l, wt, default_rate_l_per_hr, on_trail_only=True)
+                after_w = min(cap_l, w_refill) if w_refill is not None else (
+                    max(0.0, min(cap_l, before_w + w_add)) if w_add is not None else before_w
                 )
-                before_w = max(0.0, cur_l - default_rate_l_per_hr * active_hr)
-                after_w = before_w
-                if w_refill is not None:
-                    after_w = min(cap_l, w_refill)
-                elif w_add is not None:
-                    after_w = max(0.0, min(cap_l, after_w + w_add))
                 nodes.append((wt, before_w, after_w))
                 cur_t, cur_l = wt, after_w
                 idx += 1
 
-        # Drain only during remaining active trail time after last water event, then freeze at camp end!
         if cur_t < last_e:
-            rem_active_hr = sum(
-                max(0.0, min(last_e, sp1) - max(cur_t, sp0)) / 3600.0
-                for sp0, sp1 in active_spans
-            )
-            end_l = max(0.0, cur_l - default_rate_l_per_hr * rem_active_hr)
+            end_l = _drain_to(cur_t, cur_l, last_e, default_rate_l_per_hr, on_trail_only=True)
             nodes.append((last_e, end_l, end_l))
             cur_l = end_l
         nodes.append((last_e + 86400.0, cur_l, cur_l))

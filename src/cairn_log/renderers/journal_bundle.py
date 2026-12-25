@@ -190,10 +190,45 @@ def write_journal_bundle(
 
     (out_dir / ".nojekyll").write_text("", encoding="utf-8")
 
+    media_root = out_dir / "media"
+    had_existing_media = media_root.is_dir() and any(p.is_file() for p in media_root.rglob("*"))
+    stamp_path = out_dir / "data" / "media_cache.json"
+    cur_stamp = {
+        "thumb_max_px": int(jr.thumb_max_px),
+        "full_max_px": int(jr.full_max_px),
+        "webp_quality": int(jr.webp_quality),
+    }
+    prev_stamp: dict[str, Any] | None = None
+    if stamp_path.is_file():
+        try:
+            loaded_st = json.loads(stamp_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_st, dict):
+                prev_stamp = loaded_st
+        except (OSError, ValueError):
+            prev_stamp = None
+
+    force_thumb = force or (
+        had_existing_media
+        and (
+            prev_stamp is None
+            or prev_stamp.get("thumb_max_px") != cur_stamp["thumb_max_px"]
+            or prev_stamp.get("webp_quality") != cur_stamp["webp_quality"]
+        )
+    )
+    force_full = force or (
+        had_existing_media
+        and (
+            prev_stamp is None
+            or prev_stamp.get("full_max_px") != cur_stamp["full_max_px"]
+            or prev_stamp.get("webp_quality") != cur_stamp["webp_quality"]
+        )
+    )
+
     encoded = 0
     cached = 0
     hero_candidate: Path | None = None
     want_og_name = (jr.og_image or "").strip().lower()
+    active_media_paths: set[Path] = set()
 
     # Build lookup of media dicts inside payload so link-local can rewrite ``full`` relative paths
     media_ref_by_key: dict[tuple[str, str], dict[str, Any]] = {}
@@ -208,7 +243,8 @@ def write_journal_bundle(
 
         if j_kind == "map":
             dest_p = out_dir / job["dest_rel"]
-            if _encode_exif_stripped_webp(src_p, dest_p, max_px=jr.full_max_px, quality=jr.webp_quality, force=force):
+            active_media_paths.add(dest_p.resolve())
+            if _encode_exif_stripped_webp(src_p, dest_p, max_px=jr.full_max_px, quality=jr.webp_quality, force=force_full):
                 encoded += 1
             else:
                 cached += 1
@@ -225,7 +261,8 @@ def write_journal_bundle(
                 hero_candidate = src_p
 
             thumb_dest = out_dir / job["thumb_rel"]
-            if _encode_exif_stripped_webp(src_p, thumb_dest, max_px=jr.thumb_max_px, quality=jr.webp_quality, force=force):
+            active_media_paths.add(thumb_dest.resolve())
+            if _encode_exif_stripped_webp(src_p, thumb_dest, max_px=jr.thumb_max_px, quality=jr.webp_quality, force=force_thumb):
                 encoded += 1
             else:
                 cached += 1
@@ -238,14 +275,16 @@ def write_journal_bundle(
                     m_dict["full"] = rel_str
             else:
                 full_dest = out_dir / job["full_rel"]
-                if _encode_exif_stripped_webp(src_p, full_dest, max_px=jr.full_max_px, quality=jr.webp_quality, force=force):
+                active_media_paths.add(full_dest.resolve())
+                if _encode_exif_stripped_webp(src_p, full_dest, max_px=jr.full_max_px, quality=jr.webp_quality, force=force_full):
                     encoded += 1
                 else:
                     cached += 1
 
         elif j_kind == "video":
             thumb_dest = out_dir / job["thumb_rel"]
-            if _render_video_poster_webp(thumb_dest, f"{uid} — {fn}", force=force):
+            active_media_paths.add(thumb_dest.resolve())
+            if _render_video_poster_webp(thumb_dest, f"{uid} — {fn}", force=force_thumb):
                 encoded += 1
             else:
                 cached += 1
@@ -258,6 +297,7 @@ def write_journal_bundle(
                     m_dict["full"] = rel_str
             else:
                 full_dest = out_dir / job["full_rel"]
+                active_media_paths.add(full_dest.resolve())
                 full_dest.parent.mkdir(parents=True, exist_ok=True)
                 if force or not full_dest.is_file() or full_dest.stat().st_mtime < src_p.stat().st_mtime:
                     shutil.copy2(src_p, full_dest)
@@ -266,12 +306,21 @@ def write_journal_bundle(
                     cached += 1
 
     og_rel = "media/og_preview.jpg"
+    og_dest = out_dir / og_rel
     _render_og_preview_jpeg(
-        out_dir / og_rel,
+        og_dest,
         hero_candidate,
         str(payload.get("title") or "Trip Journal"),
         str(payload.get("date_span") or ""),
     )
+    active_media_paths.add(og_dest.resolve())
+
+    if media_root.is_dir():
+        for existing_file in sorted(media_root.rglob("*")):
+            if existing_file.is_file() and existing_file.resolve() not in active_media_paths:
+                existing_file.unlink()
+
+    stamp_path.write_text(json.dumps(cur_stamp, sort_keys=True) + "\n", encoding="utf-8")
 
     (out_dir / "data" / "trip_data.js").write_text(_serialize_trip_data_js(payload), encoding="utf-8")
 

@@ -26,11 +26,18 @@ from cairn_log.core.descriptions import (
     discover_description_files,
     load_descriptions_map,
     unbundle_descriptions_text,
+    validate_unbundled_description_entry,
 )
 from cairn_log.core.energy import TripEnergyReport, analyze_trip_energy
 from cairn_log.core.field_notes import FieldNotesBook, load_field_notes, resolve_day_field_notes
 from cairn_log.core.gpx_io import load_optional_waypoints
-from cairn_log.core.summaries import bundle_existing_summaries_text, unbundle_summaries_text
+from cairn_log.core.photo_sources import match_exclude_pattern
+from cairn_log.core.summaries import (
+    bundle_existing_summaries_text,
+    unbundle_summaries_text,
+    validate_unbundled_summary_entry,
+)
+from cairn_log.domain.constants import UNIT_FOLDER_RE
 from cairn_log.core.trip_plan import (
     build_trip_plan,
     select_target_days,
@@ -123,7 +130,7 @@ def _write_day_review_artifacts(
     inc_private_notes: bool,
     copy_review: bool,
     desc_map: dict[str, StoryUnitDescription] | None = None,
-) -> None:
+) -> dict[str, Any]:
     """Write ``output/<date>/DayXX_YY/`` copies, contact sheets, and ``_review/manifest.md``."""
     date_str = dp["date_str"]
     day_out = cfg.paths.output_dir / date_str
@@ -131,21 +138,41 @@ def _write_day_review_artifacts(
     review_dir.mkdir(parents=True, exist_ok=True)
 
     if copy_media:
+        existing_unit_dirs = [
+            p for p in sorted(day_out.iterdir())
+            if p.is_dir() and UNIT_FOLDER_RE.match(p.name)
+        ]
         if force:
-            for existing_u in sorted(day_out.glob("Day??_??")):
-                if existing_u.is_dir():
-                    shutil.rmtree(existing_u)
-        for u in dp["units"]:
-            u_dir = day_out / u["unit_id"]
-            u_dir.mkdir(parents=True, exist_ok=True)
-            for it in u["items"]:
-                dest = u_dir / it["filename"]
-                if force or not dest.exists():
-                    shutil.copy2(it["path"], dest)
+            for existing_u in existing_unit_dirs:
+                shutil.rmtree(existing_u)
+            existing_unit_dirs = []
+        if not existing_unit_dirs:
+            for u in dp["units"]:
+                u_dir = day_out / u["unit_id"]
+                u_dir.mkdir(parents=True, exist_ok=True)
+                for it in u["items"]:
+                    dest = u_dir / it["filename"]
+                    if force or not dest.exists():
+                        shutil.copy2(it["path"], dest)
+        else:
+            for u_dir in existing_unit_dirs:
+                for fpath in sorted(u_dir.iterdir()):
+                    if fpath.is_file() and cfg.media.exclude_files and match_exclude_pattern(
+                        fpath.name, date_str, cfg.media.exclude_files
+                    ):
+                        fpath.unlink()
+                if not any(
+                    p.is_file() and p.suffix.lower() in cfg.media.all_media_exts
+                    for p in u_dir.iterdir()
+                ):
+                    shutil.rmtree(u_dir)
+            waypoints = load_optional_waypoints(cfg.paths.waypoints_csv)
+            dp, _, _ = sync_day_plan_with_output(dp, waypoints, cfg)
 
     if render_sheets:
-        if force:
-            for old_sheet in review_dir.glob("Day*_sheet.jpg"):
+        active_sheets = {f"{u['unit_id']}_sheet.jpg".lower() for u in dp["units"]}
+        for old_sheet in review_dir.glob("Day*_sheet.jpg"):
+            if force or old_sheet.name.lower() not in active_sheets:
                 old_sheet.unlink()
         for u in dp["units"]:
             sheet_out = review_dir / f"{u['unit_id']}_sheet.jpg"
@@ -179,6 +206,7 @@ def _write_day_review_artifacts(
         resolved_notes=resolved_notes,
     )
     (review_dir / "manifest.md").write_text(manifest_md, encoding="utf-8")
+    return dp
 
 
 def run_units(args: argparse.Namespace, cfg: CairnConfig) -> int:
@@ -239,7 +267,7 @@ def run_units(args: argparse.Namespace, cfg: CairnConfig) -> int:
 
     total_units = 0
     for dp in targets:
-        _write_day_review_artifacts(
+        written_dp = _write_day_review_artifacts(
             dp,
             active_cfg,
             render_sheets=bool(args.sheets),
@@ -253,8 +281,11 @@ def run_units(args: argparse.Namespace, cfg: CairnConfig) -> int:
             copy_review=copy_rev,
             desc_map=desc_map,
         )
-        total_units += len(dp["units"])
-        print(f"  [Day {dp['day_num']:02d} | {dp['date_str']}] {len(dp['units'])} story unit(s), {len(dp['items'])} media item(s)")
+        total_units += len(written_dp["units"])
+        print(
+            f"  [Day {written_dp['day_num']:02d} | {written_dp['date_str']}] "
+            f"{len(written_dp['units'])} story unit(s), {len(written_dp['items'])} media item(s)"
+        )
 
     save_resolved_config(active_cfg, "units")
     print(f"Segmented {total_units} story unit(s) across {len(targets)} day(s) in {active_cfg.paths.output_dir}.")
@@ -338,10 +369,18 @@ def run_unbundle(args: argparse.Namespace, cfg: CairnConfig) -> int:
     if not entries:
         raise ValueError(f"No '<!-- BEGIN FILE: ... -->' blocks found in {src_path}")
 
+    validated_writes: list[tuple[Path, str]] = []
     for rel_posix, body in entries:
         dest = (desc_dir / rel_posix).resolve()
-        if dest != desc_dir and desc_dir not in dest.parents:
+        if dest == desc_dir or desc_dir not in dest.parents:
             raise ValueError(f"Refusing path traversal outside descriptions_dir: {rel_posix!r}")
+        if args.summaries:
+            validate_unbundled_summary_entry(rel_posix, body)
+        else:
+            validate_unbundled_description_entry(rel_posix, body)
+        validated_writes.append((dest, body))
+
+    for dest, body in validated_writes:
         if args.dry_run:
             print(f"  [DRY RUN] Would write {dest}")
         else:

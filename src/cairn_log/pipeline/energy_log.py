@@ -27,6 +27,7 @@ from cairn_log.core.energy_scenarios import (
 )
 from cairn_log.core.gpx_io import load_gpx_dir_resolved
 from cairn_log.core.trip_plan import select_date_strings
+from cairn_log.domain.constants import TRIP_LOCK_FILENAME
 from cairn_log.renderers.charts import (
     render_energy_chart,
     render_parameter_sweep_chart,
@@ -61,7 +62,7 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--archive-slice",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=None,
         help="Write durable resolved energy snapshot to trips/<slug>/energy/resolved_energy.yml.",
     )
 
@@ -190,8 +191,17 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     if tracks and active_cfg.trip.default_days:
         keep_dates = set(select_date_strings(sorted({str(t["date_local"]) for t in tracks}), None, False, active_cfg))
         tracks = [t for t in tracks if str(t["date_local"]) in keep_dates]
+    is_locked = active_cfg.trip_root is not None and (active_cfg.trip_root / TRIP_LOCK_FILENAME).is_file()
+    do_archive = (not is_locked) if args.archive_slice is None else bool(args.archive_slice)
+    explicit_refresh = args.archive_slice is True
     bio_rep = analyze_trip_biometrics(active_cfg, gpx_tracks=tracks)
-    report = analyze_trip_energy(active_cfg, gpx_tracks=tracks, bio_report=bio_rep, include_tef=args.tef)
+    report = analyze_trip_energy(
+        active_cfg,
+        gpx_tracks=tracks,
+        bio_report=bio_rep,
+        include_tef=args.tef,
+        prefer_shared=explicit_refresh,
+    )
     if report is None:
         print(
             "No energy telemetry computed (ensure GPX tracks exist and shared/athlete_profile.yml "
@@ -213,7 +223,7 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
         csv_path = export_wide_energy_csv(report, Path(args.csv_out).resolve())
         print(f"Wrote wide CSV       : {csv_path}")
 
-    if args.archive_slice:
+    if do_archive:
         snap_path = active_cfg.paths.energy_dir / "resolved_energy.yml"
         save_resolved_energy_snapshot(report, snap_path, cfg=active_cfg)
         print(f"Saved energy snapshot: {snap_path}")

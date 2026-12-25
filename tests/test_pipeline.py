@@ -29,6 +29,7 @@ import unittest
 from unittest.mock import patch
 
 import openpyxl
+from PIL import Image, TiffImagePlugin
 
 from tests.helpers import (
     REPO_ROOT,
@@ -38,6 +39,10 @@ from tests.helpers import (
     write_synthetic_gpx,
 )
 
+from cairn_log.config import load_config
+from cairn_log.core.bearings import extract_exif_bearing
+from cairn_log.core.media_io import extract_media_item
+from cairn_log.core.photo_sources import match_exclude_pattern, resolve_photo_sources
 from cairn_log.core.telemetry_db import (
     BioSampleRow,
     BioSleepRow,
@@ -46,6 +51,7 @@ from cairn_log.core.telemetry_db import (
     WeatherRow,
     dt_to_utc_ms,
 )
+from cairn_log.core.trip_plan import build_trip_plan, scan_localized_media, sync_day_plan_with_output
 
 ensure_gpxpy_available()
 
@@ -426,6 +432,228 @@ class TestPipelineEndToEnd(unittest.TestCase):
                 rb_c, _, rb_e = run_cli_quiet([rebuild_cmd, "--config", str(root / "config.yml")])
                 self.assertEqual(rb_c, 0, f"{rebuild_cmd} failed from NAS archive: {rb_e}")
             self.assertTrue((trip_dir / "output" / "gpx_tracks.xlsx").is_file())
+
+    def test_date_scoped_excludes_corrupt_exif_bearings_and_tagger_caps(self) -> None:
+        """Verify date-keyed exclude_files on undated files, 0/0 EXIF guards, standalone overview tag, and IPTC caps."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config.yml").write_text((REPO_ROOT / "config.yml").read_text(encoding="utf-8"), encoding="utf-8")
+
+            # F-18a: Undated DSC_*.jpg filenames across two dates + quoted recursive: "false"
+            photos = root / "flat_card"
+            nested = photos / "sub"
+            make_geotagged_jpg(photos / "DSC_0001.jpg", "2026:08:10 08:15:00", 37.750, -107.650, tz_offset="+00:00")
+            make_geotagged_jpg(photos / "DSC_0002.jpg", "2026:08:10 08:25:00", 37.751, -107.650, tz_offset="+00:00")
+            make_geotagged_jpg(photos / "DSC_0003.jpg", "2026:08:11 09:15:00", 37.760, -107.640, tz_offset="+00:00")
+            make_geotagged_jpg(nested / "DSC_0004.jpg", "2026:08:11 09:25:00", 37.761, -107.640, tz_offset="+00:00")
+
+            self.assertIsNone(match_exclude_pattern("DSC_0003.jpg", None, {"2026-08-10": ("DSC_*.jpg",)}))
+
+            run_cli_quiet(["init", "2026-08_media-guards", "--config", str(root / "config.yml"), "--timezone", "UTC"])
+            trip_dir = root / "trips" / "2026-08_media-guards"
+            (trip_dir / "sources.yml").write_text(
+                f'recursive: "false"\ndirectories:\n  - "{photos.as_posix()}"\n',
+                encoding="utf-8",
+            )
+            self.assertFalse(resolve_photo_sources(trip_dir / "sources.yml").recursive)
+            (trip_dir / "trip.yml").write_text(
+                'trip:\n  timezone: "UTC"\nmedia:\n  exclude_files:\n    "2026-08-10":\n      - "DSC_0001.jpg"\n',
+                encoding="utf-8",
+            )
+            cfg = load_config(root / "config.yml", trip="2026-08_media-guards", require_trip=True)
+            loc = scan_localized_media(cfg.paths.photos_dir, cfg)
+            self.assertEqual([it["filename"] for it in loc.items_by_date["2026-08-10"]], ["DSC_0002.jpg"])
+            self.assertEqual([it["filename"] for it in loc.items_by_date["2026-08-11"]], ["DSC_0003.jpg"])
+            self.assertEqual(loc.scan.unmatched_exclude_patterns, [])
+
+            # F-18b: Zero-denominator IFDRational bearing & +99:99 OffsetTimeOriginal / 95° GPS bounds
+            bad_exif_jpg = root / "bad_exif.jpg"
+            im = Image.new("RGB", (24, 24), (90, 100, 110))
+            exif = Image.Exif()
+            exif[0x8769] = {36867: "2026:08:10 12:30:00", 36881: "+99:99"}
+            exif[0x8825] = {
+                1: "N",
+                2: (95.0, 0.0, 0.0),
+                3: "W",
+                4: (107.0, 30.0, 0.0),
+                17: TiffImagePlugin.IFDRational(0, 0),
+            }
+            im.save(bad_exif_jpg, format="JPEG", exif=exif)
+            self.assertIsNone(extract_exif_bearing(bad_exif_jpg))
+            item_bad = extract_media_item(bad_exif_jpg, "flat_card", cfg)
+            self.assertIsNotNone(item_bad)
+            if item_bad is not None:
+                self.assertEqual(item_bad["time_utc"], datetime(2026, 8, 10, 12, 30, tzinfo=timezone.utc))
+                self.assertIsNone(item_bad["exif_lat"])
+
+            # F-20: Standalone Day01_overview_map.jpg tagging without unit descriptions + fatal IPTC/Story cap abort
+            write_synthetic_gpx(
+                trip_dir / "gpx" / "2026-08-10.gpx",
+                datetime(2026, 8, 10, 8, 0, tzinfo=timezone.utc),
+                [(37.750, -107.650, 2500.0), (37.755, -107.645, 2540.0)],
+                step_minutes=30.0,
+            )
+            run_cli_quiet(["units", "--config", str(root / "config.yml")])
+            maps_d = trip_dir / "output" / "2026-08-10" / "_maps"
+            maps_d.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (40, 30), (20, 30, 40)).save(maps_d / "Day01_overview_map.jpg", format="JPEG")
+            Image.new("RGB", (40, 30), (20, 30, 40)).save(maps_d / "Day01_01_map.jpg", format="JPEG")
+            (trip_dir / "descriptions" / "Day01_summary.md").write_text(
+                "---\nday: Day01\ndate: 2026-08-10\ntitle: Day One\n---\n\n## Summary\nConcise overview.\n",
+                encoding="utf-8",
+            )
+            ov_recs: list[dict] = []
+            with (
+                patch("cairn_log.pipeline.tagger.resolve_exiftool_binary", return_value=Path("/usr/bin/exiftool")),
+                patch("cairn_log.pipeline.tagger.run_exiftool_batch", side_effect=lambda _b, r: (ov_recs.extend(r), "ok")[1]),
+            ):
+                ov_c, _, ov_e = run_cli_quiet(["tag", "--config", str(root / "config.yml")])
+            self.assertEqual(ov_c, 0, ov_e)
+            self.assertEqual(len(ov_recs), 1)
+            self.assertTrue(str(ov_recs[0]["SourceFile"]).endswith("Day01_overview_map.jpg"))
+
+            # Oversized >2,000-byte IPTC caption or UTF-8 story must abort with exit code 1 before ExifTool runs
+            (trip_dir / "descriptions" / "Day01_01_descriptions.md").write_text(
+                "---\nunit: Day01_01\ntitle: Over Cap\nexpected_count: 1\n---\n\n"
+                f"## Story\n{'é' * 1050}\n\n## Media\n1. `DSC_0002.jpg` — {'C' * 2100}\n",
+                encoding="utf-8",
+            )
+            blocked_recs: list[dict] = []
+            with (
+                patch("cairn_log.pipeline.tagger.resolve_exiftool_binary", return_value=Path("/usr/bin/exiftool")),
+                patch("cairn_log.pipeline.tagger.run_exiftool_batch", side_effect=lambda _b, r: (blocked_recs.extend(r), "ok")[1]),
+            ):
+                cap_c, cap_out, _ = run_cli_quiet(["tag", "--config", str(root / "config.yml")])
+            self.assertEqual(cap_c, 1)
+            self.assertEqual(blocked_recs, [])
+            self.assertIn("IPTC ceiling", cap_out)
+
+    def test_units_rerun_pruning_unbundle_validation_check_synth_and_workspace_guards(self) -> None:
+        """Verify units exclude pruning, unbundle schema check, 0s stationary skew, Leg-0 teleport, and init/cache guards."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config.yml").write_text((REPO_ROOT / "config.yml").read_text(encoding="utf-8"), encoding="utf-8")
+
+            # F-22a: cairn init quotes/backslashes in --title & invalid --start-date rejection + clean-cache root guard
+            bad_d_c, _, bad_d_e = run_cli_quiet([
+                "init", "2026-08_bad-date", "--config", str(root / "config.yml"), "--start-date", "2026-02-31",
+            ])
+            self.assertEqual(bad_d_c, 2)
+            self.assertIn("YYYY-MM-DD", bad_d_e)
+
+            photos = root / "photos"
+            t_base = datetime(2026, 8, 10, 8, 0, tzinfo=timezone.utc)
+            # Stationary/POST photos at hike endpoint (37.76, -107.64) + a supersonic Leg-0 jump on 2026-08-11
+            for idx in range(4):
+                make_geotagged_jpg(
+                    photos / f"P_{idx + 1}.jpg",
+                    f"2026:08:10 09:{10 + idx * 5:02d}:00",
+                    37.7600,
+                    -107.6400,
+                    tz_offset="+00:00",
+                )
+            make_geotagged_jpg(photos / "T_1.jpg", "2026:08:11 08:00:00", 37.0000, -107.0000, tz_offset="+00:00")
+            make_geotagged_jpg(photos / "T_2.jpg", "2026:08:11 08:01:00", 39.0000, -107.0000, tz_offset="+00:00")
+            make_geotagged_jpg(photos / "T_3.jpg", "2026:08:11 08:25:00", 39.0040, -107.0000, tz_offset="+00:00")
+
+            in_c, _, in_e = run_cli_quiet([
+                "init", "2026-08_quote-guard",
+                "--config", str(root / "config.yml"),
+                "--title", 'Rim "North" \\ Loop',
+                "--timezone", "UTC",
+                "--source-folder", str(photos),
+            ])
+            self.assertEqual(in_c, 0, in_e)
+            q_cfg = load_config(root / "config.yml", trip="2026-08_quote-guard", require_trip=True)
+            self.assertEqual(q_cfg.excel_upload.drive_sheet_title, 'Rim "North" \\ Loop GPX Tracks')
+
+            trip_dir = root / "trips" / "2026-08_quote-guard"
+            write_synthetic_gpx(
+                trip_dir / "gpx" / "2026-08-10.gpx",
+                t_base,
+                [(37.7500, -107.6500, 2500.0), (37.7600, -107.6400, 2550.0)],
+                step_minutes=30.0,
+            )
+
+            # F-22b: Stationary POST-track photos have 0s skew (not -600s)
+            chk_c, chk_out, chk_e = run_cli_quiet(["check", "--config", str(root / "config.yml"), "--day", "2026-08-10"])
+            self.assertEqual(chk_c, 0, chk_e)
+            self.assertIn("0s (aligned)", chk_out)
+
+            # F-22c: Leg-0 teleport jump on 2026-08-11 splits into 2 <trkseg> blocks & breadcrumb ORS ele receives api_key
+            (trip_dir / "trip.yml").write_text(
+                'trip:\n  timezone: "UTC"\nphoto_gpx:\n  mode: "breadcrumb"\n  elevation_source: "ors"\n',
+                encoding="utf-8",
+            )
+            seen_keys: list[str | None] = []
+
+            def spy_enrich(pts: list, _cfg: object, api_key: str | None, **_kw: object) -> str:
+                """Capture resolved ORS API key forwarded during breadcrumb synthesis."""
+                seen_keys.append(api_key)
+                for pt in pts:
+                    pt.ele_m = 2100.0
+                return "ors"
+
+            with patch("cairn_log.pipeline.synthesize_gpx.enrich_track_elevations", side_effect=spy_enrich):
+                sy_c, _, sy_e = run_cli_quiet([
+                    "synth", "--config", str(root / "config.yml"), "--day", "2026-08-11", "--api-key", "test-ors-key",
+                ])
+            self.assertEqual(sy_c, 0, sy_e)
+            self.assertEqual(seen_keys, ["test-ors-key"])
+            synth_xml = (trip_dir / "gpx" / "synth-20260811-synthesized-route.gpx").read_text(encoding="utf-8")
+            self.assertEqual(synth_xml.count("<trkseg>"), 2)
+
+            # F-21a: Manual split + exclude_files re-run prunes excluded file on disk & updates synced item path
+            run_cli_quiet(["units", "--config", str(root / "config.yml"), "--day", "2026-08-10"])
+            d1_out = trip_dir / "output" / "2026-08-10"
+            u1_d = d1_out / "Day01_01"
+            u2_d = d1_out / "Day01_02"
+            u2_d.mkdir()
+            shutil.move(str(u1_d / "P_3.jpg"), str(u2_d / "P_3.jpg"))
+            shutil.move(str(u1_d / "P_4.jpg"), str(u2_d / "P_4.jpg"))
+
+            (trip_dir / "trip.yml").write_text(
+                'trip:\n  timezone: "UTC"\nmedia:\n  exclude_files:\n    - "P_2.jpg"\n',
+                encoding="utf-8",
+            )
+            u_re_c, _, u_re_e = run_cli_quiet(["units", "--config", str(root / "config.yml"), "--day", "2026-08-10"])
+            self.assertEqual(u_re_c, 0, u_re_e)
+            self.assertEqual(sorted(p.name for p in u1_d.iterdir()), ["P_1.jpg"])
+            self.assertEqual(sorted(p.name for p in u2_d.iterdir()), ["P_3.jpg", "P_4.jpg"])
+            self.assertNotIn("P_2.jpg", (d1_out / "_review" / "manifest.md").read_text(encoding="utf-8"))
+
+            cfg_sync = load_config(root / "config.yml", trip="2026-08_quote-guard", require_trip=True)
+            plans, _ = build_trip_plan(cfg_sync)
+            synced_dp, _, _ = sync_day_plan_with_output(plans[0], [], cfg_sync)
+            self.assertEqual(synced_dp["units"][0]["items"][0]["path"].resolve(), (u1_d / "P_1.jpg").resolve())
+
+            # Verify --force removes 3-digit Day01_100 folders
+            extra_u100 = d1_out / "Day01_100"
+            extra_u100.mkdir()
+            run_cli_quiet(["units", "--config", str(root / "config.yml"), "--day", "2026-08-10", "--force"])
+            self.assertFalse(extra_u100.exists())
+
+            # F-21b: cairn unbundle rejects mismatched unit frontmatter before writing any files
+            bad_bundle = root / "bad_bundle.md"
+            bad_bundle.write_text(
+                "<!-- BEGIN FILE: Day01_01_description.md -->\n"
+                "---\nunit: Day99_99\ntitle: Wrong Unit\n---\n\n## Story\nMismatch.\n"
+                "<!-- END FILE: Day01_01_description.md -->\n",
+                encoding="utf-8",
+            )
+            ub_bad_c, _, ub_bad_e = run_cli_quiet([
+                "unbundle", "--config", str(root / "config.yml"), "--source", str(bad_bundle),
+            ])
+            self.assertEqual(ub_bad_c, 2)
+            self.assertIn("Day99_99", ub_bad_e)
+            self.assertFalse((trip_dir / "descriptions" / "Day01_01_description.md").exists())
+
+            # F-22d: cairn clean-cache refuses to rmtree misconfigured workspace/root directories
+            (trip_dir / "trip.yml").write_text('trip:\n  timezone: "UTC"\nmaps:\n  tile_cache_dir: "."\n', encoding="utf-8")
+            cc_bad_c, _, cc_bad_e = run_cli_quiet(["clean-cache", "--config", str(root / "config.yml"), "--all"])
+            self.assertEqual(cc_bad_c, 2)
+            self.assertIn("unsafe non-cache directory", cc_bad_e)
+            self.assertTrue((root / "config.yml").is_file())
 
 
 if __name__ == "__main__":

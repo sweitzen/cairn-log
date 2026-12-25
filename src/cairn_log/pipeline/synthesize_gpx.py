@@ -141,7 +141,12 @@ def _interpolate_leg_timestamps(
         straight_mi = m_to_mi(haversine_m(sa.lat, sa.lon, sb.lat, sb.lon))
         implied_mph = straight_mi / (raw_dt_sec / 3600.0)
 
-        if teleport_speed_mph > 0.0 and implied_mph > teleport_speed_mph and records:
+        if teleport_speed_mph > 0.0 and implied_mph > teleport_speed_mph:
+            if not records:
+                records.append(TrackPointRec(sa.lat, sa.lon, sa.ele_exif_m, sa.t_arrive_utc, seg_idx))
+                if sa.dwell_sec > 0:
+                    dep_t = max(sa.t_depart_utc, records[-1].time_utc + timedelta(milliseconds=250))
+                    records.append(TrackPointRec(sa.lat, sa.lon, sa.ele_exif_m, dep_t, seg_idx))
             seg_idx += 1
             pt_time = max(sb.t_arrive_utc, records[-1].time_utc + timedelta(milliseconds=250))
             records.append(TrackPointRec(sb.lat, sb.lon, sb.ele_exif_m, pt_time, seg_idx))
@@ -358,8 +363,12 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
         return 0
 
     target_dates = select_date_strings(all_dates, args.day, bool(args.all), active_cfg)
-    use_offline = bool(args.offline or active_cfg.photo_gpx.mode == "breadcrumb")
-    api_key = None if use_offline else resolve_ors_api_key(args.api_key, active_cfg)
+    route_offline = bool(args.offline or active_cfg.photo_gpx.mode == "breadcrumb")
+    want_ors_key = (not args.offline) and (
+        active_cfg.photo_gpx.mode == "routed" or active_cfg.photo_gpx.elevation_source in ("auto", "ors")
+    )
+    api_key = resolve_ors_api_key(args.api_key, active_cfg) if want_ors_key else None
+    route_api_key = None if route_offline else api_key
     written = 0
 
     for d_str in target_dates:
@@ -371,7 +380,7 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
             continue
         stops = _cluster_day_anchors_to_stops(day_anchors, active_cfg)
         tl_acts = tl_days[d_str].activities if d_str in tl_days else None
-        legs = route_stops_ors(stops, active_cfg, api_key, offline=use_offline, timeline_activities=tl_acts)
+        legs = route_stops_ors(stops, active_cfg, route_api_key, offline=route_offline, timeline_activities=tl_acts)
         pts = _interpolate_leg_timestamps(
             stops,
             legs,

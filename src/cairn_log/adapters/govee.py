@@ -4,23 +4,28 @@ cairn-log :: Govee Thermo-Hygrometer CSV & ZIP Adapter
 
 Parses Govee Bluetooth/Wi-Fi thermo-hygrometer CSV exports and multi-chunk ZIP
 bundles into UTC-millisecond ``WeatherRow`` records, handling UTF-8 BOMs,
-non-breaking spaces in headers, Celsius/Fahrenheit headers, and PEP 495 DST
-fall-back ``fold=1`` disambiguation.
+non-breaking spaces in headers, Celsius/Fahrenheit headers, descending-order
+exports, travel timezone windows, and PEP 495 DST fall-back ``fold=1``
+disambiguation across chunk boundaries.
 """
 
 from __future__ import annotations
 
 import csv
 from dataclasses import dataclass
-from datetime import datetime, timezone, tzinfo
+from datetime import datetime, timedelta, timezone, tzinfo
 import io
+import math
 from pathlib import Path
 import re
+from typing import Sequence
 import zipfile
 
 from cairn_log.domain.telemetry_models import DeviceRecord, WeatherRow, dt_to_utc_ms
+from cairn_log.domain.time_windows import TravelTzWindow
 
 SENSOR_STEM_RE = re.compile(r"thermo[_-]?hygro[_-]?([a-z0-9]+)", re.IGNORECASE)
+RawGoveeTuple = tuple[datetime, bool, float, float]
 
 
 @dataclass(frozen=True)
@@ -104,12 +109,20 @@ def _parse_govee_timestamp(raw_ts: str) -> tuple[datetime, bool] | None:
         return None
 
 
-def _parse_csv_stream(
-    text_stream: io.TextIOBase,
-    device_id: str,
-    export_tz: tzinfo,
-) -> tuple[list[WeatherRow], int]:
-    """Parse a single Govee CSV text stream with monotonic DST ``fold=1`` tracking."""
+def _tz_for_naive(
+    dt_naive: datetime,
+    default_tz: tzinfo,
+    windows: Sequence[TravelTzWindow],
+) -> tzinfo:
+    """Return the active ``tzinfo`` for ``dt_naive`` across travel windows or ``default_tz``."""
+    for win in windows:
+        if win.start_naive <= dt_naive <= win.end_naive:
+            return win.tz
+    return default_tz
+
+
+def _read_raw_csv_tuples(text_stream: io.TextIOBase) -> tuple[list[RawGoveeTuple], int]:
+    """Read validated ``(dt_obj, is_aware, temp_f, rh_pct)`` tuples normalized to oldest-first order."""
     reader = csv.reader(text_stream)
     try:
         raw_headers = next(reader)
@@ -124,11 +137,8 @@ def _parse_csv_stream(
         return [], 0
 
     is_celsius = "celsius" in headers[temp_idx] or headers[temp_idx].endswith("_c")
-    parsed_rows: list[WeatherRow] = []
+    items: list[RawGoveeTuple] = []
     raw_count = 0
-    prev_naive: datetime | None = None
-    in_fold = False
-    fold_ceiling: datetime | None = None
 
     for row in reader:
         if len(row) <= max(ts_idx, temp_idx, rh_idx):
@@ -141,36 +151,71 @@ def _parse_csv_stream(
             rh_val = float(row[rh_idx].strip())
         except ValueError:
             continue
-
-        raw_count += 1
+        if not (math.isfinite(temp_val) and math.isfinite(rh_val)):
+            continue
         if is_celsius:
             temp_val = temp_val * 9.0 / 5.0 + 32.0
+        if not (-130.0 <= temp_val <= 185.0 and 0.0 <= rh_val <= 100.0):
+            continue
 
-        dt_obj, is_aware = ts_res
+        raw_count += 1
+        items.append((ts_res[0], ts_res[1], temp_val, rh_val))
+
+    asc_steps = 0
+    desc_steps = 0
+    for idx in range(len(items) - 1):
+        d0, a0, _, _ = items[idx]
+        d1, a1, _, _ = items[idx + 1]
+        if a0 == a1:
+            if d1 > d0:
+                asc_steps += 1
+            elif d1 < d0:
+                desc_steps += 1
+    if desc_steps > asc_steps:
+        items.reverse()
+    return items, raw_count
+
+
+def _localize_govee_tuples(
+    items: Sequence[RawGoveeTuple],
+    device_id: str,
+    export_tz: tzinfo,
+    windows: Sequence[TravelTzWindow],
+) -> list[WeatherRow]:
+    """Convert chronological ``RawGoveeTuple`` entries into UTC-millisecond ``WeatherRow`` items."""
+    out: list[WeatherRow] = []
+    prev_naive: datetime | None = None
+    in_fold = False
+    fold_ceiling: datetime | None = None
+
+    for dt_obj, is_aware, temp_f, rh_val in items:
         if is_aware:
             ts_ms = dt_to_utc_ms(dt_obj)
         else:
+            tz_use = _tz_for_naive(dt_obj, export_tz, windows)
+            off0 = dt_obj.replace(tzinfo=tz_use, fold=0).utcoffset() or timedelta(0)
+            off1 = dt_obj.replace(tzinfo=tz_use, fold=1).utcoffset() or timedelta(0)
+            is_ambig = off1 < off0
             if prev_naive is not None:
-                if not in_fold and dt_obj < prev_naive and (prev_naive - dt_obj).total_seconds() <= 5400:
+                if not in_fold and is_ambig and dt_obj < prev_naive and (prev_naive - dt_obj).total_seconds() <= 5400:
                     in_fold = True
                     fold_ceiling = prev_naive
-                elif in_fold and fold_ceiling is not None and dt_obj > fold_ceiling:
+                elif in_fold and (not is_ambig or (fold_ceiling is not None and dt_obj > fold_ceiling)):
                     in_fold = False
                     fold_ceiling = None
             prev_naive = dt_obj
-            aware_dt = dt_obj.replace(tzinfo=export_tz, fold=1 if in_fold else 0)
+            aware_dt = dt_obj.replace(tzinfo=tz_use, fold=1 if (in_fold and is_ambig) else 0)
             ts_ms = dt_to_utc_ms(aware_dt)
 
-        parsed_rows.append(
+        out.append(
             WeatherRow(
                 device_id=device_id,
                 ts_ms=ts_ms,
-                temp_f=round(temp_val, 3),
+                temp_f=round(temp_f, 3),
                 rh_pct=round(rh_val, 2),
             )
         )
-
-    return parsed_rows, raw_count
+    return out
 
 
 def _finalize_govee_rows(
@@ -207,11 +252,13 @@ def parse_govee_csv_file(
     device_id: str | None = None,
     label: str | None = None,
     export_tz: tzinfo = timezone.utc,
+    timezone_windows: Sequence[TravelTzWindow] | None = None,
 ) -> GoveeParseResult:
     """Parse a standalone Govee CSV export into sorted, deduplicated ``WeatherRow`` records."""
     dev_id = (device_id or infer_govee_device_id(path)).strip().lower()
     with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as handle:
-        rows, raw_count = _parse_csv_stream(handle, dev_id, export_tz)
+        raw_tuples, raw_count = _read_raw_csv_tuples(handle)
+    rows = _localize_govee_tuples(raw_tuples, dev_id, export_tz, tuple(timezone_windows or ()))
     return _finalize_govee_rows(dev_id, label, rows, raw_count)
 
 
@@ -221,10 +268,11 @@ def parse_govee_zip_file(
     device_id: str | None = None,
     label: str | None = None,
     export_tz: tzinfo = timezone.utc,
+    timezone_windows: Sequence[TravelTzWindow] | None = None,
 ) -> GoveeParseResult:
     """Parse and deduplicate all CSV chunks inside a Govee ZIP export archive."""
     dev_id = (device_id or infer_govee_device_id(path)).strip().lower()
-    collected: list[WeatherRow] = []
+    chunks: list[tuple[datetime, str, list[RawGoveeTuple]]] = []
     total_raw = 0
     with zipfile.ZipFile(path, "r") as zf:
         csv_members = sorted(
@@ -234,7 +282,13 @@ def parse_govee_zip_file(
         for info in csv_members:
             raw_bytes = zf.read(info)
             stream = io.StringIO(raw_bytes.decode("utf-8-sig", errors="replace"))
-            chunk_rows, raw_cnt = _parse_csv_stream(stream, dev_id, export_tz)
-            collected.extend(chunk_rows)
+            chunk_tuples, raw_cnt = _read_raw_csv_tuples(stream)
             total_raw += raw_cnt
-    return _finalize_govee_rows(dev_id, label, collected, total_raw)
+            if chunk_tuples:
+                first_naive = chunk_tuples[0][0].replace(tzinfo=None)
+                chunks.append((first_naive, info.filename.lower(), chunk_tuples))
+
+    chunks.sort(key=lambda item: (item[0], item[1]))
+    unified: list[RawGoveeTuple] = [tup for _, _, chunk_list in chunks for tup in chunk_list]
+    rows = _localize_govee_tuples(unified, dev_id, export_tz, tuple(timezone_windows or ()))
+    return _finalize_govee_rows(dev_id, label, rows, total_raw)

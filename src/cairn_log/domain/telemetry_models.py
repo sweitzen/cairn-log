@@ -13,6 +13,7 @@ import bisect
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import math
 from pathlib import Path
 from typing import Sequence
 
@@ -48,15 +49,23 @@ def parse_iso_utc(raw: object) -> datetime | None:
         return raw.astimezone(timezone.utc) if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
     if isinstance(raw, (int, float)):
         val = float(raw)
+        if not math.isfinite(val):
+            return None
         sec = (val / 1000.0) if abs(val) >= 10_000_000_000.0 else val
-        return datetime.fromtimestamp(sec, tz=timezone.utc)
+        try:
+            return datetime.fromtimestamp(sec, tz=timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            return None
     text = str(raw).strip()
     if not text:
         return None
     if text.isdigit() or (text.startswith(("+", "-")) and text[1:].isdigit()):
         ival = int(text)
         sec = (ival / 1000.0) if abs(ival) >= 10_000_000_000 else float(ival)
-        return datetime.fromtimestamp(sec, tz=timezone.utc)
+        try:
+            return datetime.fromtimestamp(sec, tz=timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            return None
     if text.endswith(("Z", "z")):
         text = text[:-1] + "+00:00"
     try:
@@ -217,6 +226,53 @@ class BioDailyRow:
 
 
 @dataclass(frozen=True)
+class TimelinePoint:
+    """Single timestamped WGS84 breadcrumb or visit edge from Google Timeline."""
+
+    lat: float
+    lon: float
+    time_utc: datetime
+    ele_m: float | None = None
+    accuracy_m: float | None = None
+    source: str = "timeline_path"
+    label: str | None = None
+
+    @property
+    def ts(self) -> float:
+        """UTC Unix timestamp in floating-point seconds."""
+        return self.time_utc.timestamp()
+
+
+@dataclass(frozen=True)
+class TimelineVisit:
+    """Stationary place visit interval from ``semanticSegments`` or ``placeVisit``."""
+
+    lat: float
+    lon: float
+    start_utc: datetime
+    end_utc: datetime
+    name: str | None = None
+    semantic_type: str | None = None
+    probability: float | None = None
+
+
+@dataclass(frozen=True)
+class TimelineActivity:
+    """Travel-mode segment mapped to an OpenRouteService routing profile hint."""
+
+    start_utc: datetime
+    end_utc: datetime
+    activity_type: str
+    mapped_profile: str | None
+    start_lat: float | None = None
+    start_lon: float | None = None
+    end_lat: float | None = None
+    end_lon: float | None = None
+    distance_m: float | None = None
+    probability: float | None = None
+
+
+@dataclass(frozen=True)
 class TelemetryDbStats:
     """Lightweight inventory summary of ``shared/telemetry.sqlite`` for ``cairn status``."""
 
@@ -341,7 +397,10 @@ def resolve_sleep_by_priority(
     priority: Sequence[str],
 ) -> list[BioSleepRow]:
     """Resolve overlapping multi-source sleep intervals by awarding each span to the top-ranked source."""
-    valid = [s for s in sleep_rows if s.end_ms > s.start_ms and s.stage]
+    valid = [
+        s for s in sleep_rows
+        if s.end_ms > s.start_ms and s.stage and s.stage.strip().lower() not in ("awake", "unmeasurable")
+    ]
     if not valid:
         return []
     cuts = sorted({pt for s in valid for pt in (s.start_ms, s.end_ms)})

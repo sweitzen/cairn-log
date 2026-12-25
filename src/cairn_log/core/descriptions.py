@@ -149,6 +149,7 @@ def validate_unit_description(
     disk_filenames: list[str] | None = None,
     iptc_max_bytes: int = DEFAULT_IPTC_MAX_BYTES,
     instagram_max_chars: int = DEFAULT_INSTAGRAM_MAX_CHARS,
+    check_story_iptc: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Validate ``desc`` against disk files and byte/character limits.
 
@@ -162,10 +163,17 @@ def validate_unit_description(
         warnings.append(f"{desc.unit}: Missing frontmatter 'title'.")
     if not desc.story:
         warnings.append(f"{desc.unit}: Empty '## Story' section.")
-    elif len(desc.story) > instagram_max_chars:
-        warnings.append(
-            f"{desc.unit}: '## Story' length ({len(desc.story)} chars) exceeds {instagram_max_chars}-char social limit."
-        )
+    else:
+        if len(desc.story) > instagram_max_chars:
+            errors.append(
+                f"{desc.unit}: '## Story' length ({len(desc.story)} chars) exceeds {instagram_max_chars}-char social limit."
+            )
+        if check_story_iptc:
+            story_utf8 = len(desc.story.encode("utf-8"))
+            if story_utf8 > iptc_max_bytes:
+                errors.append(
+                    f"{desc.unit}: '## Story' ({story_utf8} UTF-8 bytes) exceeds {iptc_max_bytes}-byte IPTC ceiling for map tagging."
+                )
 
     seen_names: set[str] = set()
     for entry in desc.media_entries:
@@ -175,7 +183,7 @@ def validate_unit_description(
         seen_names.add(low)
         utf8_len = len(entry.description.encode("utf-8"))
         if utf8_len > iptc_max_bytes:
-            warnings.append(
+            errors.append(
                 f"{desc.unit}: Caption for '{entry.filename}' ({utf8_len} UTF-8 bytes) exceeds {iptc_max_bytes}-byte IPTC ceiling."
             )
 
@@ -258,3 +266,24 @@ def unbundle_descriptions_text(bundle_text: str) -> list[tuple[str, str]]:
     if cur_rel is not None:
         raise ValueError(f"Unclosed BEGIN FILE block for '{cur_rel}'.")
     return extracted
+
+
+def validate_unbundled_description_entry(rel_posix: str, markdown_text: str) -> None:
+    """Validate target filename, YAML frontmatter, and unit header structure before unbundling."""
+    fname = Path(rel_posix).name
+    if not UNIT_DESC_FILENAME_RE.match(fname):
+        raise ValueError(
+            f"Invalid unit description filename {fname!r} in bundle (expected DayXX_YY_description[s].md)."
+        )
+    fm, body = split_frontmatter(markdown_text)
+    stem_unit = re.split(r"_descriptions?\.md$", fname, flags=re.IGNORECASE)[0]
+    unit = str(fm.get("unit") or stem_unit).strip()
+    if not UNIT_FOLDER_RE.match(unit) or unit.lower() != stem_unit.lower():
+        raise ValueError(f"Mismatched or invalid frontmatter unit {unit!r} for {fname!r}.")
+    if fm.get("expected_count") is not None:
+        if isinstance(fm["expected_count"], bool):
+            raise ValueError(f"Invalid boolean expected_count in {fname!r}.")
+        int(fm["expected_count"])
+    secs = split_markdown_sections(body)
+    if not fm and not any(k in secs for k in ("story", "media", "media captions")):
+        raise ValueError(f"Bundled description {fname!r} is missing YAML frontmatter and ## Story / ## Media sections.")

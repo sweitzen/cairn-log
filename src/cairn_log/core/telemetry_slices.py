@@ -11,6 +11,7 @@ Centralizes reading and writing standalone trip-local tall UTC CSV slices
 from __future__ import annotations
 
 import csv
+import math
 from pathlib import Path
 from typing import Any
 
@@ -132,7 +133,12 @@ def load_biometrics_slices_dir(
                 src = _csv_col(row, "Source", "source")
                 cnt = _csv_col(row, "Steps", "steps")
                 if s_utc and e_utc and src and cnt:
-                    steps.append(BioStepRow(iso_to_utc_ms(s_utc), iso_to_utc_ms(e_utc), src, int(float(cnt))))
+                    try:
+                        f_cnt = float(cnt)
+                        if math.isfinite(f_cnt):
+                            steps.append(BioStepRow(iso_to_utc_ms(s_utc), iso_to_utc_ms(e_utc), src, int(f_cnt)))
+                    except ValueError:
+                        continue
     if samples_csv.is_file():
         with samples_csv.open("r", encoding="utf-8-sig", newline="") as f:
             for row in csv.DictReader(f):
@@ -141,7 +147,12 @@ def load_biometrics_slices_dir(
                 metric = _csv_col(row, "Metric", "metric")
                 val = _csv_col(row, "Value", "value")
                 if t_utc and src and metric and val:
-                    samples.append(BioSampleRow(iso_to_utc_ms(t_utc), src, metric, float(val)))
+                    try:
+                        f_val = float(val)
+                        if math.isfinite(f_val):
+                            samples.append(BioSampleRow(iso_to_utc_ms(t_utc), src, metric, f_val))
+                    except ValueError:
+                        continue
     if sleep_csv.is_file():
         with sleep_csv.open("r", encoding="utf-8-sig", newline="") as f:
             for row in csv.DictReader(f):
@@ -150,7 +161,10 @@ def load_biometrics_slices_dir(
                 src = _csv_col(row, "Source", "source")
                 stage = _csv_col(row, "Stage", "stage")
                 if s_utc and e_utc and src and stage:
-                    sleep.append(BioSleepRow(iso_to_utc_ms(s_utc), iso_to_utc_ms(e_utc), src, stage))
+                    try:
+                        sleep.append(BioSleepRow(iso_to_utc_ms(s_utc), iso_to_utc_ms(e_utc), src, stage))
+                    except ValueError:
+                        continue
     if acts_csv.is_file():
         with acts_csv.open("r", encoding="utf-8-sig", newline="") as f:
             for row in csv.DictReader(f):
@@ -159,29 +173,32 @@ def load_biometrics_slices_dir(
                 s_utc = _csv_col(row, "Start_UTC", "start_time_utc")
                 e_utc = _csv_col(row, "End_UTC", "end_time_utc")
                 if act_id and src and s_utc and e_utc:
-                    acts.append(
-                        BioActivityRow(
-                            activity_id=act_id,
-                            source=src,
-                            start_ms=iso_to_utc_ms(s_utc),
-                            end_ms=iso_to_utc_ms(e_utc),
-                            sport=_csv_col(row, "Sport", "sport") or None,
-                            sub_sport=_csv_col(row, "Sub_Sport", "sub_sport") or None,
-                            pack_weight_kg=_opt_float(row, "Pack_Weight_kg", "pack_weight_kg"),
-                            distance_m=_opt_float(row, "Distance_m", "distance_m"),
-                            ascent_m=_opt_float(row, "Ascent_m", "ascent_m"),
-                            descent_m=_opt_float(row, "Descent_m", "descent_m"),
-                            active_kcal=_opt_int(row, "Active_kcal", "active_kcal"),
-                            avg_hr=_opt_int(row, "Avg_HR", "avg_hr"),
-                            max_hr=_opt_int(row, "Max_HR", "max_hr"),
-                            avg_cadence_spm=_opt_float(row, "Avg_Cadence_spm", "avg_cadence_spm"),
-                            avg_power_w=_opt_float(row, "Avg_Power_W", "avg_power_w"),
-                            aerobic_te=_opt_float(row, "Aerobic_TE", "aerobic_te"),
-                            anaerobic_te=_opt_float(row, "Anaerobic_TE", "anaerobic_te"),
-                            training_load=_opt_float(row, "Training_Load", "training_load"),
-                            gpx_exported=_csv_col(row, "GPX_Exported", "gpx_exported") or None,
+                    try:
+                        acts.append(
+                            BioActivityRow(
+                                activity_id=act_id,
+                                source=src,
+                                start_ms=iso_to_utc_ms(s_utc),
+                                end_ms=iso_to_utc_ms(e_utc),
+                                sport=_csv_col(row, "Sport", "sport") or None,
+                                sub_sport=_csv_col(row, "Sub_Sport", "sub_sport") or None,
+                                pack_weight_kg=_opt_float(row, "Pack_Weight_kg", "pack_weight_kg"),
+                                distance_m=_opt_float(row, "Distance_m", "distance_m"),
+                                ascent_m=_opt_float(row, "Ascent_m", "ascent_m"),
+                                descent_m=_opt_float(row, "Descent_m", "descent_m"),
+                                active_kcal=_opt_int(row, "Active_kcal", "active_kcal"),
+                                avg_hr=_opt_int(row, "Avg_HR", "avg_hr"),
+                                max_hr=_opt_int(row, "Max_HR", "max_hr"),
+                                avg_cadence_spm=_opt_float(row, "Avg_Cadence_spm", "avg_cadence_spm"),
+                                avg_power_w=_opt_float(row, "Avg_Power_W", "avg_power_w"),
+                                aerobic_te=_opt_float(row, "Aerobic_TE", "aerobic_te"),
+                                anaerobic_te=_opt_float(row, "Anaerobic_TE", "anaerobic_te"),
+                                training_load=_opt_float(row, "Training_Load", "training_load"),
+                                gpx_exported=_csv_col(row, "GPX_Exported", "gpx_exported") or None,
+                            )
                         )
-                    )
+                    except ValueError:
+                        continue
     return steps, samples, sleep, acts
 
 

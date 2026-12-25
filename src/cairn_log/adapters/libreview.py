@@ -5,11 +5,13 @@ cairn-log :: Abbott FreeStyle LibreView CGM CSV Adapter
 Parses LibreView continuous glucose exports (``mg/dL`` and ``mmol/L``) with:
   - Automatic detection of US (``MM-DD-YYYY hh:mm AM/PM``) vs. international
     (``DD-MM-YYYY HH:MM`` / ISO) device timestamps.
-  - Dynamic-programming 2-track de-interleaving of duplicate naive device hours
-    during autumn DST fall-back and westbound timezone crossings.
+  - Sequence- and cadence-proximity 2-track dynamic-programming de-interleaving
+    of duplicate naive device hours during autumn DST fall-back and westbound
+    timezone crossings.
   - Boundary snapping of coarse ``Timeline.json`` travel timezone windows to
     exact duplicate-hour runs (westbound) and forward timestamp gaps (eastbound).
-  - Cross-device duplicate collapsing across phone app and standalone reader logs.
+  - Cross-device and intra-serial duplicate collapsing across phone app and
+    standalone reader logs.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from __future__ import annotations
 import csv
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, tzinfo
+import math
 from pathlib import Path
 
 from cairn_log.domain.telemetry_models import BioSampleRow, DeviceRecord, dt_to_utc_ms
@@ -50,12 +53,25 @@ class LibreViewParseResult:
 
 @dataclass
 class _RawCgmRow:
-    """Intermediate LibreView row holding its naive device clock timestamp."""
+    """Intermediate LibreView row holding its naive device clock timestamp and sequence fold flag."""
 
     serial: str
     dt_naive: datetime
     metric: str
     value_mg_dl: float
+    in_seq_fold: bool = False
+
+
+@dataclass(frozen=True)
+class _DeinterleavedSpan:
+    """Resolved duplicate-hour naive span and its early/late physiological tracks for scan alignment."""
+
+    start_naive: datetime
+    end_naive: datetime
+    early_tz: tzinfo
+    late_tz: tzinfo
+    early_pts: tuple[tuple[datetime, float], ...]
+    late_pts: tuple[tuple[datetime, float], ...]
 
 
 def is_libreview_glucose_csv(path: Path) -> bool:
@@ -102,7 +118,6 @@ def _snap_timeline_windows(
         return list(windows)
 
     ordered = sorted(hist_rows, key=lambda r: r.dt_naive)
-    # Detect duplicate-hour clusters (2+ timestamps within <= 2 min or identical naive minute)
     dup_starts: list[datetime] = []
     idx = 0
     while idx < len(ordered) - 1:
@@ -111,9 +126,8 @@ def _snap_timeline_windows(
             cluster_start = ordered[idx].dt_naive
             end_i = idx + 1
             while end_i + 1 < len(ordered):
-                # In interleaved 5-min CGM streams, pairs sit 0 min apart every 5 min
                 pair_span = (ordered[end_i + 1].dt_naive - ordered[end_i].dt_naive).total_seconds() / 60.0
-                if pair_span <= 6.0 and (
+                if pair_span <= 16.5 and (
                     end_i + 2 < len(ordered)
                     and (ordered[end_i + 2].dt_naive - ordered[end_i + 1].dt_naive).total_seconds() / 60.0 <= 2.5
                 ):
@@ -127,7 +141,6 @@ def _snap_timeline_windows(
         else:
             idx += 1
 
-    # Detect eastbound forward gaps (45..150 min jumps between consecutive readings)
     forward_gaps: list[datetime] = []
     for k in range(len(ordered) - 1):
         gap_min = (ordered[k + 1].dt_naive - ordered[k].dt_naive).total_seconds() / 60.0
@@ -145,11 +158,9 @@ def _snap_timeline_windows(
         new_start = win.start_naive
         new_end = win.end_naive
         if dest_off < home_off:
-            # Westbound crossing produces a duplicate naive hour; snap start to nearest dup cluster within ±6h
             near_dups = [d for d in dup_starts if abs((d - win.start_naive).total_seconds()) <= 6 * 3600]
             if near_dups:
                 new_start = min(near_dups, key=lambda d: abs((d - win.start_naive).total_seconds()))
-            # Return home eastbound produces a forward gap; snap end to gap pre-jump timestamp within ±6h
             near_gaps = [g for g in forward_gaps if abs((g - win.end_naive).total_seconds()) <= 6 * 3600]
             if near_gaps:
                 new_end = min(near_gaps, key=lambda g: abs((g - win.end_naive).total_seconds()))
@@ -184,64 +195,162 @@ def _tz_for_naive(dt_naive: datetime, home_tz: tzinfo, windows: list[TravelTzWin
     return home_tz
 
 
+def _solve_two_track_pairs(
+    pairs: list[tuple[tuple[datetime, float], tuple[datetime, float]]],
+    last_early_val: float | None,
+    after_val: float | None,
+) -> list[int]:
+    """Choose state ``0`` (``(p0->early, p1->late)``) or ``1`` per pair minimizing physiological jump cost."""
+    m_len = len(pairs)
+    best_total = float("inf")
+    best_path = [0] * m_len
+
+    for init_st in (0, 1):
+        dp_cost = [[float("inf"), float("inf")] for _ in range(m_len)]
+        dp_prev = [[0, 0] for _ in range(m_len)]
+        v0_0, v1_0 = pairs[0][0][1], pairs[0][1][1]
+        first_early = v0_0 if init_st == 0 else v1_0
+        first_late = v1_0 if init_st == 0 else v0_0
+        dp_cost[0][init_st] = abs(first_early - last_early_val) if last_early_val is not None else 0.0
+
+        for step in range(1, m_len):
+            v0, v1 = pairs[step][0][1], pairs[step][1][1]
+            p0, p1 = pairs[step - 1][0][1], pairs[step - 1][1][1]
+            for cur_st in (0, 1):
+                cur_e, cur_l = (v0, v1) if cur_st == 0 else (v1, v0)
+                for prev_st in (0, 1):
+                    if not math.isfinite(dp_cost[step - 1][prev_st]):
+                        continue
+                    prev_e, prev_l = (p0, p1) if prev_st == 0 else (p1, p0)
+                    cand = dp_cost[step - 1][prev_st] + abs(cur_e - prev_e) + abs(cur_l - prev_l)
+                    if cand < dp_cost[step][cur_st]:
+                        dp_cost[step][cur_st] = cand
+                        dp_prev[step][cur_st] = prev_st
+
+        for end_st in (0, 1):
+            base_c = dp_cost[-1][end_st]
+            if not math.isfinite(base_c):
+                continue
+            end_early = pairs[-1][0][1] if end_st == 0 else pairs[-1][1][1]
+            end_late = pairs[-1][1][1] if end_st == 0 else pairs[-1][0][1]
+            total_c = base_c + abs(first_late - end_early)
+            if after_val is not None:
+                total_c += abs(after_val - end_late)
+            if total_c < best_total:
+                best_total = total_c
+                path = [0] * m_len
+                cur = end_st
+                for step in range(m_len - 1, -1, -1):
+                    path[step] = cur
+                    cur = dp_prev[step][cur]
+                best_path = path
+
+    return best_path
+
+
 def _deinterleave_serial_historic(
     rows: list[_RawCgmRow],
     home_tz: tzinfo,
     windows: list[TravelTzWindow],
-) -> tuple[list[tuple[int, float]], int]:
-    """Resolve naive historic glucose rows for one sensor serial into ``(ts_ms, value)`` pairs.
-
-    Uses 2-state physiological continuity DP across any duplicate-hour overlap
-    (autumn DST fall-back or westbound timezone shift) so interleaved old-offset
-    and new-offset points separate cleanly onto their true UTC tracks.
-    """
+) -> tuple[list[tuple[int, float]], int, int, list[_DeinterleavedSpan]]:
+    """Resolve naive historic glucose rows for one sensor serial into ``(ts_ms, value)`` pairs."""
     if not rows:
-        return [], 0
+        return [], 0, 0, []
 
-    by_time: dict[datetime, list[float]] = {}
-    for r in rows:
-        by_time.setdefault(r.dt_naive, []).append(r.value_mg_dl)
-    sorted_times = sorted(by_time.keys())
-
-    # Identify runs of naive timestamps carrying 2 interleaved readings
-    n = len(sorted_times)
+    extra_dups = 0
+    ordered = sorted(
+        ((row.dt_naive, seq_idx, row.value_mg_dl, row.in_seq_fold) for seq_idx, row in enumerate(rows)),
+        key=lambda item: (item[0], item[1]),
+    )
+    tokens: list[tuple[str, tuple[datetime, float, bool], tuple[datetime, float, bool] | None]] = []
     idx = 0
+    n_ord = len(ordered)
+    while idx < n_ord:
+        cluster = [ordered[idx]]
+        end_c = idx
+        while end_c + 1 < n_ord and (ordered[end_c + 1][0] - cluster[0][0]).total_seconds() <= 150.0:
+            end_c += 1
+            cluster.append(ordered[end_c])
+        idx = end_c + 1
+
+        if len(cluster) > 2:
+            deduped: list[tuple[datetime, int, float, bool]] = []
+            seen_dv: set[tuple[datetime, float]] = set()
+            remaining = len(cluster)
+            for item in cluster:
+                dv_key = (item[0], item[2])
+                if dv_key in seen_dv and (len(deduped) + remaining) > 2:
+                    extra_dups += 1
+                else:
+                    seen_dv.add(dv_key)
+                    deduped.append(item)
+                remaining -= 1
+            if len(deduped) > 2:
+                extra_dups += len(deduped) - 2
+                deduped = [deduped[0], deduped[-1]]
+            cluster = deduped
+
+        if len(cluster) == 2:
+            c0, c1 = cluster[0], cluster[1]
+            tokens.append(("pair", (c0[0], c0[2], c0[3]), (c1[0], c1[2], c1[3])))
+        else:
+            c0 = cluster[0]
+            tokens.append(("single", (c0[0], c0[2], c0[3]), None))
+
     resolved: list[tuple[int, float]] = []
     deinterleaved_runs = 0
+    spans: list[_DeinterleavedSpan] = []
     last_early_val: float | None = None
+    t_idx = 0
 
-    while idx < n:
-        dt_cur = sorted_times[idx]
-        vals = by_time[dt_cur]
-        if len(vals) < 2:
+    while t_idx < len(tokens):
+        kind, first_pt, second_pt = tokens[t_idx]
+        if kind == "single" or second_pt is None:
+            dt_cur, val_cur, in_fold_cur = first_pt
             tz_cur = _tz_for_naive(dt_cur, home_tz, windows)
-            ts_ms = dt_to_utc_ms(dt_cur.replace(tzinfo=tz_cur, fold=0))
-            resolved.append((ts_ms, vals[0]))
-            last_early_val = vals[0]
-            idx += 1
+            ts_ms = dt_to_utc_ms(dt_cur.replace(tzinfo=tz_cur, fold=1 if in_fold_cur else 0))
+            resolved.append((ts_ms, val_cur))
+            last_early_val = val_cur
+            t_idx += 1
             continue
 
-        # Collect contiguous duplicate-timestamp run (consecutive duplicate pairs within <= 15m)
-        run_end = idx
-        while run_end + 1 < n:
-            nxt_dt = sorted_times[run_end + 1]
-            if (nxt_dt - sorted_times[run_end]).total_seconds() <= 900 and len(by_time[nxt_dt]) >= 2:
+        run_end = t_idx
+        while run_end + 1 < len(tokens) and tokens[run_end + 1][0] == "pair":
+            prev_p2 = tokens[run_end][2]
+            nxt_p1 = tokens[run_end + 1][1]
+            if prev_p2 is not None and (nxt_p1[0] - prev_p2[0]).total_seconds() <= 1200.0:
                 run_end += 1
             else:
                 break
 
-        run_times = sorted_times[idx : run_end + 1]
-        deinterleaved_runs += 1
+        run_slice = tokens[t_idx : run_end + 1]
+        m_len = len(run_slice)
+        dt_start = first_pt[0]
+        last_p2 = run_slice[-1][2]
+        dt_end = last_p2[0] if last_p2 is not None else dt_start
 
-        # Determine early UTC offset vs late UTC offset (+1 hour later in UTC)
-        probe_before = dt_cur - timedelta(minutes=15)
+        probe_before = dt_start - timedelta(minutes=15)
         tz_before = _tz_for_naive(probe_before, home_tz, windows)
-        tz_during = _tz_for_naive(run_times[-1], home_tz, windows)
+        tz_during = _tz_for_naive(dt_end, home_tz, windows)
+        off_fold0 = dt_start.replace(tzinfo=tz_before, fold=0).utcoffset() or timedelta(0)
+        off_fold1 = dt_start.replace(tzinfo=tz_before, fold=1).utcoffset() or timedelta(0)
+        off_during = dt_start.replace(tzinfo=tz_during, fold=0).utcoffset() or timedelta(0)
 
-        off_fold0 = dt_cur.replace(tzinfo=tz_before, fold=0).utcoffset() or timedelta(0)
-        off_fold1 = dt_cur.replace(tzinfo=tz_before, fold=1).utcoffset() or timedelta(0)
-        off_during = dt_cur.replace(tzinfo=tz_during, fold=0).utcoffset() or timedelta(0)
+        is_ambig_or_shift = (off_fold1 < off_fold0) or (off_during < off_fold0)
+        exact_ts_collision = first_pt[0] == second_pt[0]
+        if m_len < 2 and not is_ambig_or_shift and not exact_ts_collision:
+            for _, p_a, p_b in run_slice:
+                for pt_item in (p_a, p_b):
+                    if pt_item is None:
+                        continue
+                    dc, vc, fc = pt_item
+                    tz_c = _tz_for_naive(dc, home_tz, windows)
+                    resolved.append((dt_to_utc_ms(dc.replace(tzinfo=tz_c, fold=1 if fc else 0)), vc))
+                    last_early_val = vc
+            t_idx = run_end + 1
+            continue
 
+        deinterleaved_runs += 1
         if off_fold1 < off_fold0:
             early_off, late_off = off_fold0, off_fold1
         elif off_during < off_fold0:
@@ -250,62 +359,58 @@ def _deinterleave_serial_historic(
             early_off = off_fold0
             late_off = off_fold0 - timedelta(hours=1)
 
-        # 2-state DP minimizing |delta_early| + |delta_late| across all pairs in run_times
-        pairs = [(by_time[t][0], by_time[t][1]) for t in run_times]
-        m_len = len(pairs)
-        dp_cost = [[0.0, 0.0] for _ in range(m_len)]
-        dp_prev = [[0, 0] for _ in range(m_len)]
-
-        if last_early_val is not None:
-            dp_cost[0][0] = abs(pairs[0][0] - last_early_val)
-            dp_cost[0][1] = abs(pairs[0][1] - last_early_val)
-
-        for step in range(1, m_len):
-            v0, v1 = pairs[step]
-            for cur_state in (0, 1):
-                cur_early = v0 if cur_state == 0 else v1
-                cur_late = v1 if cur_state == 0 else v0
-                best_c = float("inf")
-                best_p = 0
-                for prev_state in (0, 1):
-                    p0, p1 = pairs[step - 1]
-                    prev_early = p0 if prev_state == 0 else p1
-                    prev_late = p1 if prev_state == 0 else p0
-                    c = dp_cost[step - 1][prev_state] + abs(cur_early - prev_early) + abs(cur_late - prev_late)
-                    if c < best_c:
-                        best_c = c
-                        best_p = prev_state
-                dp_cost[step][cur_state] = best_c
-                dp_prev[step][cur_state] = best_p
-
-        # Boundary continuity between end of early track -> start of late track (and post-run reading)
-        after_val = by_time[sorted_times[run_end + 1]][0] if (run_end + 1 < n) else None
-        total_0 = dp_cost[-1][0]
-        total_1 = dp_cost[-1][1]
-        if after_val is not None:
-            end_late_0 = pairs[-1][1]
-            end_late_1 = pairs[-1][0]
-            total_0 += abs(after_val - end_late_0)
-            total_1 += abs(after_val - end_late_1)
-
-        state = 0 if total_0 <= total_1 else 1
-        chosen = [0] * m_len
-        for step in range(m_len - 1, -1, -1):
-            chosen[step] = state
-            state = dp_prev[step][state]
+        pairs = [((p1[0], p1[1]), (p2[0], p2[1])) for _, p1, p2 in run_slice if p2 is not None]
+        after_val = tokens[run_end + 1][1][1] if (run_end + 1 < len(tokens)) else None
+        chosen = _solve_two_track_pairs(pairs, last_early_val, after_val)
 
         early_tz = timezone(early_off)
         late_tz = timezone(late_off)
-        last_late_v = pairs[-1][1] if chosen[-1] == 0 else pairs[-1][0]
-        for t_dt, (v0, v1), st in zip(run_times, pairs, chosen):
-            e_val = v0 if st == 0 else v1
-            l_val = v1 if st == 0 else v0
-            resolved.append((dt_to_utc_ms(t_dt.replace(tzinfo=early_tz)), e_val))
-            resolved.append((dt_to_utc_ms(t_dt.replace(tzinfo=late_tz)), l_val))
-        last_early_val = last_late_v
-        idx = run_end + 1
+        e_track: list[tuple[datetime, float]] = []
+        l_track: list[tuple[datetime, float]] = []
+        for (pt0, pt1), st in zip(pairs, chosen):
+            (ed, ev), (ld, lv) = (pt0, pt1) if st == 0 else (pt1, pt0)
+            resolved.append((dt_to_utc_ms(ed.replace(tzinfo=early_tz)), ev))
+            resolved.append((dt_to_utc_ms(ld.replace(tzinfo=late_tz)), lv))
+            e_track.append((ed, ev))
+            l_track.append((ld, lv))
 
-    return resolved, deinterleaved_runs
+        spans.append(
+            _DeinterleavedSpan(
+                start_naive=dt_start,
+                end_naive=dt_end,
+                early_tz=early_tz,
+                late_tz=late_tz,
+                early_pts=tuple(e_track),
+                late_pts=tuple(l_track),
+            )
+        )
+        if l_track:
+            last_early_val = l_track[-1][1]
+        t_idx = run_end + 1
+
+    resolved.sort(key=lambda item: item[0])
+    return resolved, deinterleaved_runs, extra_dups, spans
+
+
+def _resolve_point_row_ts_ms(
+    pr: _RawCgmRow,
+    home_tz: tzinfo,
+    windows: list[TravelTzWindow],
+    spans: list[_DeinterleavedSpan],
+) -> int:
+    """Resolve a manual scan or strip reading timestamp across de-interleaved fold spans."""
+    pad = timedelta(minutes=5)
+    for sp in spans:
+        if (sp.start_naive - pad) <= pr.dt_naive <= (sp.end_naive + pad):
+            if pr.in_seq_fold:
+                return dt_to_utc_ms(pr.dt_naive.replace(tzinfo=sp.late_tz))
+            if sp.early_pts and sp.late_pts:
+                near_e = min(sp.early_pts, key=lambda p: abs((p[0] - pr.dt_naive).total_seconds()))[1]
+                near_l = min(sp.late_pts, key=lambda p: abs((p[0] - pr.dt_naive).total_seconds()))[1]
+                tz_pick = sp.late_tz if abs(pr.value_mg_dl - near_l) < abs(pr.value_mg_dl - near_e) else sp.early_tz
+                return dt_to_utc_ms(pr.dt_naive.replace(tzinfo=tz_pick))
+    tz_cur = _tz_for_naive(pr.dt_naive, home_tz, windows)
+    return dt_to_utc_ms(pr.dt_naive.replace(tzinfo=tz_cur, fold=1 if pr.in_seq_fold else 0))
 
 
 def parse_libreview_csv(
@@ -350,8 +455,7 @@ def parse_libreview_csv(
     unit_detected = "mmol/L" if is_mmol else "mg/dL"
     scale = MMOL_L_TO_MG_DL if is_mmol else 1.0
 
-    hist_by_serial: dict[str, list[_RawCgmRow]] = {}
-    point_rows: list[_RawCgmRow] = []
+    raw_by_serial: dict[str, list[tuple[str, _RawCgmRow]]] = {}
     skipped_events = 0
 
     for row in all_lines[header_idx + 1 :]:
@@ -374,16 +478,35 @@ def parse_libreview_csv(
             raw_v = float(row[val_col].strip())
         except ValueError:
             continue
+        if not math.isfinite(raw_v):
+            continue
         val_mg_dl = round(raw_v * scale, 2)
         if not (20.0 <= val_mg_dl <= 600.0):
             continue
 
         serial = row[serial_col].strip() if (serial_col is not None and serial_col < len(row)) else "default"
         rec = _RawCgmRow(serial=serial, dt_naive=dt_naive, metric=metric, value_mg_dl=val_mg_dl)
-        if rec_type == "0":
-            hist_by_serial.setdefault(serial, []).append(rec)
-        else:
-            point_rows.append(rec)
+        raw_by_serial.setdefault(serial, []).append((rec_type, rec))
+
+    hist_by_serial: dict[str, list[_RawCgmRow]] = {}
+    point_rows: list[_RawCgmRow] = []
+
+    for serial, items in raw_by_serial.items():
+        asc = sum(1 for i in range(len(items) - 1) if items[i + 1][1].dt_naive > items[i][1].dt_naive)
+        desc = sum(1 for i in range(len(items) - 1) if items[i + 1][1].dt_naive < items[i][1].dt_naive)
+        seq_items = list(reversed(items)) if desc > asc else items
+        max_dt_seen: datetime | None = None
+        for rec_type, rec in seq_items:
+            if max_dt_seen is not None and rec.dt_naive < max_dt_seen:
+                back_sec = (max_dt_seen - rec.dt_naive).total_seconds()
+                if 60.0 <= back_sec <= 12600.0:
+                    rec.in_seq_fold = True
+            else:
+                max_dt_seen = rec.dt_naive
+            if rec_type == "0":
+                hist_by_serial.setdefault(serial, []).append(rec)
+            else:
+                point_rows.append(rec)
 
     all_hist = [r for grp in hist_by_serial.values() for r in grp]
     eff_windows = _snap_timeline_windows(list(timezone_windows or []), all_hist, home_tz)
@@ -394,10 +517,15 @@ def parse_libreview_csv(
     hist_count = 0
     scan_count = 0
     strip_count = 0
+    spans_by_serial: dict[str, list[_DeinterleavedSpan]] = {}
 
     for serial in sorted(hist_by_serial.keys()):
-        resolved_pairs, n_runs = _deinterleave_serial_historic(hist_by_serial[serial], home_tz, eff_windows)
+        resolved_pairs, n_runs, extra_d, spans = _deinterleave_serial_historic(
+            hist_by_serial[serial], home_tz, eff_windows
+        )
         total_deinterleaved += n_runs
+        cross_dups += extra_d
+        spans_by_serial[serial] = spans
         for ts_ms, val in resolved_pairs:
             key = (ts_ms, "glucose_mg_dl")
             if key in samples_by_key:
@@ -406,9 +534,10 @@ def parse_libreview_csv(
             samples_by_key[key] = BioSampleRow(ts_ms=ts_ms, source=source_id, metric="glucose_mg_dl", value=val)
             hist_count += 1
 
+    all_spans = [sp for grp in spans_by_serial.values() for sp in grp]
     for pr in point_rows:
-        tz_cur = _tz_for_naive(pr.dt_naive, home_tz, eff_windows)
-        ts_ms = dt_to_utc_ms(pr.dt_naive.replace(tzinfo=tz_cur, fold=0))
+        cand_spans = spans_by_serial.get(pr.serial) or all_spans
+        ts_ms = _resolve_point_row_ts_ms(pr, home_tz, eff_windows, cand_spans)
         key = (ts_ms, pr.metric)
         if key in samples_by_key:
             cross_dups += 1

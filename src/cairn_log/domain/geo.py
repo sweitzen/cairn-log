@@ -9,6 +9,7 @@ conversions, EPSG:3857 Web Mercator projection, aspect-locked viewport framing,
 
 from __future__ import annotations
 
+from datetime import date
 import math
 import re
 from typing import Sequence
@@ -74,14 +75,15 @@ def format_hhmmss(seconds: float) -> str:
 
 
 def extract_date_str(name: str) -> str | None:
-    """Extract an ISO ``YYYY-MM-DD`` date from a filename or folder token if present."""
-    match = DATE_TOKEN_RE.search(name)
-    if not match:
-        return None
-    year, month, day = match.group(1), match.group(2), match.group(3)
-    if not (1 <= int(month) <= 12 and 1 <= int(day) <= 31):
-        return None
-    return f"{year}-{month}-{day}"
+    """Extract a valid Gregorian ISO ``YYYY-MM-DD`` date from a filename or folder token if present."""
+    for match in DATE_TOKEN_RE.finditer(name):
+        year, month, day = match.group(1), match.group(2), match.group(3)
+        try:
+            valid = date(int(year), int(month), int(day))
+        except ValueError:
+            continue
+        return valid.isoformat()
+    return None
 
 
 def lonlat_to_mercator(lon: float, lat: float) -> tuple[float, float]:
@@ -106,10 +108,11 @@ def compute_framed_mercator_bounds(
     min_span_mi: float,
 ) -> tuple[float, float, float, float]:
     """Compute aspect-locked EPSG:3857 bounds ``(xmin, xmax, ymin, ymax)`` framing ``lonlat_pts``."""
+    eff_aspect = max(0.2, float(aspect_w_over_h))
     if not lonlat_pts:
         cx, cy = lonlat_to_mercator(-112.14, 36.06)
         half = 1000.0
-        return cx - half * aspect_w_over_h, cx + half * aspect_w_over_h, cy - half, cy + half
+        return cx - half * eff_aspect, cx + half * eff_aspect, cy - half, cy + half
 
     merc_pts = [lonlat_to_mercator(lon, lat) for lon, lat in lonlat_pts]
     xs = [pt[0] for pt in merc_pts]
@@ -124,12 +127,12 @@ def compute_framed_mercator_bounds(
 
     min_merc_span = (min_span_mi * M_PER_MI) / cos_lat
     span_x = max((xmax - xmin) * (1.0 + 2.0 * pad_frac), min_merc_span)
-    span_y = max((ymax - ymin) * (1.0 + 2.0 * pad_frac), min_merc_span / max(0.2, aspect_w_over_h))
+    span_y = max((ymax - ymin) * (1.0 + 2.0 * pad_frac), min_merc_span / eff_aspect)
 
-    if span_x / span_y < aspect_w_over_h:
-        span_x = span_y * aspect_w_over_h
+    if span_x / span_y < eff_aspect:
+        span_x = span_y * eff_aspect
     else:
-        span_y = span_x / aspect_w_over_h
+        span_y = span_x / eff_aspect
 
     return cx - 0.5 * span_x, cx + 0.5 * span_x, cy - 0.5 * span_y, cy + 0.5 * span_y
 

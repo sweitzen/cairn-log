@@ -64,7 +64,7 @@ def render_unit_contact_sheet(
                     ox = x0 + (cell_w - rgb.width) // 2
                     oy = y0 + (cs.thumb_height - rgb.height) // 2
                     sheet.paste(rgb, (ox, oy))
-            except OSError:
+            except (OSError, ValueError, TypeError, SyntaxError, Image.DecompressionBombError):
                 draw.text((x0 + 14, y0 + cs.thumb_height // 2), "[Unreadable Image]", fill=(248, 113, 113))
         else:
             draw.rectangle([(x0 + 4, y0 + 4), (x0 + cell_w - 4, y0 + cs.thumb_height - 4)], fill=(38, 26, 62))

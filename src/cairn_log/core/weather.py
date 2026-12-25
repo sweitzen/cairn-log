@@ -37,7 +37,7 @@ from cairn_log.core.telemetry_slices import (
     load_weather_slice_csv,
     write_weather_slice_csv,
 )
-from cairn_log.domain.time_windows import HOUR_MS, iter_utc_hour_bins, local_day_bounds_utc
+from cairn_log.domain.time_windows import HOUR_MS, iter_utc_hour_bins, local_day_bounds_utc, parse_local_hhmm
 
 
 @dataclass(frozen=True)
@@ -166,7 +166,7 @@ class TripWeatherReport:
 
 def calc_psychrometrics(temp_f: float, rh_pct: float) -> PsychroMetrics:
     """Compute dew point (°F), VPD (kPa), and absolute humidity (g/m³) via Magnus-Tetens."""
-    t_c = (temp_f - 32.0) * 5.0 / 9.0
+    t_c = max(-100.0, min(100.0, (temp_f - 32.0) * 5.0 / 9.0))
     rh = max(1.0, min(100.0, rh_pct))
     es_hpa = 6.112 * math.exp((17.67 * t_c) / (t_c + 243.5))
     ea_hpa = es_hpa * (rh / 100.0)
@@ -307,21 +307,21 @@ def analyze_trip_weather(
     secondary_id = dev_ids[1] if len(dev_ids) >= 2 else None
     is_dual = secondary_id is not None
 
-    rows_a = by_dev[primary_id]
+    rows_a_raw = by_dev[primary_id]
     rows_b_raw = by_dev[secondary_id] if secondary_id is not None else []
     cal = (
-        _estimate_calibration(rows_a, rows_b_raw, trip_start_ms, trip_end_ms, cfg)
+        _estimate_calibration(rows_a_raw, rows_b_raw, trip_start_ms, trip_end_ms, cfg)
         if is_dual
         else CalibrationResult(False, "single_sensor", 0, 0.0, 0.0)
     )
-
+    a_wt = -0.5 if (cal.applied and cal.source == "auto_indoor") else 0.0
+    b_wt = 0.5 if (cal.applied and cal.source == "auto_indoor") else (1.0 if cal.applied else 0.0)
+    rows_a = [
+        WeatherRow(r.device_id, r.ts_ms, round(r.temp_f + a_wt * cal.median_dt_f, 3), round(max(1.0, min(100.0, r.rh_pct + a_wt * cal.median_drh_pct)), 2))
+        for r in rows_a_raw
+    ]
     rows_b = [
-        WeatherRow(
-            r.device_id,
-            r.ts_ms,
-            round(r.temp_f + (cal.median_dt_f if cal.applied else 0.0), 3),
-            round(max(1.0, min(100.0, r.rh_pct + (cal.median_drh_pct if cal.applied else 0.0))), 2),
-        )
+        WeatherRow(r.device_id, r.ts_ms, round(r.temp_f + b_wt * cal.median_dt_f, 3), round(max(1.0, min(100.0, r.rh_pct + b_wt * cal.median_drh_pct)), 2))
         for r in rows_b_raw
     ]
 
@@ -357,13 +357,12 @@ def analyze_trip_weather(
     for n_idx in range(len(dates) - 1):
         d_eve = dates[n_idx]
         d_morn = dates[n_idx + 1]
-        morn_0_utc, _ = local_day_bounds_utc(d_morn, local_tz)
-        deep_s_ms = dt_to_utc_ms(morn_0_utc)
-        deep_e_ms = deep_s_ms + int(5.5 * HOUR_MS)
-        camp_s_ms = deep_s_ms - 5 * HOUR_MS
-        camp_e_ms = deep_s_ms + int(6.5 * HOUR_MS)
-        dawn_s_ms = deep_s_ms + int(6.5 * HOUR_MS)
-        dawn_e_ms = deep_s_ms + int(9.5 * HOUR_MS)
+        deep_s_ms = dt_to_utc_ms(parse_local_hhmm(d_morn, "00:00", local_tz))
+        deep_e_ms = dt_to_utc_ms(parse_local_hhmm(d_morn, "05:30", local_tz))
+        camp_s_ms = dt_to_utc_ms(parse_local_hhmm(d_eve, "19:00", local_tz))
+        camp_e_ms = dt_to_utc_ms(parse_local_hhmm(d_morn, "06:30", local_tz))
+        dawn_s_ms = camp_e_ms
+        dawn_e_ms = dt_to_utc_ms(parse_local_hhmm(d_morn, "09:30", local_tz))
 
         paired_deep = [
             (m, min_a[m], min_b[m])

@@ -21,10 +21,112 @@ except ImportError:  # pragma: no cover
     _PYYAML = None  # type: ignore[assignment]
 
 FRONTMATTER_RE = re.compile(r"\A---\s*\r?\n(.*?)\r?\n---\s*(?:\r?\n|\Z)", re.DOTALL)
+_DOUBLE_QUOTE_ESCAPE_MAP: dict[str, str] = {
+    '"': '"',
+    "\\": "\\",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+_DOUBLE_QUOTE_ESCAPE_RE = re.compile(r'\\(["\\nrt])')
+
+
+def _split_flow_items(body: str) -> list[str]:
+    """Split top-level comma-delimited YAML flow items while respecting quotes and nested brackets."""
+    items: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    depth = 0
+    for ch in body:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            buf.append(ch)
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+            continue
+        if not in_single and not in_double:
+            if ch in ("[", "{"):
+                depth += 1
+            elif ch in ("]", "}") and depth > 0:
+                depth -= 1
+            elif ch == "," and depth == 0:
+                items.append("".join(buf))
+                buf = []
+                continue
+        buf.append(ch)
+    if buf:
+        items.append("".join(buf))
+    return items
+
+
+def _split_mapping_colon(text: str, *, allow_inline_flow: bool = False) -> tuple[str, str] | None:
+    """Split ``text`` on its first unquoted YAML mapping ``:`` (followed by whitespace or end-of-line)."""
+    in_single = False
+    in_double = False
+    escaped = False
+    depth = 0
+    n_len = len(text)
+    for idx, ch in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            continue
+        if not in_single and not in_double:
+            if ch in ("[", "{"):
+                depth += 1
+            elif ch in ("]", "}") and depth > 0:
+                depth -= 1
+            elif ch == ":" and depth == 0:
+                if idx + 1 == n_len or text[idx + 1].isspace():
+                    return text[:idx], text[idx + 1 :]
+                if allow_inline_flow and text[idx + 1] in ('"', "'", "[", "{"):
+                    return text[:idx], text[idx + 1 :]
+    return None
+
+
+def _is_wrapped_quoted_scalar(val: str) -> bool:
+    """Return ``True`` when ``val`` is a single complete single- or double-quoted scalar token."""
+    if len(val) < 2 or val[0] not in ('"', "'") or val[-1] != val[0]:
+        return False
+    quote = val[0]
+    idx = 1
+    limit = len(val) - 1
+    while idx < limit:
+        ch = val[idx]
+        if quote == '"' and ch == "\\":
+            idx += 2
+            continue
+        if quote == "'" and ch == "'" and idx + 1 < len(val) and val[idx + 1] == "'":
+            idx += 2
+            continue
+        if ch == quote:
+            return False
+        idx += 1
+    return idx == limit
 
 
 def _parse_scalar_fallback(token: str) -> Any:
-    """Parse a single YAML scalar token using pure-Python rules."""
+    """Parse a single YAML scalar or inline flow collection token using pure-Python rules."""
     val = token.strip()
     if val in ("", "~", "null", "Null", "NULL"):
         return None
@@ -32,22 +134,39 @@ def _parse_scalar_fallback(token: str) -> Any:
         return True
     if val in ("false", "False", "FALSE"):
         return False
-    if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+    if _is_wrapped_quoted_scalar(val):
         inner = val[1:-1]
         if val.startswith('"'):
-            return inner.replace('\\"', '"').replace("\\\\", "\\").replace("\\n", "\n")
+            return _DOUBLE_QUOTE_ESCAPE_RE.sub(lambda m: _DOUBLE_QUOTE_ESCAPE_MAP[m.group(1)], inner)
         return inner.replace("''", "'")
     if val.startswith("[") and val.endswith("]"):
         body = val[1:-1].strip()
         if not body:
             return []
-        return [_parse_scalar_fallback(part) for part in body.split(",")]
-    if val.startswith("{") and val.endswith("}") and val == "{}":
-        return {}
+        return [_parse_scalar_fallback(part) for part in _split_flow_items(body) if part.strip()]
+    if val.startswith("{") and val.endswith("}"):
+        body = val[1:-1].strip()
+        if not body:
+            return {}
+        flow_map: dict[str, Any] = {}
+        for part in _split_flow_items(body):
+            if not part.strip():
+                continue
+            kv = _split_mapping_colon(part.strip(), allow_inline_flow=True)
+            if kv is None:
+                return val
+            flow_map[str(_parse_scalar_fallback(kv[0]))] = _parse_scalar_fallback(kv[1])
+        return flow_map
     if re.fullmatch(r"[+-]?\d+", val):
         return int(val)
     if re.fullmatch(r"[+-]?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?", val):
         return float(val)
+    if val.lower() in (".nan", "+.nan", "-.nan"):
+        return float("nan")
+    if val.lower() in (".inf", "+.inf"):
+        return float("inf")
+    if val.lower() == "-.inf":
+        return float("-inf")
     return val
 
 
@@ -107,24 +226,26 @@ def _parse_yaml_fallback(text: str) -> Any:
                 pos += 1
                 if not rest:
                     items.append(_parse_block(ind + 1))
-                elif ":" in rest and not rest.startswith(('"', "'")):
-                    k_part, v_part = rest.split(":", 1)
-                    k_clean = str(_parse_scalar_fallback(k_part))
-                    v_clean = v_part.strip()
-                    entry: dict[str, Any] = {}
-                    if v_clean:
-                        entry[k_clean] = _parse_scalar_fallback(v_clean)
-                    else:
-                        entry[k_clean] = _parse_block(ind + 1)
-                    while pos < len(cleaned_lines) and cleaned_lines[pos][0] > ind:
-                        sub = _parse_block(cleaned_lines[pos][0])
-                        if isinstance(sub, dict):
-                            entry.update(sub)
-                        else:
-                            break
-                    items.append(entry)
                 else:
-                    items.append(_parse_scalar_fallback(rest))
+                    kv = _split_mapping_colon(rest)
+                    if kv is not None:
+                        k_part, v_part = kv
+                        k_clean = str(_parse_scalar_fallback(k_part))
+                        v_clean = v_part.strip()
+                        entry: dict[str, Any] = {}
+                        if v_clean:
+                            entry[k_clean] = _parse_scalar_fallback(v_clean)
+                        else:
+                            entry[k_clean] = _parse_block(ind + 1)
+                        while pos < len(cleaned_lines) and cleaned_lines[pos][0] > ind:
+                            sub = _parse_block(cleaned_lines[pos][0])
+                            if isinstance(sub, dict):
+                                entry.update(sub)
+                            else:
+                                break
+                        items.append(entry)
+                    else:
+                        items.append(_parse_scalar_fallback(rest))
             return items
 
         mapping: dict[str, Any] = {}
@@ -132,10 +253,11 @@ def _parse_yaml_fallback(text: str) -> Any:
             ind, txt = cleaned_lines[pos]
             if ind < first_indent or txt.startswith("- ") or txt == "-":
                 break
-            if ":" not in txt:
+            kv = _split_mapping_colon(txt)
+            if kv is None:
                 pos += 1
                 continue
-            k_raw, v_raw = txt.split(":", 1)
+            k_raw, v_raw = kv
             key = str(_parse_scalar_fallback(k_raw))
             val_str = v_raw.strip()
             pos += 1
@@ -184,10 +306,22 @@ def _dump_yaml_fallback(data: Any, indent: int = 0) -> list[str]:
         if (
             not text
             or text != text.strip()
-            or any(ch in text for ch in (":", "#", "{", "}", "[", "]", ",", "&", "*", "?", "|", ">", "'", '"', "%", "@", "`", "\n"))
-            or text.lower() in ("null", "true", "false", "~")
+            or any(
+                ch in text
+                for ch in (
+                    ":", "#", "{", "}", "[", "]", ",", "&", "*", "?", "|", ">",
+                    "'", '"', "%", "@", "`", "\\", "\n", "\r", "\t",
+                )
+            )
+            or text.lower() in ("null", "true", "false", "~", ".nan", "+.nan", "-.nan", ".inf", "+.inf", "-.inf")
         ):
-            escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+            escaped = (
+                text.replace("\\", "\\\\")
+                .replace('"', '\\"')
+                .replace("\n", "\\n")
+                .replace("\r", "\\r")
+                .replace("\t", "\\t")
+            )
             return f'"{escaped}"'
         return text
 

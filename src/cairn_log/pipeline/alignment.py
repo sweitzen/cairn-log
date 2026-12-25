@@ -39,15 +39,27 @@ def _estimate_best_clock_offset_sec(
     """Grid-search camera clock offsets in ``[-600, +600]`` seconds minimizing median spatial error."""
     if not geotagged_items:
         return 0, 0.0
+
+    def _median_err_ft(offset_s: int) -> float:
+        """Compute median photo-to-GPX spatial error (ft) at ``offset_s`` seconds."""
+        return statistics.median(
+            haversine_ft(
+                float(it["exif_lat"]),
+                float(it["exif_lon"]),
+                pos["gpx_lat"],
+                pos["gpx_lon"],
+            )
+            for it in geotagged_items
+            for pos in (interpolate_gpx(gpx, float(it["ts"]) + offset_s),)
+        )
+
     best_offset = 0
-    best_med = float("inf")
+    best_med = _median_err_ft(0)
     for cand in range(-600, 601, 15):
-        errs: list[float] = []
-        for it in geotagged_items:
-            pos = interpolate_gpx(gpx, float(it["ts"]) + cand)
-            errs.append(haversine_ft(float(it["exif_lat"]), float(it["exif_lon"]), pos["gpx_lat"], pos["gpx_lon"]))
-        med = statistics.median(errs)
-        if med < best_med:
+        if cand == 0:
+            continue
+        med = _median_err_ft(cand)
+        if med + 1e-6 < best_med or (abs(med - best_med) <= 1e-6 and abs(cand) < abs(best_offset)):
             best_med = med
             best_offset = cand
     return best_offset, best_med
