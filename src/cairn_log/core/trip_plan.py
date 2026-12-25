@@ -13,9 +13,12 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 from cairn_log.config import CairnConfig
+from cairn_log.core.bearings import resolve_item_bearings
+from cairn_log.core.day_selectors import select_date_strings, select_target_days
+from cairn_log.core.descriptions import StoryUnitDescription
 from cairn_log.core.gpx_io import (
     interpolate_gpx,
     load_gpx_dir_resolved,
@@ -497,83 +500,105 @@ def sync_day_plan_with_output(
     return updated, True, changed
 
 
-def _resolve_active_selectors(
-    day_args: Sequence[str] | None,
-    run_all: bool,
+
+def prepare_unit_for_mapping(
+    unit: dict[str, Any],
+    date_str: str,
+    desc: StoryUnitDescription | None,
     cfg: CairnConfig,
-) -> list[str] | None:
-    """Resolve CLI ``--day`` / ``--all`` and ``cfg.trip.default_days`` into active selector tokens (or ``None`` for all)."""
-    clean_args = [str(s).strip() for s in (day_args or ()) if str(s).strip()]
-    if clean_args and run_all:
-        raise ValueError("Cannot combine --day with --all.")
-    if clean_args:
-        return clean_args
-    if run_all or not cfg.trip.default_days:
-        return None
-    return [str(s).strip() for s in cfg.trip.default_days if str(s).strip()]
+) -> dict[str, Any]:
+    """Align unit items with culled ``output/<date>/<unit>/`` files, indices, and 3-tier bearings."""
+    unit_id = unit["unit_id"]
+    items = list(unit.get("items") or [])
+
+    exported_dir = cfg.paths.output_dir / date_str / unit_id
+    if exported_dir.is_dir():
+        kept_names = {
+            p.name.lower()
+            for p in exported_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in cfg.media.all_media_exts
+        }
+        if kept_names:
+            filtered = [it for it in items if it["filename"].lower() in kept_names]
+            if filtered:
+                items = filtered
+
+    media_lookup = desc.media_by_filename if desc else {}
+    prepared_items: list[dict[str, Any]] = []
+
+    for pos, it in enumerate(items, start=1):
+        entry = media_lookup.get(it["filename"].lower())
+        display_idx = entry.index if (entry and entry.index is not None) else pos
+        caption = entry.description if entry else None
+
+        lat, lon, coord_src = effective_coords(it)
+        is_excluded_pin = bool(it.get("is_gps_status")) and not cfg.maps.include_gps_status_pins
+        bearings = (
+            []
+            if is_excluded_pin
+            else resolve_item_bearings(it, caption, parse_captions=cfg.maps.parse_caption_directions)
+        )
+        prepared_items.append({
+            **it,
+            "display_idx": display_idx,
+            "caption": caption,
+            "pin_lat": lat,
+            "pin_lon": lon,
+            "pin_coord_src": coord_src,
+            "exclude_pin": is_excluded_pin,
+            "bearings": bearings,
+        })
+
+    if not prepared_items:
+        mile_s = float(unit.get("mile_start", 0.0))
+        mile_e = float(unit.get("mile_end", mile_s))
+        mile_span = max(0.0, mile_e - mile_s)
+        return {
+            **unit,
+            "title": desc.title if (desc and desc.title) else None,
+            "prepared_items": [],
+            "plottable_items": [],
+            "kept_count": 0,
+            "mile_start": mile_s,
+            "mile_end": mile_e,
+            "mile_span": mile_span,
+            "is_stationary": (mile_span < 0.02) or (unit.get("phase_str") in {"PRE", "POST"}),
+        }
+
+    first, last = prepared_items[0], prepared_items[-1]
+    mile_start = float(first.get("cum_mi", 0.0))
+    mile_end = float(last.get("cum_mi", 0.0))
+    mile_span = max(0.0, mile_end - mile_start)
+    is_stationary = (mile_span < 0.02) or (unit.get("phase_str") in {"PRE", "POST"})
+
+    return {
+        **unit,
+        "title": desc.title if (desc and desc.title) else None,
+        "prepared_items": prepared_items,
+        "plottable_items": [
+            it for it in prepared_items
+            if (not it["exclude_pin"]) and it["pin_lat"] is not None and it["pin_lon"] is not None
+        ],
+        "kept_count": len(prepared_items),
+        "ts_start": first["ts"],
+        "ts_end": last["ts"],
+        "time_start": first["time_local"],
+        "time_end": last["time_local"],
+        "duration_str": format_duration(last["ts"] - first["ts"]),
+        "mile_start": mile_start,
+        "mile_end": mile_end,
+        "mile_span": mile_span,
+        "is_stationary": is_stationary,
+    }
 
 
-def _match_day_token(
-    raw_sel: str,
-    by_date: dict[str, Any],
-    by_num: dict[str, Any],
-    avail_label: str,
-) -> Any:
-    """Match a selector token (``'2026-08-10'``, ``'Day02'``, or ``'2'``) against ``by_date`` and ``by_num``."""
-    s = raw_sel.strip()
-    num_key = s.lower().removeprefix("day").lstrip("0") or "0"
-    hit = by_date.get(s) if s in by_date else by_num.get(num_key)
-    if hit is None:
-        raise ValueError(f"Unknown day selector '{raw_sel}'. Available days: {avail_label}")
-    return hit
-
-
-def select_date_strings(
-    all_dates: list[str],
-    day_args: Sequence[str] | None,
-    run_all: bool,
-    cfg: CairnConfig,
-) -> list[str]:
-    """Resolve ``--day`` / ``--all`` / ``trip.default_days`` selectors against sorted ``all_dates``."""
-    selectors = _resolve_active_selectors(day_args, run_all, cfg)
-    if not selectors:
-        return list(all_dates)
-
-    by_date = {d: d for d in all_dates}
-    by_num = {str(idx): d for idx, d in enumerate(all_dates, start=1)}
-    avail_lbl = ", ".join(f"{i} ({d})" for i, d in enumerate(all_dates, start=1))
-
-    selected: list[str] = []
-    seen: set[str] = set()
-    for raw_sel in selectors:
-        matched = _match_day_token(raw_sel, by_date, by_num, avail_lbl)
-        if matched not in seen:
-            selected.append(matched)
-            seen.add(matched)
-    return selected
-
-
-def select_target_days(
-    day_plans: list[dict[str, Any]],
-    day_args: Sequence[str] | None,
-    run_all: bool,
-    cfg: CairnConfig,
-) -> list[dict[str, Any]]:
-    """Filter ``day_plans`` by ``--day`` / ``--all`` / ``trip.default_days`` (defaulting to all days)."""
-    selectors = _resolve_active_selectors(day_args, run_all, cfg)
-    if not selectors:
-        return list(day_plans)
-
-    by_date = {str(dp["date_str"]): dp for dp in day_plans}
-    by_num = {str(dp["day_num"]): dp for dp in day_plans}
-    avail_lbl = ", ".join(f"{d['day_num']} ({d['date_str']})" for d in day_plans)
-
-    selected: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for raw_sel in selectors:
-        dp = _match_day_token(raw_sel, by_date, by_num, avail_lbl)
-        d_key = str(dp["date_str"])
-        if d_key not in seen:
-            selected.append(dp)
-            seen.add(d_key)
-    return selected
+__all__ = [
+    "LocalizedMediaScan",
+    "build_trip_plan",
+    "effective_coords",
+    "prepare_unit_for_mapping",
+    "scan_localized_media",
+    "select_date_strings",
+    "select_target_days",
+    "sync_day_plan_with_output",
+]

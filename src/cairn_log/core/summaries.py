@@ -19,6 +19,7 @@ from cairn_log.domain.constants import (
     DEFAULT_IPTC_MAX_BYTES,
 )
 from cairn_log.domain.yaml_io import (
+    coerce_yaml_int,
     parse_frontmatter_tags,
     split_frontmatter,
     split_markdown_sections,
@@ -94,7 +95,7 @@ def parse_trip_summary_file(path: Path | None) -> TripSummary | None:
     fm, body = split_frontmatter(path.read_text(encoding="utf-8-sig"))
     secs = _stripped_sections(body)
     tags = parse_frontmatter_tags(fm)
-    days_val = int(fm["days"]) if fm.get("days") is not None else None
+    days_val = coerce_yaml_int(fm["days"], f"{path.name} days") if fm.get("days") is not None else None
     return TripSummary(
         path=path,
         trip=str(fm["trip"]).strip() if fm.get("trip") else None,
@@ -200,9 +201,7 @@ def validate_unbundled_summary_entry(rel_posix: str, markdown_text: str) -> None
     secs = _stripped_sections(body)
     if fname.lower() == "trip_summary.md":
         if fm.get("days") is not None:
-            if isinstance(fm["days"], bool):
-                raise ValueError("Invalid boolean 'days' in trip_summary.md frontmatter.")
-            int(fm["days"])
+            coerce_yaml_int(fm["days"], "trip_summary.md days")
         if not fm and not (secs.get("intro") or secs.get("outro") or secs.get("_preamble")):
             raise ValueError("Bundled trip_summary.md is empty.")
         return

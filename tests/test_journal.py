@@ -19,35 +19,30 @@ Verifies:
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import json
+import json, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
-import tempfile
-import unittest
-
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import openpyxl
 from PIL import Image
 
-from tests.helpers import (
-    REPO_ROOT,
-    ensure_gpxpy_available,
-    make_geotagged_jpg,
-    run_cli_quiet,
-    write_synthetic_gpx,
-)
+from tests.helpers import REPO_ROOT, ensure_gpxpy_available, make_geotagged_jpg, run_cli_quiet, write_synthetic_gpx
 
 from cairn_log.config import load_config
 from cairn_log.core.bearings import extract_camera_bearing_deg, parse_caption_bearings
 from cairn_log.core.biometrics import BiometricsStoreInfo, HourlyBiometricsRow, TripBiometricsReport
-from cairn_log.core.gpx_io import load_gpx_file
-from cairn_log.core.telemetry_db import BioStepRow, TelemetryDB, WeatherRow, dt_to_utc_ms
+from cairn_log.core.gpx_io import estimate_best_clock_offset_sec, evaluate_photo_gpx_alignment, load_gpx_file
+from cairn_log.core.journal_model import compile_journal_trip_data
+from cairn_log.core.telemetry_db import TelemetryDB
+from cairn_log.domain.telemetry_models import BioStepRow, WeatherRow, dt_to_utc_ms
 from cairn_log.core.weather import CalibrationResult, DayWeatherSummary, TripWeatherReport
 from cairn_log.renderers.charts import render_biometrics_chart
 from cairn_log.renderers.contact_sheets import render_unit_contact_sheet
 from cairn_log.renderers.excel_workbook import build_trip_excel_workbook
 from cairn_log.renderers.map_decorations import draw_elevation_panel
-from cairn_log.renderers.markdown_reports import format_weather_log_markdown
+from cairn_log.renderers.journal_bundle import write_journal_bundle
+from cairn_log.renderers.markdown_reports import format_alignment_report_markdown, format_weather_log_markdown
 
 ensure_gpxpy_available()
 
@@ -479,17 +474,7 @@ class TestJournalAndBearings(unittest.TestCase):
         fig, ax = plt.subplots()
         try:
             cfg0 = load_config(REPO_ROOT / "config.yml", require_trip=False)
-            sparse_gpx = {
-                "is_breadcrumb": False,
-                "gpx_source_tag": "garmin_watch",
-                "total_mi": 2.0,
-                "total_gain_ft": 600.0,
-                "total_loss_ft": 0.0,
-                "points": [
-                    {"cum_mi": 0.0, "smooth_ele_ft": 5000.0},
-                    {"cum_mi": 2.0, "smooth_ele_ft": 5600.0},
-                ],
-            }
+            sparse_gpx = {"is_breadcrumb": False, "gpx_source_tag": "garmin_watch", "total_mi": 2.0, "total_gain_ft": 600.0, "total_loss_ft": 0.0, "points": [{"cum_mi": 0.0, "smooth_ele_ft": 5000.0}, {"cum_mi": 2.0, "smooth_ele_ft": 5600.0}]}
             draw_elevation_panel(
                 ax,
                 sparse_gpx,
@@ -511,26 +496,11 @@ class TestJournalAndBearings(unittest.TestCase):
             root = Path(tmp)
             # F-24b: Configured CGM target band + plt.close on savefig failure
             bio_rep = TripBiometricsReport(
-                trip_slug="t",
-                tz_label="UTC",
-                store=BiometricsStoreInfo("sqlite", ("libreview_cgm",), ("glucose_mg_dl",)),
-                total_trip_steps=1000,
-                total_trail_steps=800,
-                total_camp_steps=200,
-                has_hr=False,
-                has_sleep=False,
-                has_cgm=True,
-                has_garmin_activities=False,
-                days=[],
-                grade_bands=[],
-                hourly_rows=[
-                    HourlyBiometricsRow(
-                        "2026-08-10", 0, datetime(2026, 8, 10, 8, 0, tzinfo=timezone.utc), "trail", 500, 10.0,
-                        glucose_avg_mg_dl=112.0, glucose_min_mg_dl=98.0, glucose_max_mg_dl=128.0,
-                    )
-                ],
-                glucose_low_mg_dl=65.0,
-                glucose_high_mg_dl=155.0,
+                trip_slug="t", tz_label="UTC", store=BiometricsStoreInfo("sqlite", ("libreview_cgm",), ("glucose_mg_dl",)),
+                total_trip_steps=1000, total_trail_steps=800, total_camp_steps=200,
+                has_hr=False, has_sleep=False, has_cgm=True, has_garmin_activities=False, days=[], grade_bands=[],
+                hourly_rows=[HourlyBiometricsRow("2026-08-10", 0, datetime(2026, 8, 10, 8, 0, tzinfo=timezone.utc), "trail", 500, 10.0, glucose_avg_mg_dl=112.0, glucose_min_mg_dl=98.0, glucose_max_mg_dl=128.0)],
+                glucose_low_mg_dl=65.0, glucose_high_mg_dl=155.0,
             )
             plt.close("all")
             with patch("matplotlib.figure.Figure.savefig", side_effect=OSError("disk full")):
@@ -593,16 +563,10 @@ class TestJournalAndBearings(unittest.TestCase):
 
             # F-24e: Markdown table pipe escaping
             wx_pipe = TripWeatherReport(
-                trip_slug="t",
-                tz_label="UTC",
-                sources=[],
-                is_dual_sensor=False,
-                primary_id="a",
-                secondary_id=None,
+                trip_slug="t", tz_label="UTC", sources=[], is_dual_sensor=False, primary_id="a", secondary_id=None,
                 calibration=CalibrationResult(False, "single", 0, 0.0, 0.0),
                 days=[DayWeatherSummary(1, "2026-08-10", "Rim | Creek", 10, 50.0, 70.0, 60.0, 20.0, 40.0, 1.2, 45.0, 72.0, 8.0)],
-                nights=[],
-                hourly_rows=[],
+                nights=[], hourly_rows=[],
             )
             md_out = format_weather_log_markdown(wx_pipe)
             self.assertIn("Rim \\| Creek", md_out)
@@ -620,6 +584,97 @@ class TestJournalAndBearings(unittest.TestCase):
         self.assertNotIn(">#' + escapeHtml(t)", app_src)
         self.assertIn("codeSpans.push(", app_src)
         self.assertIn("state.showGpsStatus = true;", app_src)
+
+    def test_annotated_gpx_timestamps_dst_journal_immutability_and_alignment_escaping(self) -> None:
+        """Verify timestamped annotated GPX (--gpx-only without matplotlib), DST journal labels, and alignment escaping."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copy2(REPO_ROOT / "config.yml", root / "config.yml")
+            tdir = root / "trips" / "2026-10-31_dst-journal"
+            (tdir / "gpx").mkdir(parents=True)
+            pdir = root / "photos"
+            pdir.mkdir()
+            (tdir / "trip.yml").write_text(
+                'trip:\n  timezone: "America/Denver"\njournal:\n  media_mode: "link-local"\n',
+                encoding="utf-8",
+            )
+            (tdir / "sources.yml").write_text(f'directories:\n  - "{pdir.as_posix()}"\n', encoding="utf-8")
+
+            write_synthetic_gpx(
+                tdir / "gpx" / "onx-20261031-day1.gpx",
+                datetime(2026, 10, 31, 16, 0, tzinfo=timezone.utc),
+                [(36.100, -112.100, 2000.0), (36.110, -112.110, 2050.0), (36.120, -112.120, 2100.0)],
+            )
+            write_synthetic_gpx(
+                tdir / "gpx" / "onx-20261102-day2.gpx",
+                datetime(2026, 11, 2, 17, 0, tzinfo=timezone.utc),
+                [(36.120, -112.120, 2100.0), (36.130, -112.130, 2150.0)],
+            )
+            make_geotagged_jpg(pdir / "D1_A.jpg", "2026:10:31 10:02:00", 36.101, -112.101, tz_offset="-06:00")
+            make_geotagged_jpg(pdir / "D1_B.jpg", "2026:10:31 10:25:00", 36.118, -112.118, tz_offset="-06:00")
+            make_geotagged_jpg(pdir / "D2_A.jpg", "2026:11:02 10:05:00", 36.125, -112.125, tz_offset="-07:00")
+
+            py_path = os.pathsep.join((str(REPO_ROOT / "src"), str(REPO_ROOT)))
+            env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=py_path)
+            gpx_only_cmd = "\n".join([
+                "import sys",
+                "sys.modules['matplotlib'] = None",
+                "sys.modules['matplotlib.pyplot'] = None",
+                "from tests.helpers import ensure_gpxpy_available; ensure_gpxpy_available()",
+                "from unittest.mock import patch",
+                "from cairn_log.cli import main",
+                "with patch('xml.etree.ElementTree.register_namespace') as m_ns:",
+                f"    rc = main(['maps', '--gpx-only', '--config', {str(root / 'config.yml')!r}, '--trip', '2026-10-31_dst-journal'])",
+                "    assert rc == 0 and m_ns.call_count == 0",
+                "    print('GPX_ONLY_OK')",
+            ])
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c", gpx_only_cmd],
+                cwd=root, env=env, capture_output=True, text=True, timeout=15, check=True,
+            )
+            self.assertEqual(proc.stdout.strip().splitlines()[-1], "GPX_ONLY_OK")
+
+            cfg = load_config(root / "config.yml", trip="2026-10-31_dst-journal", require_trip=True)
+            ann_gpx = tdir / "output" / "2026-10-31" / "_maps" / "Day01_annotated.gpx"
+            self.assertIn("<onx:color>", ann_gpx.read_text(encoding="utf-8"))
+            reloaded_ann = load_gpx_file(ann_gpx, cfg)
+            self.assertIsNotNone(reloaded_ann)
+            assert reloaded_ann is not None
+            self.assertGreaterEqual(len(reloaded_ann["points"]), 2)
+
+            payload, jobs = compile_journal_trip_data(cfg)
+            self.assertEqual((payload["tz_label"], payload["days"][0]["tz_label"], payload["days"][1]["tz_label"]), ("MDT/MST", "MDT", "MST"))
+            self.assertTrue(payload["days"][0]["active_window"].endswith("MDT"))
+            self.assertTrue(payload["days"][1]["active_window"].endswith("MST"))
+            self.assertTrue(payload["days"][1]["units"][0]["time"].endswith("MST"))
+
+            orig_full = payload["days"][0]["units"][0]["media"][0]["full"]
+            with patch("cairn_log.renderers.journal_bundle.ensure_heif_registered") as m_heif:
+                write_journal_bundle(payload, jobs, tdir / "output" / "_journal", cfg)
+                self.assertGreaterEqual(m_heif.call_count, 1)
+            self.assertEqual(payload["days"][0]["units"][0]["media"][0]["full"], orig_full)
+            app_js_src = (REPO_ROOT / "src" / "cairn_log" / "assets" / "journal" / "app.js").read_text(encoding="utf-8")
+            self.assertNotIn("server.arcgisonline.com", app_js_src)
+            self.assertIn("u._day.tz_label", app_js_src)
+
+            gpx_d1 = load_gpx_file(tdir / "gpx" / "onx-20261031-day1.gpx", cfg)
+            assert gpx_d1 is not None
+            mid_pt = gpx_d1["points"][1]
+            skewed_item = {
+                "filename": "IMG|PIPE.jpg", "exif_lat": mid_pt["lat"], "exif_lon": mid_pt["lon"],
+                "ts": float(mid_pt["ts"]) - 120.0,
+                "time_local": datetime(2026, 10, 31, 10, 13, tzinfo=ZoneInfo("America/Denver")),
+            }
+            best_off, best_med = estimate_best_clock_offset_sec([skewed_item], gpx_d1)
+            self.assertEqual(best_off, 120)
+            self.assertLess(best_med, 5.0)
+            rows, outs = evaluate_photo_gpx_alignment(
+                ["2026-10-31"], {"2026-10-31": {**gpx_d1, "filename": "track|pipe.gpx"}},
+                {"2026-10-31": [skewed_item]}, outlier_ft=50.0,
+            )
+            md_align = format_alignment_report_markdown("slug|x", rows, outs, {}, outlier_ft=50.0)
+            self.assertIn(r"track\|pipe.gpx", md_align)
+            self.assertIn(r"IMG\|PIPE.jpg", md_align)
 
 
 if __name__ == "__main__":

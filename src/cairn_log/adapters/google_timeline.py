@@ -391,11 +391,104 @@ def load_google_timeline(
     )
 
 
+def _extract_time_and_offset_min(
+    raw_time: Any,
+    raw_offset_min: Any = None,
+) -> tuple[datetime, int] | None:
+    """Parse ``raw_time`` into ``(dt_utc, offset_minutes)`` from explicit metadata or non-``Z`` ISO-8601 suffixes."""
+    dt_utc = parse_iso_utc(raw_time)
+    if dt_utc is None:
+        return None
+    off_f = _opt_finite_float(raw_offset_min)
+    if off_f is not None and -840.0 <= off_f <= 840.0:
+        return dt_utc, int(round(off_f))
+    if isinstance(raw_time, str):
+        text = raw_time.strip()
+        is_epoch_str = text.isdigit() or (text.startswith(("+", "-")) and text[1:].isdigit())
+        if text and not text.endswith(("Z", "z")) and not is_epoch_str:
+            try:
+                parsed = datetime.fromisoformat(text)
+            except ValueError:
+                return None
+            if parsed.tzinfo is not None:
+                utcoff = parsed.utcoffset()
+                if utcoff is not None:
+                    off_min = int(round(utcoff.total_seconds() / 60.0))
+                    if -840 <= off_min <= 840:
+                        return dt_utc, off_min
+    return None
+
+
+def extract_timeline_offset_points(path: Path) -> list[tuple[datetime, int]]:
+    """Extract sorted ``(dt_utc, utc_offset_minutes)`` samples across Android, iOS, and Takeout Timeline JSONs."""
+    if not path.is_file():
+        return []
+    try:
+        with path.open("r", encoding="utf-8-sig") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError):
+        return []
+
+    points: list[tuple[datetime, int]] = []
+    segments: list[Any] | None = None
+    if isinstance(payload, dict) and isinstance(payload.get("semanticSegments"), list):
+        segments = payload["semanticSegments"]
+    elif isinstance(payload, list):
+        segments = payload
+
+    if segments is not None:
+        for seg in segments:
+            if not isinstance(seg, dict):
+                continue
+            p_start = _extract_time_and_offset_min(seg.get("startTime"), seg.get("startTimeTimezoneUtcOffsetMinutes"))
+            p_end = _extract_time_and_offset_min(seg.get("endTime"), seg.get("endTimeTimezoneUtcOffsetMinutes"))
+            if p_start is not None:
+                points.append(p_start)
+            if p_end is not None:
+                points.append(p_end)
+            if p_start is None and p_end is None and isinstance(seg.get("timelinePath"), list):
+                for entry in seg["timelinePath"]:
+                    if isinstance(entry, dict):
+                        p_tp = _extract_time_and_offset_min(entry.get("time"))
+                        if p_tp is not None:
+                            points.append(p_tp)
+
+    if isinstance(payload, dict) and isinstance(payload.get("timelineObjects"), list):
+        for obj in payload["timelineObjects"]:
+            if not isinstance(obj, dict):
+                continue
+            for block_key in ("placeVisit", "activitySegment"):
+                blk = obj.get(block_key)
+                if not isinstance(blk, dict):
+                    continue
+                dur = blk.get("duration")
+                blk_off = blk.get("utcOffsetMinutes")
+                if blk_off is None and isinstance(blk.get("location"), dict):
+                    blk_off = blk["location"].get("utcOffsetMinutes")
+                if isinstance(dur, dict):
+                    for ts_key in ("startTimestamp", "endTimestamp"):
+                        pair = _extract_time_and_offset_min(dur.get(ts_key), blk_off)
+                        if pair is not None:
+                            points.append(pair)
+
+    if not points and isinstance(payload, dict) and isinstance(payload.get("rawSignals"), list):
+        for sig in payload["rawSignals"]:
+            pos = (sig.get("position") if isinstance(sig, dict) else None) or {}
+            if isinstance(pos, dict):
+                pair = _extract_time_and_offset_min(pos.get("timestamp"), pos.get("utcOffsetMinutes"))
+                if pair is not None:
+                    points.append(pair)
+
+    points.sort(key=lambda item: item[0])
+    return points
+
+
 __all__ = [
     "TimelineActivity",
     "TimelineDayData",
     "TimelineLoadResult",
     "TimelinePoint",
     "TimelineVisit",
+    "extract_timeline_offset_points",
     "load_google_timeline",
 ]

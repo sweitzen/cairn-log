@@ -18,7 +18,7 @@ from cairn_log.config import CairnConfig, save_resolved_config
 from cairn_log.core.biometrics import analyze_trip_biometrics
 from cairn_log.core.energy import analyze_trip_energy
 from cairn_log.core.gpx_io import load_gpx_dir_resolved, load_optional_waypoints
-from cairn_log.core.trip_plan import select_date_strings
+from cairn_log.core.day_selectors import select_date_strings
 from cairn_log.core.weather import analyze_trip_weather
 from cairn_log.renderers.excel_workbook import build_trip_excel_workbook
 from cairn_log.services.google_drive import upload_workbook_to_google_sheet
@@ -26,6 +26,8 @@ from cairn_log.services.google_drive import upload_workbook_to_google_sheet
 
 def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
     """Register CLI flags for ``cairn excel``."""
+    parser.add_argument("--day", nargs="+", default=None, help="Include only specific day number(s) or YYYY-MM-DD date(s).")
+    parser.add_argument("--all", action="store_true", help="Include all discovered GPX dates (overriding trip.default_days).")
     parser.add_argument("--gpx-dir", type=Path, default=None, help="Override GPX directory.")
     parser.add_argument("--out", type=Path, default=None, help="Output .xlsx workbook file path.")
     parser.add_argument("--waypoints", type=Path, default=None, help="Optional waypoints CSV file path.")
@@ -77,12 +79,15 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     out_xlsx = Path(args.out).resolve() if args.out else default_xlsx
 
     if not args.upload_only:
+        if args.day and args.all:
+            select_date_strings([], args.day, True, active_cfg)
         tracks = load_gpx_dir_resolved(active_cfg.paths.gpx_dir, active_cfg)
         if not tracks:
             raise FileNotFoundError(f"No GPX files found in {active_cfg.paths.gpx_dir}")
-        if active_cfg.trip.default_days:
-            keep_dates = set(select_date_strings(sorted({str(t["date_local"]) for t in tracks}), None, False, active_cfg))
-            tracks = [t for t in tracks if str(t["date_local"]) in keep_dates]
+        keep_dates = set(
+            select_date_strings(sorted({str(t["date_local"]) for t in tracks}), args.day, bool(args.all), active_cfg)
+        )
+        tracks = [t for t in tracks if str(t["date_local"]) in keep_dates]
 
         wp_path = Path(args.waypoints).resolve() if args.waypoints else active_cfg.paths.waypoints_csv
         waypoints = (

@@ -26,10 +26,10 @@ from cairn_log.core.summaries import (
     load_day_summaries_map,
     parse_trip_summary_file,
 )
+from cairn_log.core.day_selectors import select_target_days
 from cairn_log.core.trip_plan import (
     build_trip_plan,
     effective_coords,
-    select_target_days,
     sync_day_plan_with_output,
 )
 from cairn_log.core.weather import analyze_trip_weather
@@ -83,7 +83,7 @@ def compile_journal_trip_data(
     if not targets:
         raise ValueError("No trip days matched selection for journal build.")
 
-    tz_lbl = cfg.trip.tz_label_for(str(targets[0]["date_str"]))
+    seen_day_tzs: list[str] = []
     desc_by_unit = load_descriptions_map(cfg.paths.descriptions_dir)
     day_sum_by_num = load_day_summaries_map(cfg.paths.descriptions_dir)
 
@@ -123,6 +123,9 @@ def compile_journal_trip_data(
         day_num = dp["day_num"]
         day_id = f"Day{day_num:02d}"
         date_str = dp["date_str"]
+        day_tz_lbl = cfg.trip.tz_label_for(str(date_str))
+        if day_tz_lbl not in seen_day_tzs:
+            seen_day_tzs.append(day_tz_lbl)
         gpx = dp["gpx"]
         ds_obj = day_sum_by_num.get(day_num)
 
@@ -289,7 +292,7 @@ def compile_journal_trip_data(
                 "time": (
                     u_desc.time
                     if (u_desc and u_desc.time)
-                    else f"{u['time_start']:%H:%M}–{u['time_end']:%H:%M} {tz_lbl}"
+                    else f"{u['time_start']:%H:%M}–{u['time_end']:%H:%M} {day_tz_lbl}"
                 ),
                 "story": u_desc.story if u_desc else "",
                 "tags": u_tags,
@@ -318,13 +321,14 @@ def compile_journal_trip_data(
             "day_num": day_num,
             "day_id": day_id,
             "date": date_str,
+            "tz_label": day_tz_lbl,
             "title": (ds_obj.title if (ds_obj and ds_obj.title) else None) or gpx["route_title"],
             "route_title": gpx["route_title"],
             "distance_mi": round(float(gpx["total_mi"]), 2),
             "gain_ft": round(float(gpx["total_gain_ft"]), 0),
             "loss_ft": round(float(gpx["total_loss_ft"]), 0),
             "ele_range_label": f"{gpx['start_ele_ft']:,.0f} → {gpx['end_ele_ft']:,.0f} ft",
-            "active_window": f"{gpx['start_local']:%H:%M}–{gpx['end_local']:%H:%M} {tz_lbl}",
+            "active_window": f"{gpx['start_local']:%H:%M}–{gpx['end_local']:%H:%M} {day_tz_lbl}",
             "summary": ds_obj.summary if ds_obj else "",
             "day_notes": day_notes_out,
             "weather_summary": wx_str,
@@ -351,6 +355,7 @@ def compile_journal_trip_data(
         else [36.06, -112.14]
     )
     all_tags = [{"tag": tg, "count": cnt} for tg, cnt in tag_counter.most_common()]
+    tz_lbl = "/".join(seen_day_tzs) if seen_day_tzs else cfg.trip.tz_label
 
     payload = {
         "trip_slug": cfg.trip_slug or "trip",

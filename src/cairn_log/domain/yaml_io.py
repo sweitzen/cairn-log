@@ -9,6 +9,7 @@ Markdown ``---`` YAML frontmatter splitting with a pure-Python fallback when
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 import re
 from typing import Any
@@ -415,3 +416,56 @@ def parse_frontmatter_tags(frontmatter: dict[str, Any], key: str = "tags") -> li
     if isinstance(raw_tags, str) and raw_tags.strip():
         return [tok.strip() for tok in raw_tags.split(",") if tok.strip()]
     return []
+
+
+def coerce_yaml_bool(val: Any, label: str, *, default: bool | None = None) -> bool:
+    """Strictly validate and coerce YAML boolean, 0/1 integer, or boolean string tokens."""
+    if val is None and default is not None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        if val in (0, 1):
+            return bool(val)
+        raise ValueError(f"Expected a boolean for '{label}', got {val!r}.")
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "yes", "on", "1"):
+            return True
+        if low in ("false", "no", "off", "0"):
+            return False
+        raise ValueError(f"Expected a boolean for '{label}', got {val!r}.")
+    raise ValueError(f"Expected a boolean for '{label}', got {type(val).__name__}.")
+
+
+def coerce_yaml_int(val: Any, label: str) -> int:
+    """Strictly validate and coerce ``val`` into an integer, rejecting booleans and non-integers."""
+    if isinstance(val, bool):
+        raise ValueError(f"Expected an integer for '{label}', got bool.")
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer():
+            raise ValueError(f"Expected an integer for '{label}', got {val!r}.")
+        return int(val)
+    if isinstance(val, str):
+        cleaned = val.strip()
+        if re.fullmatch(r"[+-]?\d+", cleaned):
+            return int(cleaned)
+        raise ValueError(f"Expected an integer for '{label}', got {val!r}.")
+    raise ValueError(f"Expected an integer for '{label}', got {type(val).__name__}.")
+
+
+def coerce_yaml_finite_float(val: Any, label: str) -> float:
+    """Strictly validate and coerce ``val`` into a finite floating-point number."""
+    if isinstance(val, bool):
+        raise ValueError(f"Expected a number for '{label}', got bool.")
+    if not isinstance(val, (int, float, str)):
+        raise ValueError(f"Expected a finite number for '{label}', got {type(val).__name__}.")
+    try:
+        fval = float(val)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"Expected a finite number for '{label}', got {val!r}.") from exc
+    if not math.isfinite(fval):
+        raise ValueError(f"Expected a finite number for '{label}', got {val!r}.")
+    return fval

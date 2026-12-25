@@ -16,20 +16,12 @@ from pathlib import Path
 import re
 from typing import Any
 
-from openpyxl import Workbook
-from openpyxl.styles import Alignment, Font, PatternFill
-from openpyxl.utils import get_column_letter
-
 from cairn_log.config import CairnConfig
 from cairn_log.core.biometrics import TripBiometricsReport
 from cairn_log.core.energy import TripEnergyReport
 from cairn_log.core.gpx_io import format_gpx_provenance
 from cairn_log.core.weather import TripWeatherReport
 from cairn_log.domain.geo import format_hhmmss
-
-HEADER_FILL = PatternFill(start_color="1F3347", end_color="1F3347", fill_type="solid")
-HEADER_FONT = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
-BODY_FONT = Font(name="Calibri", size=10)
 INVALID_SHEET_CHARS_RE = re.compile(r"[:\\/?*\[\]]+")
 FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@")
 
@@ -62,11 +54,17 @@ def make_sheet_name(prefix: str, raw_title: str, used: set[str] | None = None) -
 
 def _finalize_sheet(ws: Any, headers: list[str]) -> None:
     """Style header row, freeze ``A2``, enable AutoFilter, and size column widths."""
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    header_fill = PatternFill(start_color="1F3347", end_color="1F3347", fill_type="solid")
+    header_font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+    header_align = Alignment(horizontal="center", vertical="center")
     for col_idx, text in enumerate(headers, start=1):
         cell = ws.cell(row=1, column=col_idx, value=text)
-        cell.fill = HEADER_FILL
-        cell.font = HEADER_FONT
-        cell.alignment = Alignment(horizontal="center", vertical="center")
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = header_align
 
     ws.freeze_panes = "A2"
     if ws.max_row >= 1 and len(headers) >= 1:
@@ -97,6 +95,10 @@ def build_trip_excel_workbook(
     include_energy_hourly: bool = False,
 ) -> Path:
     """Build and save the multi-tab telemetry ``.xlsx`` workbook at ``out_path``."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+
+    body_font = Font(name="Calibri", size=10)
     wb = Workbook()
     ws_sum = wb.active
     ws_sum.title = "Summary"
@@ -418,7 +420,7 @@ def build_trip_excel_workbook(
     for sheet in wb.worksheets:
         for row_cells in sheet.iter_rows(min_row=2):
             for cell in row_cells:
-                cell.font = BODY_FONT
+                cell.font = body_font
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(out_path)

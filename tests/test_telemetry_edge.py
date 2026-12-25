@@ -25,23 +25,38 @@ from unittest.mock import patch
 import zipfile
 from zoneinfo import ZoneInfo
 
-from tests.helpers import REPO_ROOT, ensure_gpxpy_available, run_cli_quiet
+import ast
+import types
+from tests.helpers import REPO_ROOT, ensure_gpxpy_available, run_cli_quiet, write_synthetic_gpx
 
-from cairn_log.adapters.garmin_fit import export_garmin_track_to_gpx, parse_garmin_fit_messages
+from cairn_log.adapters.garmin_fit import parse_garmin_fit_messages
 from cairn_log.adapters.google_fit import parse_google_fit_takeout_zip
 from cairn_log.adapters.govee import parse_govee_csv_file, parse_govee_zip_file
 from cairn_log.adapters.libreview import parse_libreview_csv
 from cairn_log.config import load_config
 from cairn_log.core.ingest import ingest_telemetry_sources
+from cairn_log.core.route_synth import export_garmin_track_to_gpx
 from cairn_log.core.telemetry_db import TelemetryDB
 from cairn_log.core.tz_history import extract_timeline_tz_windows
+from cairn_log.core.biometrics import analyze_trip_biometrics, archive_biometrics_slice
+from cairn_log.renderers.telemetry_exports import export_wide_biometrics_csv
+from cairn_log.core.gpx_io import load_gpx_dir_resolved
+from cairn_log.core.telemetry_slices import load_weather_slice_csv, write_weather_slice_rows
+from cairn_log.domain.bio_resolution import (
+    resample_steps_to_bins,
+    resolve_sleep_by_priority,
+    resolve_steps_by_priority,
+)
 from cairn_log.domain.telemetry_models import (
     BioSampleRow,
     BioSleepRow,
+    BioStepRow,
+    DeviceRecord,
+    IngestLogRecord,
     WeatherRow,
     dt_to_utc_ms,
-    resolve_sleep_by_priority,
     utc_ms_to_dt,
+    utc_ms_to_iso,
 )
 
 ensure_gpxpy_available()
@@ -403,6 +418,234 @@ class TestTelemetryEdgeAndInvariants(unittest.TestCase):
                 ("garmin_watch", "health_connect"),
             )
             self.assertEqual([(s.source, s.stage) for s in resolved_sl], [("health_connect", "deep")])
+
+    def test_bio_resolution_purity_cross_domain_tz_isolation_and_takeout_offsets(self) -> None:
+        """Verify pure Layer-0 telemetry_models, step conservation, Govee/LibreView TZ isolation, and Takeout offsets."""
+        tm_src = (REPO_ROOT / "src" / "cairn_log" / "domain" / "telemetry_models.py").read_text(encoding="utf-8")
+        tm_tree = ast.parse(tm_src)
+        open_calls = [
+            node.attr for node in ast.walk(tm_tree)
+            if isinstance(node, ast.Attribute) and node.attr == "open"
+        ]
+        self.assertEqual(open_calls, [])
+
+        # Verify exact pro-rata step conservation across overlapping multi-source intervals
+        raw_steps = [
+            BioStepRow(0, 600_000, "health_connect", 600),
+            BioStepRow(300_000, 900_000, "garmin_watch", 900),
+        ]
+        resolved = resolve_steps_by_priority(raw_steps, ("garmin_watch", "health_connect"))
+        # [0..300k] -> health_connect 300 steps; [300k..900k] -> garmin_watch 900 steps => 1200 total
+        self.assertEqual([(r.source, r.steps) for r in resolved], [("health_connect", 300), ("garmin_watch", 900)])
+        binned = resample_steps_to_bins(resolved, [(0, 450_000), (450_000, 900_000)])
+        self.assertAlmostEqual(sum(binned), 1200.0, places=4)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config.yml").write_text((REPO_ROOT / "config.yml").read_text(encoding="utf-8"), encoding="utf-8")
+            (root / "shared").mkdir()
+            # Govee exports in UTC while LibreView home clock is America/New_York (EDT = UTC-04:00)
+            (root / "shared" / "user.yml").write_text(
+                'weather:\n  export_timezone: "UTC"\n'
+                'biometrics:\n  libreview:\n    home_timezone: "America/New_York"\n',
+                encoding="utf-8",
+            )
+            tl_p = root / "shared" / "Timeline.json"
+            tl_p.write_text(
+                json.dumps({
+                    "semanticSegments": [{
+                        "startTime": "2026-08-09T12:00:00Z",
+                        "endTime": "2026-08-12T12:00:00Z",
+                        "startTimeTimezoneUtcOffsetMinutes": -360,
+                        "endTimeTimezoneUtcOffsetMinutes": -360,
+                    }]
+                }),
+                encoding="utf-8",
+            )
+            govee_csv = root / "thermo_hygro_a.csv"
+            govee_csv.write_text(
+                "Timestamp,Temperature_Fahrenheit,Relative_Humidity\n2026-08-10 12:00:00,70.0,35.0\n",
+                encoding="utf-8",
+            )
+            cgm_csv = root / "patient_glucose_2026-08-15.csv"
+            cgm_csv.write_text(
+                "Glucose Data,Generated,2026-08-15\n"
+                "Device,Serial Number,Device Timestamp,Record Type,Historic Glucose mg/dL,Scan Glucose mg/dL\n"
+                "Libre 3,SN1,08-10-2026 12:00 PM,0,112,\n",
+                encoding="utf-8",
+            )
+            cfg = load_config(root / "config.yml", require_trip=False)
+            ingest_telemetry_sources(cfg, sources=[govee_csv, cgm_csv])
+
+            with TelemetryDB(cfg.paths.shared_telemetry_db, create=False) as db:
+                wx_rows = db.query_weather_samples()
+                cgm_rows = db.query_bio_samples(metrics=["glucose_mg_dl"])
+            # Govee UTC stays 12:00:00Z; LibreView naive 12:00 in -360 min (MDT) localizes to 18:00:00Z
+            self.assertEqual(utc_ms_to_iso(wx_rows[0].ts_ms), "2026-08-10T12:00:00Z")
+            self.assertEqual(utc_ms_to_iso(cgm_rows[0].ts_ms), "2026-08-10T18:00:00Z")
+
+            # Google Takeout timelineObjects explicit ISO offset extraction vs. trailing Z neutrality
+            tl_takeout = root / "Takeout_Semantic.json"
+            tl_takeout.write_text(
+                json.dumps({
+                    "timelineObjects": [{
+                        "placeVisit": {
+                            "location": {"latitudeE7": 360600000, "longitudeE7": -1121400000},
+                            "duration": {
+                                "startTimestamp": "2026-08-10T08:00:00-07:00",
+                                "endTimestamp": "2026-08-11T18:00:00-07:00",
+                            },
+                        }
+                    }]
+                }),
+                encoding="utf-8",
+            )
+            tk_wins = extract_timeline_tz_windows(tl_takeout, ZoneInfo("America/New_York"))
+            self.assertEqual(len(tk_wins), 1)
+            self.assertEqual(tk_wins[0].tz_name, "UTC-07:00")
+
+            tl_z_only = root / "Takeout_Z.json"
+            tl_z_only.write_text(
+                json.dumps({
+                    "timelineObjects": [{
+                        "placeVisit": {
+                            "duration": {
+                                "startTimestamp": "2026-08-10T15:00:00Z",
+                                "endTimestamp": "2026-08-11T15:00:00Z",
+                            }
+                        }
+                    }]
+                }),
+                encoding="utf-8",
+            )
+            self.assertEqual(extract_timeline_tz_windows(tl_z_only, ZoneInfo("America/New_York")), [])
+
+    def test_global_fit_tz_determinism_vendor_agnostic_wx_delete_and_slice_window_parity(self) -> None:
+        """Verify 1-vs-2-trip global FIT parity, vendor-agnostic weather delete, and SQLite-vs-slice day windowing."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config.yml").write_text((REPO_ROOT / "config.yml").read_text(encoding="utf-8"), encoding="utf-8")
+            (root / "shared").mkdir()
+            (root / "shared" / "user.yml").write_text('trip:\n  timezone: "UTC"\n', encoding="utf-8")
+
+            # 1. Global FIT ingestion produces identical GPX dates & midnight step splits with 1 vs. 2 trips in trips/
+            fit_p = root / "watch.fit"
+            fit_p.write_bytes(b"\x0e\x10\x00\x00\x00\x00\x00\x00.FIT\x00\x00")
+            t0 = datetime(2026, 8, 10, 18, 0, tzinfo=timezone.utc)
+            t1 = datetime(2026, 8, 10, 18, 30, tzinfo=timezone.utc)
+            fake_msgs = {
+                "session_mesgs": [{"start_time": t0, "timestamp": t1, "sport": "hiking"}],
+                "record_mesgs": [
+                    {"timestamp": t0, "lat": 36.1, "lon": -112.1, "enhanced_altitude": 2000.0},
+                    {"timestamp": t1, "lat": 36.11, "lon": -112.11, "enhanced_altitude": 2050.0},
+                ],
+                "monitoring_mesgs": [
+                    {"timestamp": datetime(2026, 8, 10, 14, 30, tzinfo=timezone.utc), "activity_type": "walking", "steps": 1000},
+                    {"timestamp": datetime(2026, 8, 10, 15, 30, tzinfo=timezone.utc), "activity_type": "walking", "steps": 250},
+                ],
+            }
+            fake_sdk = types.ModuleType("garmin_fit_sdk")
+            fake_sdk.Stream = types.SimpleNamespace(from_file=lambda _p: object())  # type: ignore[attr-defined]
+            fake_sdk.Decoder = lambda _s: types.SimpleNamespace(read=lambda: (fake_msgs, []))  # type: ignore[attr-defined]
+
+            t_tokyo = root / "trips" / "2026-05_tokyo"
+            t_tokyo.mkdir(parents=True)
+            (t_tokyo / "trip.yml").write_text('trip:\n  timezone: "Asia/Tokyo"\n', encoding="utf-8")
+
+            with patch.dict("sys.modules", {"garmin_fit_sdk": fake_sdk}):
+                c1, _, e1 = run_cli_quiet([
+                    "ingest", "--config", str(root / "config.yml"),
+                    "--export-gpx-dir", str(root / "gpx_one"), "--force", str(fit_p),
+                ])
+                self.assertEqual(c1, 0, e1)
+                with TelemetryDB(root / "shared" / "telemetry.sqlite", create=False) as db1:
+                    steps_1trip = db1.query_bio_steps()
+
+                t_denver = root / "trips" / "2026-08_denver"
+                t_denver.mkdir(parents=True)
+                (t_denver / "trip.yml").write_text('trip:\n  timezone: "America/Denver"\n', encoding="utf-8")
+
+                c2, _, e2 = run_cli_quiet([
+                    "ingest", "--config", str(root / "config.yml"),
+                    "--export-gpx-dir", str(root / "gpx_two"), "--force", str(fit_p),
+                ])
+                self.assertEqual(c2, 0, e2)
+                with TelemetryDB(root / "shared" / "telemetry.sqlite", create=False) as db2:
+                    steps_2trips = db2.query_bio_steps()
+
+            self.assertTrue((root / "gpx_one" / "garmin-20260810-hiking.gpx").is_file())
+            self.assertTrue((root / "gpx_two" / "garmin-20260810-hiking.gpx").is_file())
+            self.assertEqual(steps_1trip, steps_2trips)
+
+            # 2. Vendor-agnostic delete_weather_device_samples without collateral filename substring deletion
+            db_p = root / "wx_del.sqlite"
+            with TelemetryDB(db_p, create=True) as db:
+                db.register_device(DeviceRecord("a", "Sensor A", "weather", "kestrel"))
+                db.upsert_weather_samples([WeatherRow("a", 1_754_800_000_000, 55.0, 40.0)])
+                db.record_ingest(IngestLogRecord("sha_kestrel_a", "kestrel_a.csv", "kestrel_csv:a", "2026-08-10T00:00:00Z", 1))
+
+                db.register_device(DeviceRecord("b", "Sensor B", "weather", "govee"))
+                db.upsert_weather_samples([WeatherRow("b", 1_754_800_000_000, 60.0, 50.0)])
+                db.record_ingest(IngestLogRecord("sha_govee_b", "weather_data_b.csv", "govee_csv:b", "2026-08-10T00:00:00Z", 1))
+                db.record_ingest(IngestLogRecord("sha_legacy_b", "weather_data_b_old.csv", "govee_csv", "2026-08-10T00:00:00Z", 1))
+                db.record_ingest(IngestLogRecord("sha_fit", "Takeout.zip", "google_fit", "2026-08-10T00:00:00Z", 10))
+
+                removed = db.delete_weather_device_samples("a")
+                self.assertEqual(removed, 1)
+                self.assertFalse(db.has_ingested_sha256("sha_kestrel_a"))
+                self.assertTrue(db.has_ingested_sha256("sha_govee_b"))
+                self.assertTrue(db.has_ingested_sha256("sha_legacy_b"))
+                self.assertTrue(db.has_ingested_sha256("sha_fit"))
+
+            # 3. SQLite vs. archived CSV slice window parity on single-day selection + weather slice windowing
+            wx_sl_csv = write_weather_slice_rows(
+                root / "wx_slice.csv",
+                [
+                    WeatherRow("a", 1_000_000, 50.0, 40.0),
+                    WeatherRow("a", 2_000_000, 55.0, 42.0),
+                    WeatherRow("a", 3_000_000, 60.0, 45.0),
+                ],
+            )
+            wx_mid = load_weather_slice_csv(wx_sl_csv, start_ms=1_500_000, end_ms=2_500_000)
+            self.assertEqual([r.ts_ms for r in wx_mid], [2_000_000])
+
+            tdir = root / "trips" / "2026-08_slice-parity"
+            (tdir / "gpx").mkdir(parents=True)
+            (tdir / "trip.yml").write_text('trip:\n  timezone: "UTC"\n', encoding="utf-8")
+            for day_i, d_str in enumerate(("2026-08-10", "2026-08-11", "2026-08-12")):
+                write_synthetic_gpx(
+                    tdir / "gpx" / f"onx-{d_str.replace('-', '')}-hike.gpx",
+                    datetime(2026, 8, 10 + day_i, 10, 0, tzinfo=timezone.utc),
+                    [(36.1, -112.1, 2000.0), (36.12, -112.12, 2100.0)],
+                    step_minutes=60.0,
+                )
+
+            cfg_full = load_config(root / "config.yml", trip="2026-08_slice-parity", require_trip=True)
+            with TelemetryDB(cfg_full.paths.shared_telemetry_db, create=True) as db:
+                for day_i in range(3):
+                    ms0 = dt_to_utc_ms(datetime(2026, 8, 10 + day_i, 10, 0, tzinfo=timezone.utc))
+                    db.upsert_bio_steps([BioStepRow(ms0, ms0 + 3_600_000, "garmin_watch", 4200)])
+                ms_d3 = dt_to_utc_ms(datetime(2026, 8, 12, 10, 30, tzinfo=timezone.utc))
+                db.upsert_bio_samples([BioSampleRow(ms_d3, "libreview_cgm", "glucose_mg_dl", 118.0)])
+
+            d1_tracks = [
+                t for t in load_gpx_dir_resolved(cfg_full.paths.gpx_dir, cfg_full)
+                if t["date_local"] == "2026-08-10"
+            ]
+            rep_sql = analyze_trip_biometrics(cfg_full, gpx_tracks=d1_tracks)
+            assert rep_sql is not None
+            csv_sql = export_wide_biometrics_csv(rep_sql, root / "d1_sql.csv", freq_spec="1h").read_text(encoding="utf-8")
+
+            archive_biometrics_slice(cfg_full)
+            rep_slc = analyze_trip_biometrics(cfg_full, gpx_tracks=d1_tracks)
+            assert rep_slc is not None
+            csv_slc = export_wide_biometrics_csv(rep_slc, root / "d1_slc.csv", freq_spec="1h").read_text(encoding="utf-8")
+
+            self.assertFalse(rep_sql.has_cgm)
+            self.assertEqual(rep_sql.has_cgm, rep_slc.has_cgm)
+            self.assertEqual(rep_sql.store.sources, rep_slc.store.sources)
+            self.assertEqual(rep_sql.total_trip_steps, rep_slc.total_trip_steps)
+            self.assertEqual(csv_sql, csv_slc)
 
 
 if __name__ == "__main__":

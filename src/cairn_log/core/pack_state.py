@@ -26,7 +26,12 @@ from cairn_log.domain.constants import (
 )
 from cairn_log.domain.geo import G_PER_LB, KG_PER_LB, LB_PER_L_WATER
 from cairn_log.domain.time_windows import local_day_bounds_utc, parse_local_hhmm
-from cairn_log.domain.yaml_io import load_yaml_file
+from cairn_log.domain.yaml_io import (
+    coerce_yaml_bool,
+    coerce_yaml_finite_float,
+    coerce_yaml_int,
+    load_yaml_file,
+)
 
 
 @dataclass(frozen=True)
@@ -186,12 +191,12 @@ def _parse_athlete_dict(raw: dict[str, Any]) -> AthleteProfile:
     rmr = raw.get("rmr_kcal_day")
     vo2 = raw.get("vo2_max")
     return AthleteProfile(
-        body_weight_lb=float(raw.get("body_weight_lb", 170.0)),
-        height_in=float(raw.get("height_in", 70.0)),
-        age=int(raw.get("age", 35)),
+        body_weight_lb=coerce_yaml_finite_float(raw.get("body_weight_lb", 170.0), "athlete.body_weight_lb"),
+        height_in=coerce_yaml_finite_float(raw.get("height_in", 70.0), "athlete.height_in"),
+        age=coerce_yaml_int(raw.get("age", 35), "athlete.age"),
         sex=str(raw.get("sex", "male")),
-        rmr_kcal_day=float(rmr) if rmr is not None else None,
-        vo2_max=float(vo2) if vo2 is not None else None,
+        rmr_kcal_day=coerce_yaml_finite_float(rmr, "athlete.rmr_kcal_day") if rmr is not None else None,
+        vo2_max=coerce_yaml_finite_float(vo2, "athlete.vo2_max") if vo2 is not None else None,
     )
 
 
@@ -234,19 +239,54 @@ def resolve_energy_snapshot_path(cfg: CairnConfig) -> Path | None:
 
 def coerce_fuel_bool(val: Any, default: bool) -> bool:
     """Strictly coerce YAML boolean, 0/1 integer, or boolean string tokens in fuel logs."""
-    if val is None:
-        return default
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, int) and val in (0, 1):
-        return bool(val)
-    if isinstance(val, str):
-        low = val.strip().lower()
-        if low in ("true", "yes", "on", "1"):
-            return True
-        if low in ("false", "no", "off", "0"):
-            return False
-    raise ValueError(f"Expected a boolean value in fuel_log, got {val!r}.")
+    return coerce_yaml_bool(val, "fuel_log", default=default)
+
+
+def _build_intake_event(
+    date_s: str,
+    entry: dict[str, Any],
+    catalog: dict[str, FoodItemSpec],
+    source_name: str,
+) -> IntakeEvent:
+    """Construct a resolved ``IntakeEvent`` from either a catalog reference or custom entry."""
+    item_k = str(entry["item"]).strip() if entry.get("item") else None
+    qty = coerce_yaml_finite_float(entry.get("qty", 1.0), f"intake.{date_s}.qty")
+    phase = str(entry.get("phase") or "trail").strip().lower()
+    carried = coerce_fuel_bool(entry.get("carried"), phase != "pre_hike")
+    t_hhmm = str(entry["time"]).strip() if entry.get("time") else None
+
+    if item_k:
+        if item_k not in catalog:
+            raise KeyError(f"Unknown food catalog item {item_k!r} on {date_s} in {source_name}.")
+        sp = catalog[item_k]
+        label = str(entry.get("label") or sp.label)
+        e_gross = float(entry["gross_g"]) if entry.get("gross_g") is not None else (sp.gross_g * qty)
+        e_net = float(entry["net_g"]) if entry.get("net_g") is not None else (sp.net_g * qty)
+        macros = {
+            fld_k: float(entry[fld_k]) if entry.get(fld_k) is not None else (getattr(sp, fld_k) * qty)
+            for fld_k in ("kcal", "carbs_g", "fat_g", "protein_g", "sodium_mg", "caffeine_mg", "water_mix_ml")
+        }
+    else:
+        label = str(entry.get("label") or "Custom Fuel")
+        e_gross = float(entry.get("gross_g", entry.get("net_g", 0.0))) * qty
+        e_net = float(entry.get("net_g", entry.get("gross_g", 0.0))) * qty
+        macros = {
+            fld_k: float(entry.get(fld_k, 0.0)) * qty
+            for fld_k in ("kcal", "carbs_g", "fat_g", "protein_g", "sodium_mg", "caffeine_mg", "water_mix_ml")
+        }
+
+    return IntakeEvent(
+        date_str=date_s,
+        item_key=item_k,
+        label=label,
+        qty=qty,
+        phase=phase,
+        carried=carried,
+        time_hhmm=t_hhmm,
+        gross_g=e_gross if carried else 0.0,
+        net_g=min(e_gross, e_net) if carried else 0.0,
+        **macros,
+    )
 
 
 def load_fuel_log_model(
@@ -325,65 +365,11 @@ def load_fuel_log_model(
             continue
         date_s = str(d_key).strip()
         day_tf = float(d_spec.get("terrain_factor", def_tf))
-        intakes: list[IntakeEvent] = []
-        for entry in d_spec.get("intake") or []:
-            if not isinstance(entry, dict):
-                continue
-            item_k = str(entry["item"]).strip() if entry.get("item") else None
-            qty = float(entry.get("qty", 1.0))
-            phase = str(entry.get("phase") or "trail").strip().lower()
-            carried = coerce_fuel_bool(entry.get("carried"), phase != "pre_hike")
-            t_hhmm = str(entry["time"]).strip() if entry.get("time") else None
-
-            if item_k:
-                if item_k not in catalog:
-                    raise KeyError(f"Unknown food catalog item {item_k!r} on {date_s} in {target_path.name}.")
-                sp = catalog[item_k]
-                e_gross = float(entry["gross_g"]) if entry.get("gross_g") is not None else (sp.gross_g * qty)
-                e_net = float(entry["net_g"]) if entry.get("net_g") is not None else (sp.net_g * qty)
-                intakes.append(
-                    IntakeEvent(
-                        date_str=date_s,
-                        item_key=item_k,
-                        label=str(entry.get("label") or sp.label),
-                        qty=qty,
-                        phase=phase,
-                        carried=carried,
-                        time_hhmm=t_hhmm,
-                        gross_g=e_gross if carried else 0.0,
-                        net_g=min(e_gross, e_net) if carried else 0.0,
-                        kcal=float(entry["kcal"]) if entry.get("kcal") is not None else (sp.kcal * qty),
-                        carbs_g=float(entry["carbs_g"]) if entry.get("carbs_g") is not None else (sp.carbs_g * qty),
-                        fat_g=float(entry["fat_g"]) if entry.get("fat_g") is not None else (sp.fat_g * qty),
-                        protein_g=float(entry["protein_g"]) if entry.get("protein_g") is not None else (sp.protein_g * qty),
-                        sodium_mg=float(entry["sodium_mg"]) if entry.get("sodium_mg") is not None else (sp.sodium_mg * qty),
-                        caffeine_mg=float(entry["caffeine_mg"]) if entry.get("caffeine_mg") is not None else (sp.caffeine_mg * qty),
-                        water_mix_ml=float(entry["water_mix_ml"]) if entry.get("water_mix_ml") is not None else (sp.water_mix_ml * qty),
-                    )
-                )
-            else:
-                gross_e = float(entry.get("gross_g", entry.get("net_g", 0.0))) * qty
-                net_e = float(entry.get("net_g", entry.get("gross_g", 0.0))) * qty
-                intakes.append(
-                    IntakeEvent(
-                        date_str=date_s,
-                        item_key=None,
-                        label=str(entry.get("label") or "Custom Fuel"),
-                        qty=qty,
-                        phase=phase,
-                        carried=carried,
-                        time_hhmm=t_hhmm,
-                        gross_g=gross_e if carried else 0.0,
-                        net_g=min(gross_e, net_e) if carried else 0.0,
-                        kcal=float(entry.get("kcal", 0.0)) * qty,
-                        carbs_g=float(entry.get("carbs_g", 0.0)) * qty,
-                        fat_g=float(entry.get("fat_g", 0.0)) * qty,
-                        protein_g=float(entry.get("protein_g", 0.0)) * qty,
-                        sodium_mg=float(entry.get("sodium_mg", 0.0)) * qty,
-                        caffeine_mg=float(entry.get("caffeine_mg", 0.0)) * qty,
-                        water_mix_ml=float(entry.get("water_mix_ml", 0.0)) * qty,
-                    )
-                )
+        intakes = [
+            _build_intake_event(date_s, entry, catalog, target_path.name)
+            for entry in (d_spec.get("intake") or [])
+            if isinstance(entry, dict)
+        ]
 
         waters: list[WaterEvent] = []
         for w_ent in d_spec.get("water") or []:

@@ -13,6 +13,7 @@ Materializes a self-contained static web journal inside ``output/_journal/``:
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 import html
 import json
@@ -25,6 +26,7 @@ from typing import Any
 from PIL import Image, ImageDraw, ImageOps
 
 from cairn_log.config import CairnConfig
+from cairn_log.core.media_io import ensure_heif_registered
 
 ASSETS_DIR = Path(__file__).resolve().parents[1] / "assets" / "journal"
 
@@ -64,6 +66,7 @@ def _encode_exif_stripped_webp(
         except OSError:
             pass
 
+    ensure_heif_registered()
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     with Image.open(src_path) as raw_im:
         oriented = ImageOps.exif_transpose(raw_im)
@@ -100,6 +103,7 @@ def _render_og_preview_jpeg(
     target_w, target_h = 1200, 630
 
     if hero_src is not None and hero_src.is_file():
+        ensure_heif_registered()
         try:
             with Image.open(hero_src) as raw_im:
                 oriented = ImageOps.exif_transpose(raw_im).convert("RGB")
@@ -230,9 +234,10 @@ def write_journal_bundle(
     want_og_name = (jr.og_image or "").strip().lower()
     active_media_paths: set[Path] = set()
 
-    # Build lookup of media dicts inside payload so link-local can rewrite ``full`` relative paths
+    # Operate on an isolated payload copy so link-local path rewriting never mutates caller state
+    payload_out = copy.deepcopy(payload)
     media_ref_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-    for d in payload["days"]:
+    for d in payload_out["days"]:
         for u in d["units"]:
             for m in u["media"]:
                 media_ref_by_key[(u["unit_id"], m["filename"].lower())] = m
@@ -322,7 +327,7 @@ def write_journal_bundle(
 
     stamp_path.write_text(json.dumps(cur_stamp, sort_keys=True) + "\n", encoding="utf-8")
 
-    (out_dir / "data" / "trip_data.js").write_text(_serialize_trip_data_js(payload), encoding="utf-8")
+    (out_dir / "data" / "trip_data.js").write_text(_serialize_trip_data_js(payload_out), encoding="utf-8")
 
     raw_intro = _strip_markdown_plain(str(payload.get("intro") or ""))
     stats = payload.get("stats") or {}

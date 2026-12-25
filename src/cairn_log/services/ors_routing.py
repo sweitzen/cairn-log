@@ -5,7 +5,8 @@ cairn-log :: OpenRouteService v2 Routing & 3-Tier Elevation Client
 Handles rate-limited HTTPS routing against HeiGIT OpenRouteService v2
 (``foot-hiking`` and ``driving-car``) with SHA-1 disk leg caching, detour
 guards, automatic hike-to-drive retry, and 3-tier trackpoint elevation
-enrichment (USGS 3DEP 10 m DEM -> ORS Elevation Service -> EXIF linear fill).
+enrichment (USGS 3DEP 10 m DEM -> ORS Elevation Service -> EXIF linear fill)
+without depending on ``cairn_log.config``.
 """
 
 from __future__ import annotations
@@ -23,14 +24,13 @@ import urllib.error
 import urllib.request
 
 from cairn_log.domain.constants import USER_AGENT
-from cairn_log.domain.telemetry_models import TimelineActivity
-from cairn_log.config import CairnConfig
 from cairn_log.domain.geo import (
     compute_framed_mercator_bounds,
     coords_in_us_3dep_bounds,
     haversine_m,
     m_to_mi,
 )
+from cairn_log.domain.telemetry_models import TimelineActivity
 from cairn_log.services.dem import bilinear_sample_dem_m, fetch_cached_dem_grid
 
 ORS_DIRECTIONS_BASE = "https://api.heigit.org/openrouteservice/v2/directions"
@@ -38,7 +38,24 @@ ORS_ELEVATION_LINE_URL = "https://api.heigit.org/openelevationservice/v0/line"
 ORS_MAX_BATCH_WAYPOINTS = 45
 ORS_MIN_REQUEST_INTERVAL_SEC = 1.6
 
-_LAST_ORS_CALL_MONO = 0.0
+
+class OrsRateLimiter:
+    """Encapsulates monotonic inter-request pacing for OpenRouteService HTTP calls."""
+
+    def __init__(self, min_interval_sec: float = ORS_MIN_REQUEST_INTERVAL_SEC) -> None:
+        self.min_interval_sec = max(0.0, float(min_interval_sec))
+        self._last_call_mono = 0.0
+
+    def wait(self) -> None:
+        """Sleep if needed so consecutive ORS requests stay at least ``min_interval_sec`` apart."""
+        if self._last_call_mono > 0.0:
+            elapsed = time.monotonic() - self._last_call_mono
+            if elapsed < self.min_interval_sec:
+                time.sleep(self.min_interval_sec - elapsed)
+        self._last_call_mono = time.monotonic()
+
+
+_DEFAULT_LIMITER = OrsRateLimiter()
 
 
 @dataclass
@@ -86,14 +103,17 @@ class TrackPointRec:
     seg_index: int = 0
 
 
-def resolve_ors_api_key(cli_key: str | None, cfg: CairnConfig) -> str | None:
-    """Resolve OpenRouteService API key from CLI flag, environment, or ``ors_api_key_path``."""
+def resolve_ors_api_key(
+    cli_key: str | None = None,
+    *,
+    key_path: Path | None = None,
+) -> str | None:
+    """Resolve OpenRouteService API key from CLI flag, environment, or ``key_path``."""
     if cli_key and cli_key.strip():
         return cli_key.strip()
     env_key = os.environ.get("OPENROUTESERVICE_API_KEY") or os.environ.get("ORS_API_KEY")
     if env_key and env_key.strip():
         return env_key.strip()
-    key_path = cfg.paths.ors_api_key_path
     if key_path and key_path.is_file():
         for raw_line in key_path.read_text(encoding="utf-8-sig").splitlines():
             line = raw_line.strip()
@@ -131,21 +151,24 @@ def infer_leg_profile_from_timeline(
 def classify_leg_profile(
     stop_a: PhotoStop,
     stop_b: PhotoStop,
-    cfg: CairnConfig,
+    *,
+    profile: str = "auto",
+    drive_speed_threshold_mph: float = 7.5,
+    drive_dist_threshold_mi: float = 8.0,
+    use_timeline_profiles: bool = True,
     timeline_activities: list[TimelineActivity] | None = None,
 ) -> tuple[str, float, float]:
     """Choose ``('foot-hiking' | 'driving-car' | 'breadcrumb', straight_mi, implied_mph)`` for a leg."""
-    pg = cfg.photo_gpx
     straight_mi = m_to_mi(haversine_m(stop_a.lat, stop_a.lon, stop_b.lat, stop_b.lon))
     dt_sec = max(1.0, (stop_b.t_arrive_utc - stop_a.t_depart_utc).total_seconds())
     implied_mph = straight_mi / (dt_sec / 3600.0)
 
-    if pg.profile == "hike":
+    if profile == "hike":
         return "foot-hiking", straight_mi, implied_mph
-    if pg.profile == "drive":
+    if profile == "drive":
         return "driving-car", straight_mi, implied_mph
 
-    if pg.timeline_use_activity_profiles and timeline_activities:
+    if use_timeline_profiles and timeline_activities:
         tl_hint = infer_leg_profile_from_timeline(stop_a.t_depart_utc, stop_b.t_arrive_utc, timeline_activities)
         if tl_hint == "flying" and straight_mi >= 10.0:
             return "breadcrumb", straight_mi, implied_mph
@@ -154,7 +177,7 @@ def classify_leg_profile(
         if tl_hint == "foot-hiking" and implied_mph < 12.0 and straight_mi < 15.0:
             return "foot-hiking", straight_mi, implied_mph
 
-    if implied_mph >= pg.drive_speed_threshold_mph or straight_mi >= pg.drive_dist_threshold_mi:
+    if implied_mph >= drive_speed_threshold_mph or straight_mi >= drive_dist_threshold_mi:
         return "driving-car", straight_mi, implied_mph
     return "foot-hiking", straight_mi, implied_mph
 
@@ -163,12 +186,13 @@ def _ors_post_json(
     url: str,
     payload: dict[str, Any],
     api_key: str,
+    *,
     timeout_sec: float = 25.0,
     retries: int = 2,
+    rate_limiter: OrsRateLimiter | None = None,
 ) -> dict[str, Any] | None:
     """Execute a rate-limited HTTPS POST to OpenRouteService API v2 with retry backoff."""
-    global _LAST_ORS_CALL_MONO
-
+    limiter = rate_limiter if rate_limiter is not None else _DEFAULT_LIMITER
     body = json.dumps(payload).encode("utf-8")
     headers = {
         "Authorization": api_key,
@@ -178,11 +202,7 @@ def _ors_post_json(
     }
 
     for attempt in range(retries + 1):
-        elapsed = time.monotonic() - _LAST_ORS_CALL_MONO
-        if elapsed < ORS_MIN_REQUEST_INTERVAL_SEC:
-            time.sleep(ORS_MIN_REQUEST_INTERVAL_SEC - elapsed)
-        _LAST_ORS_CALL_MONO = time.monotonic()
-
+        limiter.wait()
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
@@ -297,14 +317,12 @@ def _parse_ors_geojson_legs(resp: dict[str, Any], expected_legs: int, profile: s
                 i0 = max(0, int(wps[0]) - seg_start)
                 i1 = min(len(leg_coords) - 1, int(wps[1]) - seg_start)
                 if i1 > i0:
-                    rel_steps.append(
-                        {
-                            "i0": i0,
-                            "i1": i1,
-                            "distance_m": float(st.get("distance") or 0.0),
-                            "duration_sec": float(st.get("duration") or 0.0),
-                        }
-                    )
+                    rel_steps.append({
+                        "i0": i0,
+                        "i1": i1,
+                        "distance_m": float(st.get("distance") or 0.0),
+                        "duration_sec": float(st.get("duration") or 0.0),
+                    })
         dist_m = float(seg.get("distance") or 0.0)
         if dist_m <= 0.0:
             dist_m = sum(
@@ -312,16 +330,14 @@ def _parse_ors_geojson_legs(resp: dict[str, Any], expected_legs: int, profile: s
                 for j in range(len(leg_coords) - 1)
             )
         dur_val = seg.get("duration")
-        legs.append(
-            RoutedLeg(
-                coords=leg_coords,
-                profile=profile,
-                routed=True,
-                distance_m=dist_m,
-                duration_sec=float(dur_val) if dur_val is not None else None,
-                steps=rel_steps,
-            )
-        )
+        legs.append(RoutedLeg(
+            coords=leg_coords,
+            profile=profile,
+            routed=True,
+            distance_m=dist_m,
+            duration_sec=float(dur_val) if dur_val is not None else None,
+            steps=rel_steps,
+        ))
     return legs
 
 
@@ -341,6 +357,8 @@ def _request_ors_batch(
     profile: str,
     snap_radius_m: int,
     api_key: str,
+    *,
+    rate_limiter: OrsRateLimiter | None = None,
 ) -> list[RoutedLeg] | None:
     """Send one batched ORS Directions GeoJSON call for ``stops_slice``."""
     payload = {
@@ -349,20 +367,29 @@ def _request_ors_batch(
         "instructions": True,
         "radiuses": [snap_radius_m] * len(stops_slice),
     }
-    resp = _ors_post_json(f"{ORS_DIRECTIONS_BASE}/{profile}/geojson", payload, api_key)
+    resp = _ors_post_json(
+        f"{ORS_DIRECTIONS_BASE}/{profile}/geojson", payload, api_key, rate_limiter=rate_limiter
+    )
     return _parse_ors_geojson_legs(resp, expected_legs=len(stops_slice) - 1, profile=profile) if resp else None
 
 
 def route_stops_ors(
     stops: list[PhotoStop],
-    cfg: CairnConfig,
-    api_key: str | None,
     *,
+    cache_dir: Path,
+    api_key: str | None = None,
     offline: bool = False,
+    profile: str = "auto",
+    snap_radius_hike_m: int = 1500,
+    snap_radius_drive_m: int = 3000,
+    max_detour_ratio: float = 3.5,
+    drive_speed_threshold_mph: float = 7.5,
+    drive_dist_threshold_mi: float = 8.0,
+    use_timeline_profiles: bool = True,
     timeline_activities: list[TimelineActivity] | None = None,
+    rate_limiter: OrsRateLimiter | None = None,
 ) -> list[RoutedLeg]:
     """Route consecutive ``PhotoStop`` pairs via OpenRouteService with disk caching and detour guards."""
-    pg = cfg.photo_gpx
     n_legs = max(0, len(stops) - 1)
     if n_legs == 0:
         return []
@@ -372,14 +399,20 @@ def route_stops_ors(
 
     for i in range(n_legs):
         prof, straight_mi, implied_mph = classify_leg_profile(
-            stops[i], stops[i + 1], cfg, timeline_activities=timeline_activities
+            stops[i],
+            stops[i + 1],
+            profile=profile,
+            drive_speed_threshold_mph=drive_speed_threshold_mph,
+            drive_dist_threshold_mi=drive_dist_threshold_mi,
+            use_timeline_profiles=use_timeline_profiles,
+            timeline_activities=timeline_activities,
         )
-        snap_r = pg.snap_radius_drive_m if prof == "driving-car" else pg.snap_radius_hike_m
+        snap_r = snap_radius_drive_m if prof == "driving-car" else snap_radius_hike_m
         leg_specs.append((prof, straight_mi, implied_mph, snap_r))
         if prof == "breadcrumb":
             results[i] = _make_breadcrumb_leg(stops[i], stops[i + 1], reason="Timeline air/non-road leg")
             continue
-        cpath = _leg_cache_path(pg.cache_dir, prof, stops[i], stops[i + 1], snap_r)
+        cpath = _leg_cache_path(cache_dir, prof, stops[i], stops[i + 1], snap_r)
         results[i] = _load_cached_ors_leg(cpath, prof)
 
     if not offline and api_key:
@@ -397,18 +430,22 @@ def route_stops_ors(
                 and (end - idx + 1) < ORS_MAX_BATCH_WAYPOINTS
             ):
                 end += 1
-            batch_legs = _request_ors_batch(stops[idx : end + 1], prof, snap_r, api_key)
+            batch_legs = _request_ors_batch(
+                stops[idx : end + 1], prof, snap_r, api_key, rate_limiter=rate_limiter
+            )
             if batch_legs is not None and len(batch_legs) == (end - idx):
                 for offset, leg in enumerate(batch_legs):
                     k = idx + offset
                     results[k] = leg
-                    _save_cached_ors_leg(_leg_cache_path(pg.cache_dir, prof, stops[k], stops[k + 1], snap_r), leg)
+                    _save_cached_ors_leg(_leg_cache_path(cache_dir, prof, stops[k], stops[k + 1], snap_r), leg)
             else:
                 for k in range(idx, end):
-                    single = _request_ors_batch([stops[k], stops[k + 1]], prof, snap_r, api_key)
+                    single = _request_ors_batch(
+                        [stops[k], stops[k + 1]], prof, snap_r, api_key, rate_limiter=rate_limiter
+                    )
                     if single and len(single) == 1:
                         results[k] = single[0]
-                        _save_cached_ors_leg(_leg_cache_path(pg.cache_dir, prof, stops[k], stops[k + 1], snap_r), single[0])
+                        _save_cached_ors_leg(_leg_cache_path(cache_dir, prof, stops[k], stops[k + 1], snap_r), single[0])
             idx = end
 
     final_legs: list[RoutedLeg] = []
@@ -420,14 +457,16 @@ def route_stops_ors(
             """Return ``True`` if ``candidate`` exceeds the straight-line detour guard."""
             if candidate is None or not candidate.routed or straight_mi < 0.05:
                 return False
-            return (m_to_mi(candidate.distance_m) / straight_mi) > pg.max_detour_ratio
+            return (m_to_mi(candidate.distance_m) / straight_mi) > max_detour_ratio
 
         failed = (leg is None) or _is_wild_detour(leg)
-        if failed and pg.profile == "auto" and prof == "foot-hiking" and implied_mph >= 4.0:
-            drv_cpath = _leg_cache_path(pg.cache_dir, "driving-car", stops[i], stops[i + 1], pg.snap_radius_drive_m)
+        if failed and profile == "auto" and prof == "foot-hiking" and implied_mph >= 4.0:
+            drv_cpath = _leg_cache_path(cache_dir, "driving-car", stops[i], stops[i + 1], snap_radius_drive_m)
             retry = _load_cached_ors_leg(drv_cpath, "driving-car")
             if retry is None and not offline and api_key:
-                single = _request_ors_batch([stops[i], stops[i + 1]], "driving-car", pg.snap_radius_drive_m, api_key)
+                single = _request_ors_batch(
+                    [stops[i], stops[i + 1]], "driving-car", snap_radius_drive_m, api_key, rate_limiter=rate_limiter
+                )
                 if single and len(single) == 1:
                     retry = single[0]
                     _save_cached_ors_leg(drv_cpath, retry)
@@ -441,7 +480,7 @@ def route_stops_ors(
                 continue
             if leg is not None and _is_wild_detour(leg):
                 ratio = m_to_mi(leg.distance_m) / max(1e-6, straight_mi)
-                reason = f"detour {ratio:.1f}x > {pg.max_detour_ratio:.1f}x"
+                reason = f"detour {ratio:.1f}x > {max_detour_ratio:.1f}x"
             elif offline:
                 reason = "not in offline cache"
             else:
@@ -452,7 +491,7 @@ def route_stops_ors(
     return final_legs
 
 
-def _enrich_elevations_3dep(pts: list[TrackPointRec], cfg: CairnConfig, offline: bool) -> int:
+def _enrich_elevations_3dep(pts: list[TrackPointRec], dem_cache_dir: Path, offline: bool) -> int:
     """Populate ``ele_m`` from cached chunked USGS 3DEP 10 m DEM rasters."""
     us_pts = [p for p in pts if coords_in_us_3dep_bounds([(p.lat, p.lon)])]
     if not us_pts:
@@ -482,7 +521,7 @@ def _enrich_elevations_3dep(pts: list[TrackPointRec], cfg: CairnConfig, offline:
     filled = 0
     for chunk in chunks:
         bounds = compute_framed_mercator_bounds([(p.lon, p.lat) for p in chunk], 1.5, 0.12, 0.35)
-        dem_ft = fetch_cached_dem_grid(bounds, 420, 280, cfg.maps.tile_cache_dir, offline=offline, max_dim=420)
+        dem_ft = fetch_cached_dem_grid(bounds, 420, 280, dem_cache_dir, offline=offline, max_dim=420)
         if dem_ft is None:
             continue
         for pt in chunk:
@@ -493,13 +532,20 @@ def _enrich_elevations_3dep(pts: list[TrackPointRec], cfg: CairnConfig, offline:
     return filled
 
 
-def _enrich_elevations_ors(pts: list[TrackPointRec], cfg: CairnConfig, api_key: str | None, offline: bool) -> int:
+def _enrich_elevations_ors(
+    pts: list[TrackPointRec],
+    ors_cache_dir: Path,
+    api_key: str | None,
+    offline: bool,
+    *,
+    rate_limiter: OrsRateLimiter | None = None,
+) -> int:
     """Populate missing ``ele_m`` values via HeiGIT ``openelevationservice/v0/line``."""
     missing = [i for i, p in enumerate(pts) if p.ele_m is None]
     if not missing:
         return 0
     filled = 0
-    cache_root = cfg.photo_gpx.cache_dir / "elevation"
+    cache_root = ors_cache_dir / "elevation"
     for start in range(0, len(missing), 200):
         batch_idx = missing[start : start + 200]
         coords = [[round(pts[i].lon, 6), round(pts[i].lat, 6)] for i in batch_idx]
@@ -519,6 +565,7 @@ def _enrich_elevations_ors(pts: list[TrackPointRec], cfg: CairnConfig, api_key: 
                 ORS_ELEVATION_LINE_URL,
                 {"format_in": "polyline", "format_out": "polyline", "geometry": coords_req},
                 api_key,
+                rate_limiter=rate_limiter,
             )
             raw_geom = (resp or {}).get("geometry")
             if isinstance(raw_geom, list) and len(raw_geom) >= len(batch_idx):
@@ -564,13 +611,24 @@ def _fill_linear_missing_elevations(pts: list[TrackPointRec]) -> None:
 
 def enrich_track_elevations(
     pts: list[TrackPointRec],
-    cfg: CairnConfig,
-    api_key: str | None,
+    options: Any = None,
+    api_key: str | None = None,
     *,
     offline: bool = False,
+    elevation_source: str | None = None,
+    dem_cache_dir: Path | None = None,
+    ors_cache_dir: Path | None = None,
+    routed_mode: bool = False,
+    rate_limiter: OrsRateLimiter | None = None,
 ) -> str:
-    """Apply configured elevation enrichment (``auto``, ``3dep``, ``ors``, ``exif``, ``none``)."""
-    mode = cfg.photo_gpx.elevation_source
+    """Apply 3-tier elevation enrichment (``auto``, ``3dep``, ``ors``, ``exif``, ``none``)."""
+    pg_opt = getattr(options, "photo_gpx", None) if options is not None else None
+    mp_opt = getattr(options, "maps", None) if options is not None else None
+    mode = elevation_source or (str(getattr(pg_opt, "elevation_source", "auto")) if pg_opt is not None else "auto")
+    eff_dem_dir = dem_cache_dir or (getattr(mp_opt, "tile_cache_dir", None) if mp_opt is not None else None) or Path(".cache/tiles")
+    eff_ors_dir = ors_cache_dir or (getattr(pg_opt, "cache_dir", None) if pg_opt is not None else None) or Path(".cache/ors")
+    is_routed = routed_mode or (getattr(pg_opt, "mode", "") == "routed" if pg_opt is not None else False)
+
     if mode == "none":
         for p in pts:
             p.ele_m = None
@@ -579,27 +637,27 @@ def enrich_track_elevations(
         _fill_linear_missing_elevations(pts)
         return "exif"
     if mode == "3dep":
-        n_3dep = _enrich_elevations_3dep(pts, cfg, offline)
+        n_3dep = _enrich_elevations_3dep(pts, eff_dem_dir, offline)
         _fill_linear_missing_elevations(pts)
         return "3dep" if n_3dep > 0 else "exif"
     if mode == "ors":
         already = sum(1 for p in pts if p.ele_m is not None)
-        n_ors = _enrich_elevations_ors(pts, cfg, api_key, offline)
+        n_ors = _enrich_elevations_ors(pts, eff_ors_dir, api_key, offline, rate_limiter=rate_limiter)
         _fill_linear_missing_elevations(pts)
         return "ors" if (already > 0 or n_ors > 0) else "exif"
 
     preexisting = [p.ele_m for p in pts]
-    n_3dep = _enrich_elevations_3dep(pts, cfg, offline)
+    n_3dep = _enrich_elevations_3dep(pts, eff_dem_dir, offline)
     if n_3dep >= max(1, int(len(pts) * 0.6)):
         _fill_linear_missing_elevations(pts)
         return "3dep"
     for p, prev_e in zip(pts, preexisting):
         if p.ele_m is None and prev_e is not None:
             p.ele_m = prev_e
-    n_ors = _enrich_elevations_ors(pts, cfg, api_key, offline)
+    n_ors = _enrich_elevations_ors(pts, eff_ors_dir, api_key, offline, rate_limiter=rate_limiter)
     _fill_linear_missing_elevations(pts)
     if n_3dep > 0:
         return "3dep+ors" if n_ors > 0 else "3dep+exif"
     if n_ors > 0 or any(e is not None for e in preexisting):
-        return "ors" if (cfg.photo_gpx.mode == "routed" or n_ors > 0) else "exif"
+        return "ors" if (is_routed or n_ors > 0) else "exif"
     return "none"

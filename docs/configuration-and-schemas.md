@@ -215,6 +215,7 @@ Every module and asset inside `src/cairn_log/` belongs to one of the seven archi
 - `src/cairn_log/core/archive.py`
 - `src/cairn_log/core/bearings.py`
 - `src/cairn_log/core/biometrics.py`
+- `src/cairn_log/core/day_selectors.py`
 - `src/cairn_log/core/descriptions.py`
 - `src/cairn_log/core/energy.py`
 - `src/cairn_log/core/energy_scenarios.py`
@@ -225,13 +226,16 @@ Every module and asset inside `src/cairn_log/` belongs to one of the seven archi
 - `src/cairn_log/core/media_io.py`
 - `src/cairn_log/core/pack_state.py`
 - `src/cairn_log/core/photo_sources.py`
+- `src/cairn_log/core/route_synth.py`
 - `src/cairn_log/core/summaries.py`
 - `src/cairn_log/core/telemetry_db.py`
+- `src/cairn_log/core/telemetry_schema.py`
 - `src/cairn_log/core/telemetry_slices.py`
 - `src/cairn_log/core/trip_plan.py`
 - `src/cairn_log/core/tz_history.py`
 - `src/cairn_log/core/weather.py`
 - `src/cairn_log/domain/__init__.py`
+- `src/cairn_log/domain/bio_resolution.py`
 - `src/cairn_log/domain/constants.py`
 - `src/cairn_log/domain/geo.py`
 - `src/cairn_log/domain/telemetry_models.py`
@@ -262,6 +266,7 @@ Every module and asset inside `src/cairn_log/` belongs to one of the seven archi
 - `src/cairn_log/renderers/map_contours.py`
 - `src/cairn_log/renderers/map_decorations.py`
 - `src/cairn_log/renderers/markdown_reports.py`
+- `src/cairn_log/renderers/telemetry_exports.py`
 - `src/cairn_log/services/__init__.py`
 - `src/cairn_log/services/dem.py`
 - `src/cairn_log/services/exiftool.py`

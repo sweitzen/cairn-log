@@ -13,22 +13,17 @@ from __future__ import annotations
 import csv
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
-from cairn_log.config import CairnConfig
-from cairn_log.core.gpx_io import load_gpx_dir_resolved
-from cairn_log.core.telemetry_db import TelemetryDB
 from cairn_log.domain.telemetry_models import (
     BioActivityRow,
     BioSampleRow,
     BioSleepRow,
     BioStepRow,
     WeatherRow,
-    dt_to_utc_ms,
     iso_to_utc_ms,
     utc_ms_to_iso,
 )
-from cairn_log.domain.time_windows import HOUR_MS, local_day_bounds_utc
 
 WEATHER_SLICE_FILENAME = "weather_samples.csv"
 
@@ -54,8 +49,13 @@ def _opt_int(row: dict[str, Any], *candidates: str) -> int | None:
     return int(round(float(raw))) if raw else None
 
 
-def load_weather_slice_csv(slice_csv: Path) -> list[WeatherRow]:
-    """Read tall UTC ``weather_samples.csv`` rows from ``trips/<slug>/weather/``."""
+def load_weather_slice_csv(
+    slice_csv: Path,
+    *,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
+) -> list[WeatherRow]:
+    """Read tall UTC ``weather_samples.csv`` rows optionally filtered to ``[start_ms, end_ms]``."""
     rows: list[WeatherRow] = []
     with slice_csv.open("r", encoding="utf-8-sig", newline="") as handle:
         for rec in csv.DictReader(handle):
@@ -65,54 +65,41 @@ def load_weather_slice_csv(slice_csv: Path) -> list[WeatherRow]:
             rh_s = _csv_col(rec, "Relative_Humidity", "rh_pct")
             if ts_s and dev_s and tf_s and rh_s:
                 try:
-                    rows.append(WeatherRow(dev_s, iso_to_utc_ms(ts_s), float(tf_s), float(rh_s)))
+                    ts_ms = iso_to_utc_ms(ts_s)
+                    temp_f = float(tf_s)
+                    rh_pct = float(rh_s)
                 except ValueError:
                     continue
+                if not (math.isfinite(temp_f) and math.isfinite(rh_pct)):
+                    continue
+                if start_ms is not None and ts_ms < start_ms:
+                    continue
+                if end_ms is not None and ts_ms > end_ms:
+                    continue
+                rows.append(WeatherRow(dev_s, ts_ms, temp_f, rh_pct))
     return rows
 
 
-def write_weather_slice_csv(cfg: CairnConfig, *, tracks: list[dict[str, Any]] | None = None) -> Path | None:
-    """Export tall UTC ``trips/<slug>/weather/weather_samples.csv`` with indoor calibration window."""
-    resolved = tracks if tracks is not None else load_gpx_dir_resolved(cfg.paths.gpx_dir, cfg)
-    if not resolved:
-        return None
-    dates = sorted({str(t["date_local"]) for t in resolved})
-    s_utc, _ = local_day_bounds_utc(dates[0], cfg.trip.tz)
-    _, e_utc = local_day_bounds_utc(dates[-1], cfg.trip.tz)
-    s_ms = dt_to_utc_ms(s_utc) - 12 * HOUR_MS
-    e_ms = dt_to_utc_ms(e_utc) + 12 * HOUR_MS
-
-    db_path = cfg.paths.shared_telemetry_db
-    if not db_path.is_file():
-        existing = cfg.paths.weather_dir / WEATHER_SLICE_FILENAME
-        return existing if existing.is_file() else None
-
-    with TelemetryDB(db_path, create=False) as db:
-        pad_ms = 10 * 86_400_000
-        all_near = db.query_weather_samples(start_ms=s_ms - pad_ms, end_ms=e_ms + pad_ms)
-
-    trip_rows = [r for r in all_near if s_ms <= r.ts_ms <= e_ms]
-    if not trip_rows:
-        return None
-    outside_rows = [r for r in all_near if r.ts_ms > e_ms + 6 * HOUR_MS][:4000]
-    if len(outside_rows) < 200:
-        outside_rows = [r for r in all_near if r.ts_ms < s_ms - 6 * HOUR_MS][-4000:]
-
-    combined = sorted(trip_rows + outside_rows, key=lambda r: (r.ts_ms, r.device_id))
-    out_csv = cfg.paths.weather_dir / WEATHER_SLICE_FILENAME
+def write_weather_slice_rows(out_csv: Path, rows: Sequence[WeatherRow]) -> Path:
+    """Serialize pre-resolved ``WeatherRow`` items to tall UTC ``weather_samples.csv``."""
+    ordered = sorted(rows, key=lambda r: (r.ts_ms, r.device_id))
     out_csv.parent.mkdir(parents=True, exist_ok=True)
     with out_csv.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle)
         writer.writerow(["Timestamp", "Device", "Temperature_Fahrenheit", "Relative_Humidity"])
-        for row in combined:
+        for row in ordered:
             writer.writerow([utc_ms_to_iso(row.ts_ms), row.device_id, f"{row.temp_f:.2f}", f"{row.rh_pct:.1f}"])
     return out_csv
 
 
+
 def load_biometrics_slices_dir(
     bdir: Path,
+    *,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
 ) -> tuple[list[BioStepRow], list[BioSampleRow], list[BioSleepRow], list[BioActivityRow]] | None:
-    """Read tall UTC CSV slices from ``trips/<slug>/biometrics/`` if any exist."""
+    """Read tall UTC CSV slices from ``trips/<slug>/biometrics/`` filtered to ``[start_ms, end_ms]``."""
     steps_csv = bdir / "biometrics_steps.csv"
     samples_csv = bdir / "biometrics_samples.csv"
     sleep_csv = bdir / "biometrics_sleep.csv"
@@ -135,10 +122,17 @@ def load_biometrics_slices_dir(
                 if s_utc and e_utc and src and cnt:
                     try:
                         f_cnt = float(cnt)
-                        if math.isfinite(f_cnt):
-                            steps.append(BioStepRow(iso_to_utc_ms(s_utc), iso_to_utc_ms(e_utc), src, int(f_cnt)))
+                        s_ms = iso_to_utc_ms(s_utc)
+                        e_ms = iso_to_utc_ms(e_utc)
                     except ValueError:
                         continue
+                    if not math.isfinite(f_cnt):
+                        continue
+                    if start_ms is not None and e_ms <= start_ms:
+                        continue
+                    if end_ms is not None and s_ms >= end_ms:
+                        continue
+                    steps.append(BioStepRow(s_ms, e_ms, src, int(f_cnt)))
     if samples_csv.is_file():
         with samples_csv.open("r", encoding="utf-8-sig", newline="") as f:
             for row in csv.DictReader(f):
@@ -149,10 +143,16 @@ def load_biometrics_slices_dir(
                 if t_utc and src and metric and val:
                     try:
                         f_val = float(val)
-                        if math.isfinite(f_val):
-                            samples.append(BioSampleRow(iso_to_utc_ms(t_utc), src, metric, f_val))
+                        t_ms = iso_to_utc_ms(t_utc)
                     except ValueError:
                         continue
+                    if not math.isfinite(f_val):
+                        continue
+                    if start_ms is not None and t_ms < start_ms:
+                        continue
+                    if end_ms is not None and t_ms > end_ms:
+                        continue
+                    samples.append(BioSampleRow(t_ms, src, metric, f_val))
     if sleep_csv.is_file():
         with sleep_csv.open("r", encoding="utf-8-sig", newline="") as f:
             for row in csv.DictReader(f):
@@ -162,9 +162,15 @@ def load_biometrics_slices_dir(
                 stage = _csv_col(row, "Stage", "stage")
                 if s_utc and e_utc and src and stage:
                     try:
-                        sleep.append(BioSleepRow(iso_to_utc_ms(s_utc), iso_to_utc_ms(e_utc), src, stage))
+                        s_ms = iso_to_utc_ms(s_utc)
+                        e_ms = iso_to_utc_ms(e_utc)
                     except ValueError:
                         continue
+                    if start_ms is not None and e_ms <= start_ms:
+                        continue
+                    if end_ms is not None and s_ms >= end_ms:
+                        continue
+                    sleep.append(BioSleepRow(s_ms, e_ms, src, stage))
     if acts_csv.is_file():
         with acts_csv.open("r", encoding="utf-8-sig", newline="") as f:
             for row in csv.DictReader(f):
@@ -174,12 +180,18 @@ def load_biometrics_slices_dir(
                 e_utc = _csv_col(row, "End_UTC", "end_time_utc")
                 if act_id and src and s_utc and e_utc:
                     try:
+                        s_ms = iso_to_utc_ms(s_utc)
+                        e_ms = iso_to_utc_ms(e_utc)
+                        if start_ms is not None and e_ms < start_ms:
+                            continue
+                        if end_ms is not None and s_ms > end_ms:
+                            continue
                         acts.append(
                             BioActivityRow(
                                 activity_id=act_id,
                                 source=src,
-                                start_ms=iso_to_utc_ms(s_utc),
-                                end_ms=iso_to_utc_ms(e_utc),
+                                start_ms=s_ms,
+                                end_ms=e_ms,
                                 sport=_csv_col(row, "Sport", "sport") or None,
                                 sub_sport=_csv_col(row, "Sub_Sport", "sub_sport") or None,
                                 pack_weight_kg=_opt_float(row, "Pack_Weight_kg", "pack_weight_kg"),

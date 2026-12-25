@@ -3,26 +3,27 @@ cairn-log :: Travel Timezone Window Inference & Resolution (`tz_history.py`)
 ============================================================================
 
 Infers historical travel timezone windows from Google Maps ``Timeline.json``
-(distinguishing real geographic travel from seasonal home DST transitions) and
-merges them with ``shared/timezone_windows.yml``, ``config.yml``/``user.yml``
-windows, and CLI ``--tz-window`` overrides.
+via ``cairn_log.adapters.google_timeline`` (distinguishing real geographic
+travel from seasonal home DST transitions) and merges them with
+``shared/timezone_windows.yml``, per-domain config windows, and CLI
+``--tz-window`` overrides.
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone, tzinfo
-import json
 from pathlib import Path
+from typing import Sequence
 
+from cairn_log.adapters.google_timeline import extract_timeline_offset_points
 from cairn_log.config import CairnConfig
-from cairn_log.domain.telemetry_models import parse_iso_utc
 from cairn_log.domain.time_windows import (
     TravelTzWindow,
     parse_tz_window_spec,
     parse_window_bound,
     resolve_timezone,
 )
-from cairn_log.domain.yaml_io import load_yaml_file
+from cairn_log.domain.yaml_io import coerce_yaml_finite_float, load_yaml_file
 
 
 def _offset_min_label(offset_min: int) -> tuple[tzinfo, str]:
@@ -42,31 +43,9 @@ def extract_timeline_tz_windows(
     """Infer snappable ``TravelTzWindow`` spans from ``Timeline.json`` where local offset != ``home_tz``."""
     if timeline_path is None or not timeline_path.is_file():
         return []
-    try:
-        payload = json.loads(timeline_path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return []
-
-    segments = payload.get("semanticSegments") if isinstance(payload, dict) else (payload if isinstance(payload, list) else None)
-    if not isinstance(segments, list):
-        return []
-
-    points: list[tuple[datetime, int]] = []
-    for seg in segments:
-        if not isinstance(seg, dict):
-            continue
-        s_utc = parse_iso_utc(seg.get("startTime"))
-        e_utc = parse_iso_utc(seg.get("endTime"))
-        s_off = seg.get("startTimeTimezoneUtcOffsetMinutes")
-        e_off = seg.get("endTimeTimezoneUtcOffsetMinutes")
-        if s_utc is not None and isinstance(s_off, (int, float)):
-            points.append((s_utc, int(s_off)))
-        if e_utc is not None and isinstance(e_off, (int, float)):
-            points.append((e_utc, int(e_off)))
-
+    points = extract_timeline_offset_points(timeline_path)
     if not points:
         return []
-    points.sort(key=lambda item: item[0])
 
     windows: list[TravelTzWindow] = []
     active_off: int | None = None
@@ -159,7 +138,11 @@ def load_shared_timezone_windows(yaml_path: Path | None) -> list[TravelTzWindow]
             s_raw = str(entry.get("start") or "").strip()
             e_raw = str(entry.get("end") or "").strip()
             tz_raw = str(entry.get("timezone") or "").strip()
-            fb_off = float(entry["fallback_offset_hours"]) if entry.get("fallback_offset_hours") is not None else 0.0
+            fb_off = (
+                coerce_yaml_finite_float(entry["fallback_offset_hours"], "timezone_windows.fallback_offset_hours")
+                if entry.get("fallback_offset_hours") is not None
+                else 0.0
+            )
             if s_raw and e_raw and tz_raw:
                 tz_obj = resolve_timezone(tz_raw, fb_off)
                 windows.append(
@@ -177,32 +160,44 @@ def load_shared_timezone_windows(yaml_path: Path | None) -> list[TravelTzWindow]
 def resolve_combined_tz_windows(
     cfg: CairnConfig,
     *,
-    cli_specs: list[str] | tuple[str, ...] = (),
+    cli_specs: Sequence[str] | None = None,
     use_timeline: bool = True,
+    base_tz: tzinfo | None = None,
+    config_specs: Sequence[str] | None = None,
+    include_auto_timeline: bool = True,
 ) -> tuple[list[TravelTzWindow], list[str]]:
-    """Combine Timeline, ``shared/timezone_windows.yml``, config, and CLI windows in precedence order."""
-    home_tz = cfg.biometrics.libreview.home_tz
+    """Combine CLI, domain config, ``shared/timezone_windows.yml``, and Timeline windows for ``base_tz``."""
+    eff_base_tz = base_tz if base_tz is not None else cfg.biometrics.libreview.home_tz
+    eff_cfg_specs = tuple(
+        cfg.biometrics.libreview.timezone_windows if config_specs is None else config_specs
+    )
+    clean_cli = tuple(cli_specs or ())
+
     combined: list[TravelTzWindow] = []
     sources_used: list[str] = []
 
-    # Higher-priority explicit windows come first so ``_tz_for_naive`` hits them before Timeline windows
-    if cli_specs:
-        for spec in cli_specs:
+    if clean_cli:
+        for spec in clean_cli:
             combined.append(parse_tz_window_spec(spec))
-        sources_used.append(f"CLI ({len(cli_specs)})")
+        sources_used.append(f"CLI ({len(clean_cli)})")
 
-    if cfg.biometrics.libreview.timezone_windows:
-        for spec in cfg.biometrics.libreview.timezone_windows:
+    if eff_cfg_specs:
+        for spec in eff_cfg_specs:
             combined.append(parse_tz_window_spec(spec))
-        sources_used.append(f"config ({len(cfg.biometrics.libreview.timezone_windows)})")
+        sources_used.append(f"config ({len(eff_cfg_specs)})")
 
     shared_wins = load_shared_timezone_windows(cfg.paths.shared_timezone_windows)
     if shared_wins:
         combined.extend(shared_wins)
         sources_used.append(f"shared_yml ({len(shared_wins)})")
 
-    if use_timeline and cfg.paths.timeline_json is not None and cfg.paths.timeline_json.is_file():
-        tl_wins = extract_timeline_tz_windows(cfg.paths.timeline_json, home_tz)
+    if (
+        use_timeline
+        and include_auto_timeline
+        and cfg.paths.timeline_json is not None
+        and cfg.paths.timeline_json.is_file()
+    ):
+        tl_wins = extract_timeline_tz_windows(cfg.paths.timeline_json, eff_base_tz)
         if tl_wins:
             combined.extend(tl_wins)
             sources_used.append(f"Timeline.json ({len(tl_wins)})")

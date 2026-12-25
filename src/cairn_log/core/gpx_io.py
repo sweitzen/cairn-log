@@ -17,14 +17,15 @@ from __future__ import annotations
 import bisect
 from collections import defaultdict
 import csv
-from datetime import timezone
+from datetime import datetime, timezone
 import math
 from pathlib import Path
+import statistics
 import re
 from typing import Any
 
 from cairn_log.config import CairnConfig
-from cairn_log.domain.geo import FT_PER_M, extract_date_str, haversine_m, m_to_ft, m_to_mi
+from cairn_log.domain.geo import FT_PER_M, extract_date_str, haversine_ft, haversine_m, m_to_ft, m_to_mi
 
 ACRONYM_TOKENS: frozenset[str] = frozenset({
     "TH", "NP", "NM", "SP", "NF", "BLM", "NWR", "NHS", "NRA", "US", "AZ", "UT", "CO", "CA",
@@ -521,7 +522,7 @@ def interpolate_gpx(gpx_dict: dict[str, Any], ts: float) -> dict[str, Any]:
 
 
 def slice_gpx_points_for_unit(gpx_dict: dict[str, Any], unit: dict[str, Any]) -> list[dict[str, Any]]:
-    """Extract trackpoints covering ``unit``'s ``[ts_start, ts_end]`` window with interpolated endpoints."""
+    """Extract timestamped trackpoints covering ``unit``'s ``[ts_start, ts_end]`` window with interpolated endpoints."""
     if unit.get("is_offsite") or unit.get("phase_str") in ("PRE", "POST"):
         return []
     items = unit.get("prepared_items") or unit.get("items") or []
@@ -537,16 +538,24 @@ def slice_gpx_points_for_unit(gpx_dict: dict[str, Any], unit: dict[str, Any]) ->
     eff_t1 = min(t1, float(pts[-1]["ts"]))
     start_i = interpolate_gpx(gpx_dict, eff_t0)
     end_i = interpolate_gpx(gpx_dict, eff_t1)
-    interior = [p for p in pts if eff_t0 < p["ts"] < eff_t1]
-
-    sliced: list[dict[str, Any]] = [
-        {"lat": start_i["gpx_lat"], "lon": start_i["gpx_lon"], "smooth_ele_ft": start_i["ele_ft"], "cum_mi": start_i["cum_mi"], "ts": eff_t0}
+    interior = [
+        p if p.get("time_utc") is not None else {**p, "time_utc": datetime.fromtimestamp(float(p["ts"]), tz=timezone.utc)}
+        for p in pts
+        if eff_t0 < p["ts"] < eff_t1
     ]
+
+    sliced: list[dict[str, Any]] = [{
+        "lat": start_i["gpx_lat"], "lon": start_i["gpx_lon"],
+        "smooth_ele_ft": start_i["ele_ft"], "cum_mi": start_i["cum_mi"],
+        "ts": eff_t0, "time_utc": datetime.fromtimestamp(eff_t0, tz=timezone.utc),
+    }]
     sliced.extend(interior)
     if eff_t1 > eff_t0:
-        sliced.append(
-            {"lat": end_i["gpx_lat"], "lon": end_i["gpx_lon"], "smooth_ele_ft": end_i["ele_ft"], "cum_mi": end_i["cum_mi"], "ts": eff_t1}
-        )
+        sliced.append({
+            "lat": end_i["gpx_lat"], "lon": end_i["gpx_lon"],
+            "smooth_ele_ft": end_i["ele_ft"], "cum_mi": end_i["cum_mi"],
+            "ts": eff_t1, "time_utc": datetime.fromtimestamp(eff_t1, tz=timezone.utc),
+        })
     return sliced
 
 
@@ -579,3 +588,82 @@ def load_optional_waypoints(waypoints_csv: Path | None) -> list[dict[str, Any]]:
     except OSError:
         return []
     return out
+
+
+def estimate_best_clock_offset_sec(
+    geotagged_items: list[dict[str, Any]],
+    gpx: dict[str, Any],
+) -> tuple[int, float]:
+    """Grid-search camera clock offsets in ``[-600, +600]`` seconds minimizing median spatial error."""
+    if not geotagged_items:
+        return 0, 0.0
+
+    def _median_err_ft(offset_s: int) -> float:
+        """Compute median photo-to-GPX spatial error (ft) at ``offset_s`` seconds."""
+        return statistics.median(
+            haversine_ft(float(it["exif_lat"]), float(it["exif_lon"]), pos["gpx_lat"], pos["gpx_lon"])
+            for it in geotagged_items
+            for pos in (interpolate_gpx(gpx, float(it["ts"]) + offset_s),)
+        )
+
+    best_offset = 0
+    best_med = _median_err_ft(0)
+    for cand in range(-600, 601, 15):
+        if cand == 0:
+            continue
+        med = _median_err_ft(cand)
+        if med + 1e-6 < best_med or (abs(med - best_med) <= 1e-6 and abs(cand) < abs(best_offset)):
+            best_med = med
+            best_offset = cand
+    return best_offset, best_med
+
+
+def evaluate_photo_gpx_alignment(
+    target_dates: list[str],
+    gpx_by_date: dict[str, dict[str, Any]],
+    items_by_date: dict[str, list[dict[str, Any]]],
+    *,
+    outlier_ft: float,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Compute per-day photo-to-GPX spatial error summaries, clock-skew hints, and outlier records."""
+    day_rows: list[dict[str, Any]] = []
+    outliers: list[dict[str, Any]] = []
+
+    for d_str in target_dates:
+        gpx = gpx_by_date.get(d_str)
+        day_items = items_by_date.get(d_str, [])
+        geo_items = [it for it in day_items if it.get("exif_lat") is not None and it.get("exif_lon") is not None]
+        if gpx is None:
+            day_rows.append({
+                "date_str": d_str, "gpx_filename": None,
+                "media_count": len(day_items), "geotagged_count": len(geo_items),
+                "median_err_ft": None, "max_err_ft": None, "outlier_count": None,
+                "best_offset_sec": 0, "best_median_ft": 0.0,
+            })
+            continue
+
+        errs: list[float] = []
+        day_outliers = 0
+        for it in geo_items:
+            interp = interpolate_gpx(gpx, float(it["ts"]))
+            err = haversine_ft(float(it["exif_lat"]), float(it["exif_lon"]), interp["gpx_lat"], interp["gpx_lon"])
+            errs.append(err)
+            if err > outlier_ft:
+                day_outliers += 1
+                outliers.append({
+                    "date_str": d_str, "filename": str(it["filename"]),
+                    "time_local": it["time_local"], "error_ft": err,
+                    "phase": str(interp["phase"]), "nearest_gap_sec": float(interp["nearest_gap_sec"]),
+                })
+
+        best_off, best_med = estimate_best_clock_offset_sec(geo_items, gpx)
+        day_rows.append({
+            "date_str": d_str, "gpx_filename": str(gpx["filename"]),
+            "media_count": len(day_items), "geotagged_count": len(geo_items),
+            "median_err_ft": statistics.median(errs) if errs else None,
+            "max_err_ft": max(errs) if errs else None,
+            "outlier_count": day_outliers,
+            "best_offset_sec": best_off, "best_median_ft": best_med,
+        })
+
+    return day_rows, outliers

@@ -12,7 +12,6 @@ from __future__ import annotations
 
 from cairn_log.adapters.garmin_fit import (
     GarminFitParseResult,
-    export_garmin_track_to_gpx,
     is_garmin_fit_file,
     parse_garmin_fit_file,
     parse_garmin_fit_messages,
@@ -54,7 +53,6 @@ __all__ = [
     "TimelineLoadResult",
     "TimelinePoint",
     "TimelineVisit",
-    "export_garmin_track_to_gpx",
     "is_garmin_fit_file",
     "is_google_fit_takeout_zip",
     "is_govee_csv_file",

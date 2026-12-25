@@ -15,7 +15,6 @@ and optional biometrics (steps, HR, Garmin FIT session calories) via:
 
 from __future__ import annotations
 
-import csv
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,11 +38,8 @@ from cairn_log.core.pack_state import (
 )
 from cairn_log.domain.constants import RESOLVED_ENERGY_FILENAME, RESOLVED_ENERGY_RELPATH
 from cairn_log.domain.geo import FT_PER_M, KG_PER_LB, m_to_mi
-from cairn_log.domain.telemetry_models import (
-    dt_to_utc_ms,
-    resample_steps_to_bins,
-    utc_ms_to_iso,
-)
+from cairn_log.domain.bio_resolution import resample_steps_to_bins
+from cairn_log.domain.telemetry_models import dt_to_utc_ms
 from cairn_log.domain.time_windows import iter_utc_hour_bins, local_day_bounds_utc, parse_local_hhmm
 from cairn_log.domain.yaml_io import dump_yaml_text
 
@@ -602,50 +598,3 @@ def save_resolved_energy_snapshot(
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(dump_yaml_text(payload), encoding="utf-8")
     return target
-
-
-def export_wide_energy_csv(report: TripEnergyReport, out_path: Path) -> Path:
-    """Export hourly metabolic burn, intake, balance, and pack-weight CSV to ``out_path``."""
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.writer(handle)
-        writer.writerow([
-            "timestamp_utc",
-            "date_local",
-            "hour_local",
-            "phase",
-            "trail_rest_kcal",
-            "trail_active_kcal",
-            "camp_rest_kcal",
-            "camp_active_kcal",
-            "tef_kcal",
-            "total_burn_kcal",
-            "intake_kcal",
-            "cum_balance_kcal",
-            "pack_weight_lb",
-            "base_weight_lb",
-            "food_rem_lb",
-            "trash_lb",
-            "water_lb",
-        ])
-        for r in report.hourly_rows:
-            writer.writerow([
-                utc_ms_to_iso(r.hour_start_ms),
-                r.date_str,
-                r.hour_local.strftime("%H:%M"),
-                r.phase,
-                f"{r.trail_rest_kcal:.2f}",
-                f"{r.trail_active_kcal:.2f}",
-                f"{r.camp_rest_kcal:.2f}",
-                f"{r.camp_active_kcal:.2f}",
-                f"{r.tef_kcal:.2f}",
-                f"{r.total_burn_kcal:.2f}",
-                f"{r.intake_kcal:.2f}",
-                f"{r.cum_balance_kcal:.1f}",
-                f"{r.pack_weight_lb:.2f}",
-                f"{r.base_weight_lb:.2f}",
-                f"{r.food_rem_lb:.2f}",
-                f"{r.trash_lb:.2f}",
-                f"{r.water_lb:.2f}",
-            ])
-    return out_path

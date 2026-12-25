@@ -16,6 +16,7 @@ from typing import Any
 from PIL import Image, ImageDraw, ImageOps
 
 from cairn_log.config import CairnConfig
+from cairn_log.core.media_io import ensure_heif_registered
 
 
 def render_unit_contact_sheet(
@@ -26,6 +27,7 @@ def render_unit_contact_sheet(
     cfg: CairnConfig,
 ) -> Path:
     """Render a labeled thumbnail grid JPEG for ``items`` in ``unit_id``."""
+    ensure_heif_registered()
     cs = cfg.contact_sheets
     cols = max(1, min(cs.columns, len(items)))
     rows = max(1, int(math.ceil(len(items) / float(cols))))

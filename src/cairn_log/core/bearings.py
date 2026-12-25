@@ -22,6 +22,8 @@ from typing import Any
 
 from PIL import ExifTags, Image
 
+from cairn_log.core.media_io import ensure_heif_registered
+
 COMPASS_16_DEG: dict[str, float] = {
     "n": 0.0,
     "north": 0.0,
@@ -137,6 +139,7 @@ def _token_to_degrees(token: str) -> float | None:
 
 def extract_exif_bearing(photo_path: Path) -> BearingSample | None:
     """Read ``EXIF:GPSImgDirection`` (GPS IFD tag 17) from ``photo_path`` when available."""
+    ensure_heif_registered()
     try:
         with Image.open(photo_path) as img:
             exif = img.getexif()
@@ -204,9 +207,14 @@ def resolve_item_bearings(
 ) -> list[BearingSample]:
     """Resolve 3-tier camera viewing bearings for a media item dictionary."""
     if item.get("kind") == "photo":
-        exif_b = extract_exif_bearing(item["path"])
-        if exif_b is not None:
-            return [exif_b]
+        if "exif_bearing_deg" in item:
+            cached_deg = item.get("exif_bearing_deg")
+            if cached_deg is not None:
+                return [BearingSample(bearing_deg=float(cached_deg) % 360.0, sweep_deg=36.0, source="exif")]
+        elif "path" in item:
+            exif_b = extract_exif_bearing(item["path"])
+            if exif_b is not None:
+                return [exif_b]
     if parse_captions and caption:
         cap_b = parse_caption_bearings(caption)
         if cap_b:

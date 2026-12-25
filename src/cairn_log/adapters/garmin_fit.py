@@ -5,8 +5,7 @@ cairn-log :: Garmin .FIT Binary & Message Adapter
 Maps Garmin activity and wellness ``.fit`` files into normalized ``TelemetryDB``
 value models, sanitizes FIT binary invalid-sentinel integers, computes net
 active calories (subtracting ``total_resting_calories`` when present), preserves
-sessionless record streams and per-activity-type cumulative step counters, and
-exports GPS-bearing sessions to standard GPX 1.1 files.
+sessionless record streams and per-activity-type cumulative step counters.
 """
 
 from __future__ import annotations
@@ -16,7 +15,6 @@ from datetime import date, datetime, timedelta, timezone, tzinfo
 import hashlib
 import math
 from pathlib import Path
-import re
 from typing import Any
 
 from cairn_log.domain.telemetry_models import (
@@ -180,39 +178,12 @@ def _match_record_activity_id(
     return nearest.activity_id
 
 
-def parse_garmin_fit_messages(
-    messages: dict[str, list[dict[str, Any]]],
-    *,
-    source_path: Path,
-    source_id: str = "garmin_watch",
-    local_tz: tzinfo = timezone.utc,
-) -> GarminFitParseResult:
-    """Map decoded Garmin FIT message dictionaries into normalized telemetry rows."""
-    model_name = _extract_garmin_model_name(messages)
-    dev = DeviceRecord(
-        device_id=source_id,
-        label=f"Garmin ({model_name})" if model_name else "Garmin Watch",
-        domain="biometrics",
-        vendor="garmin",
-        model=model_name,
-    )
-
+def _parse_session_messages(
+    sessions: list[dict[str, Any]],
+    source_id: str,
+) -> list[BioActivityRow]:
+    """Decode ``session_mesgs`` into normalized ``BioActivityRow`` summaries."""
     activities: list[BioActivityRow] = []
-    activity_records: list[BioActivityRecordRow] = []
-    samples_by_key: dict[tuple[int, str], BioSampleRow] = {}
-    sleep_rows: list[BioSleepRow] = []
-    daily_rows: list[BioDailyRow] = []
-
-    def _add_sample(ts_ms: int, metric: str, value: float) -> None:
-        """Record a deduplicated biometrics sample row."""
-        samples_by_key[(ts_ms, metric)] = BioSampleRow(
-            ts_ms=ts_ms,
-            source=source_id,
-            metric=metric,
-            value=round(value, 2),
-        )
-
-    sessions = messages.get("session_mesgs") or []
     for idx, sess in enumerate(sessions):
         start_ms = _fit_ts_to_ms(sess.get("start_time"))
         end_ms = _fit_ts_to_ms(sess.get("timestamp"))
@@ -236,106 +207,99 @@ def parse_garmin_fit_messages(
         avg_cad_raw = _clean_float(sess.get("avg_cadence") or sess.get("avg_running_cadence"), lo=1.0, hi=250.0)
         avg_cad_spm = round(avg_cad_raw * 2.0, 1) if avg_cad_raw is not None else None
 
-        activities.append(
-            BioActivityRow(
-                activity_id=act_id,
-                source=source_id,
-                start_ms=start_ms,
-                end_ms=end_ms,
-                sport=sport,
-                sub_sport=sub_sport,
-                pack_weight_kg=_clean_float(sess.get("pack_weight_kg"), lo=0.0, hi=120.0, sentinels=(65535.0,)),
-                distance_m=_clean_float(sess.get("total_distance"), lo=0.0, hi=1e7, sentinels=()),
-                ascent_m=_clean_float(sess.get("total_ascent"), lo=0.0, hi=50000.0, sentinels=(65535.0,)),
-                descent_m=_clean_float(sess.get("total_descent"), lo=0.0, hi=50000.0, sentinels=(65535.0,)),
-                active_kcal=net_cal,
-                avg_hr=_clean_uint8(sess.get("avg_heart_rate"), lo=25, hi=245),
-                max_hr=_clean_uint8(sess.get("max_heart_rate"), lo=25, hi=250),
-                avg_cadence_spm=avg_cad_spm,
-                avg_power_w=_clean_float(sess.get("avg_power"), lo=0.0, hi=3000.0, sentinels=(65535.0,)),
-                aerobic_te=_clean_float(sess.get("total_training_effect"), lo=0.0, hi=5.0),
-                anaerobic_te=_clean_float(sess.get("total_anaerobic_training_effect"), lo=0.0, hi=5.0),
-                training_load=_clean_float(sess.get("training_load_peak"), lo=0.0, hi=5000.0, sentinels=(65535.0,)),
-            )
-        )
+        activities.append(BioActivityRow(
+            activity_id=act_id,
+            source=source_id,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            sport=sport,
+            sub_sport=sub_sport,
+            pack_weight_kg=_clean_float(sess.get("pack_weight_kg"), lo=0.0, hi=120.0, sentinels=(65535.0,)),
+            distance_m=_clean_float(sess.get("total_distance"), lo=0.0, hi=1e7, sentinels=()),
+            ascent_m=_clean_float(sess.get("total_ascent"), lo=0.0, hi=50000.0, sentinels=(65535.0,)),
+            descent_m=_clean_float(sess.get("total_descent"), lo=0.0, hi=50000.0, sentinels=(65535.0,)),
+            active_kcal=net_cal,
+            avg_hr=_clean_uint8(sess.get("avg_heart_rate"), lo=25, hi=245),
+            max_hr=_clean_uint8(sess.get("max_heart_rate"), lo=25, hi=250),
+            avg_cadence_spm=avg_cad_spm,
+            avg_power_w=_clean_float(sess.get("avg_power"), lo=0.0, hi=3000.0, sentinels=(65535.0,)),
+            aerobic_te=_clean_float(sess.get("total_training_effect"), lo=0.0, hi=5.0),
+            anaerobic_te=_clean_float(sess.get("total_anaerobic_training_effect"), lo=0.0, hi=5.0),
+            training_load=_clean_float(sess.get("training_load_peak"), lo=0.0, hi=5000.0, sentinels=(65535.0,)),
+        ))
+    return activities
 
-    rec_mesgs = messages.get("record_mesgs") or []
+
+def _parse_record_messages(
+    rec_mesgs: list[dict[str, Any]],
+    activities: list[BioActivityRow],
+    source_path: Path,
+    source_id: str,
+    samples_by_key: dict[tuple[int, str], BioSampleRow],
+) -> list[BioActivityRecordRow]:
+    """Decode 1 Hz ``record_mesgs`` streams and synthesize a fallback parent activity when needed."""
+    activity_records: list[BioActivityRecordRow] = []
     fallback_act_id = f"fit_{hashlib.sha1(f'{source_id}|{source_path.name}'.encode('utf-8')).hexdigest()[:14]}"
-    if rec_mesgs:
-        for rec in rec_mesgs:
-            ts_ms = _fit_ts_to_ms(rec.get("timestamp"))
-            if ts_ms is None:
-                continue
-            lat = _semicircles_to_deg(rec.get("position_lat"), max_abs=90.0)
-            lon = _semicircles_to_deg(rec.get("position_long"), max_abs=180.0)
-            if lat is None:
-                lat = _clean_float(rec.get("lat"), lo=-90.0, hi=90.0, sentinels=(180.0,))
-            if lon is None:
-                lon = _clean_float(rec.get("lon"), lo=-180.0, hi=180.0, sentinels=())
 
-            hr = _clean_uint8(rec.get("heart_rate"), lo=25, hi=245)
-            if hr is not None:
-                _add_sample(ts_ms, "hr_bpm", float(hr))
+    for rec in rec_mesgs:
+        ts_ms = _fit_ts_to_ms(rec.get("timestamp"))
+        if ts_ms is None:
+            continue
+        lat = _semicircles_to_deg(rec.get("position_lat"), max_abs=90.0)
+        lon = _semicircles_to_deg(rec.get("position_long"), max_abs=180.0)
+        if lat is None:
+            lat = _clean_float(rec.get("lat"), lo=-90.0, hi=90.0, sentinels=(180.0,))
+        if lon is None:
+            lon = _clean_float(rec.get("lon"), lo=-180.0, hi=180.0, sentinels=())
 
-            cad_base = _clean_uint8(rec.get("cadence"), lo=0, hi=250)
-            if cad_base is not None:
-                frac = _clean_float(rec.get("fractional_cadence"), lo=0.0, hi=1.0, sentinels=(255.0,)) or 0.0
-                cad_spm: float | None = round((cad_base + frac) * 2.0, 1)
-            else:
-                cad_spm = None
+        hr = _clean_uint8(rec.get("heart_rate"), lo=25, hi=245)
+        if hr is not None:
+            samples_by_key[(ts_ms, "hr_bpm")] = BioSampleRow(ts_ms=ts_ms, source=source_id, metric="hr_bpm", value=round(float(hr), 2))
 
-            ele_m = _clean_float(
-                rec.get("enhanced_altitude", rec.get("altitude")),
-                lo=-500.0,
-                hi=9500.0,
-                sentinels=(65535.0,),
-            )
-            spd_mps = _clean_float(
-                rec.get("enhanced_speed", rec.get("speed")),
-                lo=0.0,
-                hi=120.0,
-                sentinels=(65535.0,),
-            )
-            pwr_w = _clean_float(rec.get("power"), lo=0.0, hi=3000.0, sentinels=(65535.0,))
-            grade_pct = _clean_float(rec.get("grade"), lo=-100.0, hi=100.0, sentinels=(65535.0,))
-            temp_c = _clean_float(rec.get("temperature"), lo=-60.0, hi=80.0, sentinels=(127.0, 255.0))
-            stam_pct = _clean_float(rec.get("stamina"), lo=0.0, hi=100.0, sentinels=(255.0,))
+        cad_base = _clean_uint8(rec.get("cadence"), lo=0, hi=250)
+        if cad_base is not None:
+            frac = _clean_float(rec.get("fractional_cadence"), lo=0.0, hi=1.0, sentinels=(255.0,)) or 0.0
+            cad_spm: float | None = round((cad_base + frac) * 2.0, 1)
+        else:
+            cad_spm = None
 
-            act_id_for_rec = _match_record_activity_id(ts_ms, activities, fallback_act_id)
-            activity_records.append(
-                BioActivityRecordRow(
-                    activity_id=act_id_for_rec,
-                    ts_ms=ts_ms,
-                    lat=lat,
-                    lon=lon,
-                    ele_m=ele_m,
-                    hr_bpm=hr,
-                    cadence_spm=cad_spm,
-                    speed_mps=spd_mps,
-                    power_w=pwr_w,
-                    grade_pct=grade_pct,
-                    temp_c=temp_c,
-                    stamina_pct=stam_pct,
-                )
-            )
+        activity_records.append(BioActivityRecordRow(
+            activity_id=_match_record_activity_id(ts_ms, activities, fallback_act_id),
+            ts_ms=ts_ms,
+            lat=lat,
+            lon=lon,
+            ele_m=_clean_float(rec.get("enhanced_altitude", rec.get("altitude")), lo=-500.0, hi=9500.0, sentinels=(65535.0,)),
+            hr_bpm=hr,
+            cadence_spm=cad_spm,
+            speed_mps=_clean_float(rec.get("enhanced_speed", rec.get("speed")), lo=0.0, hi=120.0, sentinels=(65535.0,)),
+            power_w=_clean_float(rec.get("power"), lo=0.0, hi=3000.0, sentinels=(65535.0,)),
+            grade_pct=_clean_float(rec.get("grade"), lo=-100.0, hi=100.0, sentinels=(65535.0,)),
+            temp_c=_clean_float(rec.get("temperature"), lo=-60.0, hi=80.0, sentinels=(127.0, 255.0)),
+            stamina_pct=_clean_float(rec.get("stamina"), lo=0.0, hi=100.0, sentinels=(255.0,)),
+        ))
 
-    # Synthesize a parent BioActivityRow when session_mesgs are absent so SQLite FK integrity holds
     if activity_records and not activities:
         rec_ts_all = [r.ts_ms for r in activity_records]
         rec_hrs_all = [r.hr_bpm for r in activity_records if r.hr_bpm is not None]
-        activities.append(
-            BioActivityRow(
-                activity_id=fallback_act_id,
-                source=source_id,
-                start_ms=min(rec_ts_all),
-                end_ms=max(rec_ts_all),
-                sport="activity",
-                avg_hr=int(round(sum(rec_hrs_all) / len(rec_hrs_all))) if rec_hrs_all else None,
-                max_hr=max(rec_hrs_all) if rec_hrs_all else None,
-            )
-        )
+        activities.append(BioActivityRow(
+            activity_id=fallback_act_id,
+            source=source_id,
+            start_ms=min(rec_ts_all),
+            end_ms=max(rec_ts_all),
+            sport="activity",
+            avg_hr=int(round(sum(rec_hrs_all) / len(rec_hrs_all))) if rec_hrs_all else None,
+            max_hr=max(rec_hrs_all) if rec_hrs_all else None,
+        ))
+    return activity_records
 
-    # Wellness monitoring messages (per-activity_type cumulative step counters + midnight resets)
+
+def _parse_monitoring_messages(
+    messages: dict[str, list[dict[str, Any]]],
+    source_id: str,
+    local_tz: tzinfo,
+    samples_by_key: dict[tuple[int, str], BioSampleRow],
+) -> list[BioStepRow]:
+    """Decode cumulative wellness ``monitoring_mesgs`` step counters (with midnight resets) and biometrics."""
     mon_mesgs = sorted(
         (m for m in (messages.get("monitoring_mesgs") or []) if _fit_ts_to_ms(m.get("timestamp")) is not None),
         key=lambda m: _fit_ts_to_ms(m.get("timestamp")) or 0,
@@ -348,6 +312,11 @@ def parse_garmin_fit_messages(
     watch_tz = _resolve_watch_local_tz(messages, local_tz)
     prev_mon_by_type: dict[str, tuple[int, int, date]] = {}
     steps_by_span: dict[tuple[int, int], int] = {}
+
+    def _put_sample(ts_ms: int, metric: str, val: float | None) -> None:
+        """Record a finite monitoring sample row into ``samples_by_key``."""
+        if val is not None:
+            samples_by_key[(ts_ms, metric)] = BioSampleRow(ts_ms=ts_ms, source=source_id, metric=metric, value=round(val, 2))
 
     for mon in mon_mesgs:
         ts_ms = _fit_ts_to_ms(mon.get("timestamp"))
@@ -387,32 +356,31 @@ def parse_garmin_fit_messages(
                         prev_mon_by_type[type_key] = (ts_ms, new_high_water, cur_eff_date)
 
         hr_mon = _clean_uint8(mon.get("heart_rate"), lo=25, hi=245)
-        if hr_mon is not None:
-            _add_sample(ts_ms, "hr_bpm", float(hr_mon))
-        stress = _clean_float(mon.get("stress"), lo=0.0, hi=100.0, sentinels=(255.0,))
-        if stress is not None:
-            _add_sample(ts_ms, "stress", stress)
-        bb = _clean_float(mon.get("body_battery"), lo=0.0, hi=100.0, sentinels=(127.0, 255.0))
-        if bb is not None:
-            _add_sample(ts_ms, "body_battery", bb)
-        spo2 = _clean_float(mon.get("spo2") or mon.get("pulse_ox"), lo=50.0, hi=100.0, sentinels=(255.0,))
-        if spo2 is not None:
-            _add_sample(ts_ms, "spo2_pct", spo2)
-        resp = _clean_float(mon.get("respiration_rate"), lo=4.0, hi=60.0, sentinels=(255.0, 65535.0))
-        if resp is not None:
-            _add_sample(ts_ms, "respiration_brpm", resp)
+        _put_sample(ts_ms, "hr_bpm", float(hr_mon) if hr_mon is not None else None)
+        _put_sample(ts_ms, "stress", _clean_float(mon.get("stress"), lo=0.0, hi=100.0, sentinels=(255.0,)))
+        _put_sample(ts_ms, "body_battery", _clean_float(mon.get("body_battery"), lo=0.0, hi=100.0, sentinels=(127.0, 255.0)))
+        _put_sample(ts_ms, "spo2_pct", _clean_float(mon.get("spo2") or mon.get("pulse_ox"), lo=50.0, hi=100.0, sentinels=(255.0,)))
+        _put_sample(ts_ms, "respiration_brpm", _clean_float(mon.get("respiration_rate"), lo=4.0, hi=60.0, sentinels=(255.0, 65535.0)))
 
-    steps = [
+    return [
         BioStepRow(start_ms=s0, end_ms=s1, source=source_id, steps=cnt)
         for (s0, s1), cnt in sorted(steps_by_span.items())
     ]
 
+
+def _parse_hrv_sleep_and_daily_messages(
+    messages: dict[str, list[dict[str, Any]]],
+    source_id: str,
+    samples_by_key: dict[tuple[int, str], BioSampleRow],
+) -> tuple[list[BioSleepRow], list[BioDailyRow]]:
+    """Decode ``hrv_value_mesgs``, ``sleep_level_mesgs``, and ``daily_summary_mesgs`` records."""
     for hrv in messages.get("hrv_value_mesgs") or []:
         ts_ms = _fit_ts_to_ms(hrv.get("timestamp"))
         val = _clean_float(hrv.get("value"), lo=5.0, hi=300.0, sentinels=(65535.0,))
         if ts_ms is not None and val is not None:
-            _add_sample(ts_ms, "hrv_ms", val)
+            samples_by_key[(ts_ms, "hrv_ms")] = BioSampleRow(ts_ms=ts_ms, source=source_id, metric="hrv_ms", value=round(val, 2))
 
+    sleep_rows: list[BioSleepRow] = []
     sleep_evts = sorted(
         (m for m in (messages.get("sleep_level_mesgs") or []) if _fit_ts_to_ms(m.get("timestamp")) is not None),
         key=lambda m: _fit_ts_to_ms(m.get("timestamp")) or 0,
@@ -426,6 +394,7 @@ def parse_garmin_fit_messages(
         stage = raw_lvl if raw_lvl in ("light", "deep", "rem") else "sleep"
         sleep_rows.append(BioSleepRow(start_ms=s0, end_ms=s1, source=source_id, stage=stage))
 
+    daily_rows: list[BioDailyRow] = []
     for ds in messages.get("daily_summary_mesgs") or []:
         d_loc = str(ds.get("date_local") or "").strip()
         if not d_loc:
@@ -434,23 +403,48 @@ def parse_garmin_fit_messages(
                 d_loc = utc_ms_to_dt(ts_d).strftime("%Y-%m-%d")
         if not d_loc:
             continue
-        daily_rows.append(
-            BioDailyRow(
-                date_local=d_loc,
-                source=source_id,
-                resting_hr=_clean_uint8(ds.get("resting_heart_rate"), lo=25, hi=150),
-                hrv_avg_ms=_clean_float(ds.get("hrv_avg_ms"), lo=5.0, hi=300.0, sentinels=(65535.0,)),
-                hrv_status=str(ds["hrv_status"]) if ds.get("hrv_status") else None,
-                sleep_score=_clean_uint8(ds.get("sleep_score"), lo=0, hi=100),
-                bb_min=_clean_uint8(ds.get("bb_min"), lo=0, hi=100),
-                bb_max=_clean_uint8(ds.get("bb_max"), lo=0, hi=100),
-                stress_avg=_clean_uint8(ds.get("stress_avg"), lo=0, hi=100),
-                training_readiness=_clean_uint8(ds.get("training_readiness"), lo=0, hi=100),
-                vo2_max=_clean_float(ds.get("vo2_max"), lo=10.0, hi=95.0),
-                active_kcal=_clean_kcal_int(ds.get("active_kcal"), hi=50000.0),
-                bmr_kcal=_clean_kcal_int(ds.get("bmr_kcal"), hi=20000.0),
-            )
-        )
+        daily_rows.append(BioDailyRow(
+            date_local=d_loc,
+            source=source_id,
+            resting_hr=_clean_uint8(ds.get("resting_heart_rate"), lo=25, hi=150),
+            hrv_avg_ms=_clean_float(ds.get("hrv_avg_ms"), lo=5.0, hi=300.0, sentinels=(65535.0,)),
+            hrv_status=str(ds["hrv_status"]) if ds.get("hrv_status") else None,
+            sleep_score=_clean_uint8(ds.get("sleep_score"), lo=0, hi=100),
+            bb_min=_clean_uint8(ds.get("bb_min"), lo=0, hi=100),
+            bb_max=_clean_uint8(ds.get("bb_max"), lo=0, hi=100),
+            stress_avg=_clean_uint8(ds.get("stress_avg"), lo=0, hi=100),
+            training_readiness=_clean_uint8(ds.get("training_readiness"), lo=0, hi=100),
+            vo2_max=_clean_float(ds.get("vo2_max"), lo=10.0, hi=95.0),
+            active_kcal=_clean_kcal_int(ds.get("active_kcal"), hi=50000.0),
+            bmr_kcal=_clean_kcal_int(ds.get("bmr_kcal"), hi=20000.0),
+        ))
+    return sleep_rows, daily_rows
+
+
+def parse_garmin_fit_messages(
+    messages: dict[str, list[dict[str, Any]]],
+    *,
+    source_path: Path,
+    source_id: str = "garmin_watch",
+    local_tz: tzinfo = timezone.utc,
+) -> GarminFitParseResult:
+    """Map decoded Garmin FIT message dictionaries into normalized telemetry rows."""
+    model_name = _extract_garmin_model_name(messages)
+    dev = DeviceRecord(
+        device_id=source_id,
+        label=f"Garmin ({model_name})" if model_name else "Garmin Watch",
+        domain="biometrics",
+        vendor="garmin",
+        model=model_name,
+    )
+
+    samples_by_key: dict[tuple[int, str], BioSampleRow] = {}
+    activities = _parse_session_messages(messages.get("session_mesgs") or [], source_id)
+    activity_records = _parse_record_messages(
+        messages.get("record_mesgs") or [], activities, source_path, source_id, samples_by_key
+    )
+    steps = _parse_monitoring_messages(messages, source_id, local_tz, samples_by_key)
+    sleep_rows, daily_rows = _parse_hrv_sleep_and_daily_messages(messages, source_id, samples_by_key)
 
     sample_list = sorted(samples_by_key.values(), key=lambda s: (s.ts_ms, s.metric))
     all_ts: list[int] = [r.ts_ms for r in activity_records] + [s.ts_ms for s in sample_list]
@@ -493,64 +487,3 @@ def parse_garmin_fit_file(
     decoder = Decoder(stream)
     messages, _errors = decoder.read()
     return parse_garmin_fit_messages(messages, source_path=path, source_id=source_id, local_tz=local_tz)
-
-
-def export_garmin_track_to_gpx(
-    parsed: GarminFitParseResult,
-    out_dir: Path,
-    local_tz: tzinfo = timezone.utc,
-) -> Path | None:
-    """Serialize GPS-bearing ``activity_records`` into GPX 1.1 with one ``<trkseg>`` per session."""
-    by_act: dict[str, list[BioActivityRecordRow]] = {}
-    for rec in parsed.activity_records:
-        if rec.lat is not None and rec.lon is not None:
-            by_act.setdefault(rec.activity_id, []).append(rec)
-
-    ordered_groups = sorted(
-        (grp for grp in by_act.values() if len(grp) >= 2),
-        key=lambda grp: grp[0].ts_ms,
-    )
-    if not ordered_groups:
-        return None
-
-    import gpxpy.gpx
-
-    first_act_id = ordered_groups[0][0].activity_id
-    act_by_id = {a.activity_id: a for a in parsed.activities}
-    first_act = act_by_id.get(first_act_id) or (parsed.activities[0] if parsed.activities else None)
-    sport = "activity"
-    if first_act is not None and first_act.sport:
-        sport = re.sub(r"[^a-z0-9]+", "-", first_act.sport.lower()).strip("-") or "activity"
-
-    first_local = utc_ms_to_dt(ordered_groups[0][0].ts_ms).astimezone(local_tz)
-    compact_date = first_local.strftime("%Y%m%d")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / f"garmin-{compact_date}-{sport}.gpx"
-    if out_path.exists():
-        t_tok = first_local.strftime("%H%M")
-        out_path = out_dir / f"garmin-{compact_date}-{t_tok}-{sport}.gpx"
-
-    gpx = gpxpy.gpx.GPX()
-    gpx.creator = "Garmin Watch (cairn-log FIT export)"
-    gpx.name = f"{first_local:%Y-%m-%d} Garmin {sport.title()}"
-    trk = gpxpy.gpx.GPXTrack(name=gpx.name)
-    prev_dt: datetime | None = None
-    for grp in ordered_groups:
-        seg = gpxpy.gpx.GPXTrackSegment()
-        for rec in grp:
-            dt_u = utc_ms_to_dt(rec.ts_ms)
-            if prev_dt is not None and dt_u <= prev_dt:
-                dt_u = prev_dt + timedelta(milliseconds=10)
-            prev_dt = dt_u
-            seg.points.append(
-                gpxpy.gpx.GPXTrackPoint(
-                    latitude=round(float(rec.lat), 7),
-                    longitude=round(float(rec.lon), 7),
-                    elevation=round(float(rec.ele_m), 2) if rec.ele_m is not None else None,
-                    time=dt_u,
-                )
-            )
-        trk.segments.append(seg)
-    gpx.tracks.append(trk)
-    out_path.write_text(gpx.to_xml(version="1.1"), encoding="utf-8")
-    return out_path

@@ -16,10 +16,10 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import fnmatch
+import hashlib
 from pathlib import Path
 
 from cairn_log.adapters.garmin_fit import (
-    export_garmin_track_to_gpx,
     is_garmin_fit_file,
     parse_garmin_fit_file,
 )
@@ -39,9 +39,10 @@ from cairn_log.adapters.libreview import (
     parse_libreview_csv,
 )
 from cairn_log.config import CairnConfig
+from cairn_log.core.route_synth import export_garmin_track_to_gpx
 from cairn_log.core.telemetry_db import TelemetryDB
 from cairn_log.core.tz_history import resolve_combined_tz_windows
-from cairn_log.domain.telemetry_models import IngestLogRecord, compute_file_sha256
+from cairn_log.domain.telemetry_models import IngestLogRecord
 
 
 @dataclass
@@ -74,6 +75,24 @@ class IngestSummary:
     def skipped_count(self) -> int:
         """Count of unchanged files skipped by SHA-256 hash."""
         return sum(1 for it in self.items if it.status == "skipped")
+
+
+def compute_file_sha256(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    """Compute hex SHA-256 digest of ``path`` on disk using streaming reads."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _is_fixed_utc_tz_name(tz_name: str | None) -> bool:
+    """Return ``True`` when ``tz_name`` denotes fixed UTC rather than a floating local zone."""
+    cleaned = (tz_name or "UTC").strip().upper()
+    return cleaned in ("UTC", "Z", "ETC/UTC", "UTC+00:00", "UTC-00:00", "UTC+0", "UTC-0")
 
 
 def _matches_configured_ingest_glob(path: Path, cfg: CairnConfig) -> bool:
@@ -179,9 +198,23 @@ def ingest_telemetry_sources(
 ) -> IngestSummary:
     """Auto-detect and ingest vendor telemetry archives into ``cfg.paths.shared_telemetry_db``."""
     db_path = cfg.paths.shared_telemetry_db
-    tz_windows, tz_sources = resolve_combined_tz_windows(
-        cfg, cli_specs=tz_window_specs, use_timeline=use_timeline_tz
+    wx_windows, wx_tz_sources = resolve_combined_tz_windows(
+        cfg,
+        cli_specs=tz_window_specs,
+        use_timeline=use_timeline_tz,
+        base_tz=cfg.weather.export_tz,
+        config_specs=(),
+        include_auto_timeline=not _is_fixed_utc_tz_name(cfg.weather.export_timezone),
     )
+    lr_windows, lr_tz_sources = resolve_combined_tz_windows(
+        cfg,
+        cli_specs=tz_window_specs,
+        use_timeline=use_timeline_tz,
+        base_tz=cfg.biometrics.libreview.home_tz,
+        config_specs=cfg.biometrics.libreview.timezone_windows,
+        include_auto_timeline=True,
+    )
+    tz_sources = list(dict.fromkeys([*lr_tz_sources, *wx_tz_sources]))
     summary = IngestSummary(db_path=db_path, dry_run=dry_run, tz_sources=tz_sources)
 
     candidates = _discover_candidate_files(sources, cfg)
@@ -215,11 +248,11 @@ def ingest_telemetry_sources(
                 dev_id, lbl = _resolve_govee_sensor_meta(path, cfg, device_override)
                 parsed_wx = (
                     parse_govee_zip_file(
-                        path, device_id=dev_id, label=lbl, export_tz=cfg.weather.export_tz, timezone_windows=tz_windows
+                        path, device_id=dev_id, label=lbl, export_tz=cfg.weather.export_tz, timezone_windows=wx_windows
                     )
                     if adapter == "govee_zip"
                     else parse_govee_csv_file(
-                        path, device_id=dev_id, label=lbl, export_tz=cfg.weather.export_tz, timezone_windows=tz_windows
+                        path, device_id=dev_id, label=lbl, export_tz=cfg.weather.export_tz, timezone_windows=wx_windows
                     )
                 )
                 n_rows = len(parsed_wx.rows)
@@ -274,7 +307,7 @@ def ingest_telemetry_sources(
                     path,
                     source_id=src_id,
                     home_tz=cfg.biometrics.libreview.home_tz,
-                    timezone_windows=tz_windows,
+                    timezone_windows=lr_windows,
                 )
                 n_rows = len(parsed_lr.samples)
                 if db_ctx is not None:

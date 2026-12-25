@@ -22,16 +22,13 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
-import struct
-import tempfile
-import unittest
+import ast, os, struct, subprocess, sys, tempfile, unittest, zipfile
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
-import zipfile
 
 from tests.helpers import REPO_ROOT, ensure_gpxpy_available, run_cli_quiet, write_synthetic_gpx
 
-from cairn_log.adapters.garmin_fit import export_garmin_track_to_gpx, parse_garmin_fit_messages
+from cairn_log.adapters.garmin_fit import parse_garmin_fit_messages
 from cairn_log.adapters.google_fit import normalize_google_fit_source, parse_google_fit_takeout_zip
 from cairn_log.adapters.google_timeline import load_google_timeline
 from cairn_log.adapters.govee import parse_govee_csv_file
@@ -39,30 +36,17 @@ from cairn_log.adapters.libreview import parse_libreview_csv
 from cairn_log.config import load_config
 from cairn_log.core.descriptions import unbundle_descriptions_text
 from cairn_log.core.field_notes import load_field_notes
-from cairn_log.core.gpx_io import (
-    classify_gpx_source_tag,
-    ensure_kinematic_points,
-    interpolate_gpx,
-    load_gpx_dir_resolved,
-    pretty_route_title,
-)
+from cairn_log.core.gpx_io import classify_gpx_source_tag, ensure_kinematic_points, interpolate_gpx, load_gpx_dir_resolved, pretty_route_title
 from cairn_log.core.media_io import extract_media_item
+from cairn_log.core.route_synth import export_garmin_track_to_gpx
 from cairn_log.core.telemetry_db import TelemetryDB, read_telemetry_db_stats
-from cairn_log.core.telemetry_slices import (
-    load_biometrics_slices_dir,
-    write_biometrics_slices_dir,
-)
+from cairn_log.core.telemetry_slices import load_biometrics_slices_dir, write_biometrics_slices_dir
 from cairn_log.core.tz_history import extract_timeline_tz_windows
-from cairn_log.domain.telemetry_models import (
-    BioActivityRecordRow,
-    BioActivityRow,
-    BioStepRow,
-    WeatherRow,
-    dt_to_utc_ms,
-)
+from cairn_log.domain.telemetry_models import BioActivityRecordRow, BioActivityRow, BioStepRow, WeatherRow, dt_to_utc_ms
 from cairn_log.domain.time_windows import TravelTzWindow
 from cairn_log.services.dem import bilinear_sample_dem_m
 from cairn_log.services.exiftool import verify_exiftool_readback
+from cairn_log.services.ors_routing import PhotoStop, TrackPointRec, classify_leg_profile, enrich_track_elevations, route_stops_ors
 from cairn_log.services.tiles import fetch_basemap_image, resolve_basemap_preset
 
 ensure_gpxpy_available()
@@ -633,6 +617,61 @@ class TestTelemetryAndAdapters(unittest.TestCase):
             )
             self.assertGreater(kin[1]["step_dist_m"], 100.0)
             self.assertAlmostEqual(kin[0]["smooth_ele_ft"], 5010.0, places=1)
+
+    def test_lazy_services_openpyxl_isolation_and_config_free_ors_routing(self) -> None:
+        """Verify lazy services/openpyxl isolation, config-free ors_routing, and gpxpy layer boundaries."""
+        for rel_p in ("src/cairn_log/adapters/garmin_fit.py", "src/cairn_log/pipeline/synthesize_gpx.py"):
+            tree = ast.parse((REPO_ROOT / rel_p).read_text(encoding="utf-8"))
+            gpx_imps = [
+                n for n in ast.walk(tree)
+                if (isinstance(n, ast.Import) and any(a.name.startswith("gpxpy") for a in n.names))
+                or (isinstance(n, ast.ImportFrom) and (n.module or "").startswith("gpxpy"))
+            ]
+            self.assertEqual(gpx_imps, [], f"Unexpected gpxpy import in {rel_p}")
+        ors_tree = ast.parse((REPO_ROOT / "src/cairn_log/services/ors_routing.py").read_text(encoding="utf-8"))
+        cfg_imps = [
+            n for n in ast.walk(ors_tree)
+            if isinstance(n, ast.ImportFrom) and (n.module or "").startswith("cairn_log.config")
+        ]
+        self.assertEqual(cfg_imps, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+            iso_code = (
+                "import sys; "
+                "sys.modules['openpyxl'] = None; "
+                "import cairn_log.cli; "
+                "sys.modules['PIL'] = None; sys.modules['PIL.Image'] = None; "
+                "import cairn_log.core.energy_scenarios, cairn_log.services, "
+                "cairn_log.services.exiftool, cairn_log.services.gnis; "
+                "assert hasattr(cairn_log.services, 'resolve_exiftool_binary'); "
+                "print('ISOLATED_OK')"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c", iso_code],
+                cwd=root, env=env, capture_output=True, text=True, timeout=15, check=True,
+            )
+            self.assertEqual(proc.stdout.strip(), "ISOLATED_OK")
+
+            t0 = datetime(2026, 8, 10, 14, 0, tzinfo=timezone.utc)
+            s_a = PhotoStop(36.100, -112.100, t0, t0, ele_exif_m=1800.0)
+            s_b = PhotoStop(36.110, -112.100, t0 + timedelta(minutes=30), t0 + timedelta(minutes=30), ele_exif_m=2000.0)
+            prof, _, _ = classify_leg_profile(s_a, s_b, profile="hike")
+            self.assertEqual(prof, "foot-hiking")
+            legs = route_stops_ors([s_a, s_b], cache_dir=root / "ors_cache", offline=True)
+            self.assertEqual((len(legs), legs[0].routed), (1, False))
+            pts = [
+                TrackPointRec(36.100, -112.100, 1800.0, t0),
+                TrackPointRec(36.105, -112.100, None, t0 + timedelta(minutes=15)),
+                TrackPointRec(36.110, -112.100, 2000.0, t0 + timedelta(minutes=30)),
+            ]
+            src_lbl = enrich_track_elevations(
+                pts, offline=True, elevation_source="exif",
+                dem_cache_dir=root / "dem_cache", ors_cache_dir=root / "ors_cache",
+            )
+            self.assertEqual(src_lbl, "exif")
+            self.assertAlmostEqual(pts[1].ele_m or 0.0, 1900.0, places=1)
 
 
 if __name__ == "__main__":

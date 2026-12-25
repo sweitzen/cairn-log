@@ -22,13 +22,23 @@ from PIL import ExifTags, Image
 
 from cairn_log.config import CairnConfig
 from cairn_log.domain.geo import m_to_ft
+from cairn_log.domain.time_windows import localize_monotonic
 
-try:
-    import pillow_heif  # type: ignore[import-not-found]
+_HEIF_REGISTERED = False
 
+
+def ensure_heif_registered() -> bool:
+    """Idempotently register the optional ``pillow_heif`` opener with Pillow on demand."""
+    global _HEIF_REGISTERED
+    if _HEIF_REGISTERED:
+        return True
+    try:
+        import pillow_heif  # type: ignore[import-not-found]
+    except ImportError:
+        return False
     pillow_heif.register_heif_opener()
-except ImportError:
-    pass
+    _HEIF_REGISTERED = True
+    return True
 
 OFFSET_RE = re.compile(r"^([+-])(\d{2}):?(\d{2})$")
 FILENAME_DT_RE = re.compile(
@@ -89,30 +99,32 @@ def _parse_offset_tz(raw_offset: Any) -> tzinfo | None:
 
 
 def _parse_exif_datetime(raw_dt: Any, offset_tz: tzinfo | None, fallback_tz: tzinfo) -> datetime | None:
-    """Parse ``YYYY:MM:DD HH:MM:SS`` EXIF datetime string into a UTC ``datetime``."""
+    """Parse ``YYYY:MM:DD HH:MM:SS`` EXIF datetime string into a monotonic UTC ``datetime``."""
     if not raw_dt:
         return None
     text = str(raw_dt).strip().rstrip("\x00")
     for fmt in ("%Y:%m:%d %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
         try:
             naive = datetime.strptime(text[:19], fmt)
-            tz_use = offset_tz if offset_tz is not None else fallback_tz
-            return naive.replace(tzinfo=tz_use).astimezone(timezone.utc)
         except ValueError:
             continue
+        if offset_tz is not None:
+            return naive.replace(tzinfo=offset_tz).astimezone(timezone.utc)
+        return localize_monotonic(naive, fallback_tz).astimezone(timezone.utc)
     return None
 
 
 def _parse_filename_datetime(filename: str, local_tz: tzinfo) -> datetime | None:
-    """Extract a local capture timestamp from ``YYYYMMDD_HHMMSS`` camera filenames."""
+    """Extract a monotonic local capture timestamp from ``YYYYMMDD_HHMMSS`` camera filenames."""
     match = FILENAME_DT_RE.search(filename)
     if not match:
         return None
     yr, mo, dy, hh, mm, ss = (int(g) for g in match.groups())
     try:
-        return datetime(yr, mo, dy, hh, mm, ss, tzinfo=local_tz).astimezone(timezone.utc)
+        naive = datetime(yr, mo, dy, hh, mm, ss)
     except ValueError:
         return None
+    return localize_monotonic(naive, local_tz).astimezone(timezone.utc)
 
 
 def _read_isobmff_box_header(handle: io.BufferedReader, offset: int, limit: int) -> tuple[bytes, int, int] | None:
@@ -218,8 +230,10 @@ def extract_media_item(
     exif_lat: float | None = None
     exif_lon: float | None = None
     exif_ele_ft: float | None = None
+    exif_bearing_deg: float | None = None
 
     if is_photo:
+        ensure_heif_registered()
         try:
             with Image.open(path) as img:
                 exif = img.getexif()
@@ -246,6 +260,9 @@ def extract_media_item(
                             if gps_ifd.get(5) in (1, b"\x01"):
                                 alt_m = -abs(alt_m)
                             exif_ele_ft = m_to_ft(alt_m)
+                        dir_deg = _rational_to_float(gps_ifd.get(17))
+                        if dir_deg is not None:
+                            exif_bearing_deg = dir_deg % 360.0
         except (OSError, ValueError, TypeError, ZeroDivisionError, OverflowError, AttributeError, struct.error, Image.DecompressionBombError):
             pass
     else:
@@ -271,4 +288,5 @@ def extract_media_item(
         "exif_lat": exif_lat,
         "exif_lon": exif_lon,
         "exif_ele_ft": exif_ele_ft,
+        "exif_bearing_deg": exif_bearing_deg,
     }

@@ -14,7 +14,6 @@ DST-safe UTC-stepped hourly aggregation.
 
 from __future__ import annotations
 
-import csv
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -28,18 +27,19 @@ from cairn_log.core.telemetry_slices import (
     write_biometrics_slices_dir,
 )
 from cairn_log.domain.geo import FT_PER_MI, m_to_mi
+from cairn_log.domain.bio_resolution import (
+    resample_steps_to_bins,
+    resolve_activities_by_priority,
+    resolve_samples_by_priority,
+    resolve_sleep_by_priority,
+    resolve_steps_by_priority,
+)
 from cairn_log.domain.telemetry_models import (
     BioActivityRow,
     BioSampleRow,
     BioSleepRow,
     BioStepRow,
     dt_to_utc_ms,
-    resample_steps_to_bins,
-    resolve_activities_by_priority,
-    resolve_samples_by_priority,
-    resolve_sleep_by_priority,
-    resolve_steps_by_priority,
-    utc_ms_to_iso,
 )
 from cairn_log.domain.time_windows import HOUR_MS, iter_utc_hour_bins, local_day_bounds_utc, parse_local_hhmm
 
@@ -201,9 +201,13 @@ def _load_biometrics_tier(
         if from_db is not None:
             return (*from_db, "sqlite")
 
-    sliced = load_biometrics_slices_dir(cfg.paths.biometrics_dir)
+    sliced = load_biometrics_slices_dir(
+        cfg.paths.biometrics_dir, start_ms=start_ms, end_ms=end_ms
+    )
     if sliced is not None:
-        return (*sliced, "trip")
+        if any(sliced):
+            return (*sliced, "trip")
+        return [], [], [], [], "none"
 
     if not prefer_sqlite:
         from_db = _query_sqlite_biometrics(cfg.paths.shared_telemetry_db, start_ms, end_ms)
@@ -538,70 +542,3 @@ def archive_biometrics_slice(
         rep.resolved_sleep,
         rep.activities,
     )
-
-
-def _parse_freq_ms(freq_spec: str) -> int:
-    """Parse a resampling interval token such as ``'5min'``, ``'30min'``, or ``'1h'`` into milliseconds."""
-    text = freq_spec.strip().lower()
-    if text.endswith("min"):
-        return max(1, int(float(text[:-3]))) * 60_000
-    if text.endswith("m"):
-        return max(1, int(float(text[:-1]))) * 60_000
-    if text.endswith("h"):
-        return max(1, int(float(text[:-1]))) * HOUR_MS
-    if text.endswith("s"):
-        return max(1, int(float(text[:-1]))) * 1000
-    return max(1, int(float(text))) * 60_000
-
-
-def export_wide_biometrics_csv(
-    report: TripBiometricsReport,
-    out_path: Path,
-    *,
-    freq_spec: str = "5min",
-) -> Path:
-    """Export regular-grid wide CSV containing steps and all non-spatial biometrics metrics."""
-    step_ms = _parse_freq_ms(freq_spec)
-    all_ts: list[int] = [s.ts_ms for s in report.resolved_samples]
-    for st in report.resolved_steps:
-        all_ts.extend((st.start_ms, st.end_ms))
-    if not all_ts:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text("timestamp_utc,steps\n", encoding="utf-8")
-        return out_path
-
-    t0 = (min(all_ts) // step_ms) * step_ms
-    t1 = ((max(all_ts) // step_ms) + 1) * step_ms
-    bins = [(ms, ms + step_ms) for ms in range(t0, t1, step_ms)]
-    prorated_steps = resample_steps_to_bins(report.resolved_steps, bins)
-
-    base_metrics = ["hr_bpm", "stress"]
-    for m_name in report.store.metrics:
-        if m_name not in base_metrics and m_name != "distance_m":
-            base_metrics.append(m_name)
-
-    samples_by_bin_metric: dict[tuple[int, str], list[float]] = {}
-    for sm in report.resolved_samples:
-        if sm.metric == "distance_m":
-            continue
-        b_idx = (sm.ts_ms - t0) // step_ms
-        if 0 <= b_idx < len(bins):
-            samples_by_bin_metric.setdefault((int(b_idx), sm.metric), []).append(sm.value)
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(["timestamp_utc", "steps", *base_metrics])
-        for idx, ((b0, _), st_v) in enumerate(zip(bins, prorated_steps)):
-            row: list[str] = [utc_ms_to_iso(b0), f"{st_v:.1f}"]
-            has_any = st_v > 0.0
-            for m_name in base_metrics:
-                vals = samples_by_bin_metric.get((idx, m_name))
-                if vals:
-                    has_any = True
-                    row.append(f"{sum(vals) / len(vals):.2f}")
-                else:
-                    row.append("")
-            if has_any:
-                writer.writerow(row)
-    return out_path

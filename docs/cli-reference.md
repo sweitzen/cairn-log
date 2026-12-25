@@ -135,6 +135,8 @@ Read-only camera-to-GPX alignment diagnostic that interpolates every photo/video
 | Flag | Description |
 | :--- | :--- |
 | `--photos-dir` | Override photos directory or `sources.yml` path. |
+| `--day` | Include only specific day number(s) or `YYYY-MM-DD` date(s) (incompatible with `--all`). |
+| `--all` | Include all discovered GPX dates (overriding `trip.default_days`). |
 | `--gpx-dir` | Override GPX directory (default: `trips/<slug>/gpx/`). |
 | `--out` | Optional Markdown alignment report output file path. |
 | `--day` | Filter diagnostics to specific day number(s) or `YYYY-MM-DD` date(s) (repeatable). |
@@ -179,6 +181,8 @@ Resolves single- or dual-sensor thermo-hygrometer data (reading `trips/<slug>/we
 
 | Flag | Description |
 | :--- | :--- |
+| `--day` | Filter analysis to specific day number(s) or `YYYY-MM-DD` date(s) (incompatible with `--all`). |
+| `--all` | Analyze all discovered GPX dates (overriding `trip.default_days`). |
 | `--gpx-dir` | Override GPX directory used for trail-window vs. camp-window partitioning. |
 | `--out` | Output Markdown weather report path (default: `output/_weather_log.md`). |
 | `--csv-out` | Optional wide minute-grid ambient weather CSV export path. |
@@ -199,6 +203,8 @@ Resolves multi-source physiological streams (steps, heart rate, stress, Body Bat
 
 | Flag | Description |
 | :--- | :--- |
+| `--day` | Filter analysis to specific day number(s) or `YYYY-MM-DD` date(s) (incompatible with `--all`). |
+| `--all` | Analyze all discovered GPX dates (overriding `trip.default_days`). |
 | `--gpx-dir` | Override GPX directory used for trail/camp split, vehicle screening, and grade-band stride math. |
 | `--out` | Output Markdown biometrics report path (default: `output/_biometrics_log.md`). |
 | `--csv-out` | Optional regular-grid wide biometrics CSV export path. |
@@ -220,6 +226,8 @@ Runs the 24-hour 5-state USARIEM Looney Load Carriage Decision Aid (LCDA) metabo
 
 | Flag | Description |
 | :--- | :--- |
+| `--day` | Filter analysis to specific day number(s) or `YYYY-MM-DD` date(s) (incompatible with `--all`). |
+| `--all` | Analyze all discovered GPX dates (overriding `trip.default_days`). |
 | `--gpx-dir` | Override GPX directory. |
 | `--fuel-log` | Override `fuel_log.yml` path (default: `trips/<slug>/fuel_log.yml`). |
 | `--out` | Output Markdown energy report path (default: `output/_energy_log.md`). |

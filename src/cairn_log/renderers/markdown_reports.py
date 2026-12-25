@@ -557,3 +557,62 @@ def format_trip_summary_input_markdown(
                 lines.extend(["", f"### `{uid}` — {desc.title or uid}", "", desc.story])
 
     return "\n".join(lines) + "\n"
+
+
+def format_alignment_report_markdown(
+    slug_label: str,
+    day_rows: list[dict[str, Any]],
+    outliers: list[dict[str, Any]],
+    collisions: dict[str, list[tuple[str, list[Any]]]],
+    *,
+    outlier_ft: float,
+) -> str:
+    """Render ``cairn check`` photo-vs-GPX alignment diagnostics as pipe-escaped Markdown."""
+    lines: list[str] = [
+        f"# Photo-vs-GPX Alignment Check — `{_esc_md_cell(slug_label)}`",
+        "",
+        "| Date | GPX Track | Media | Geotagged | Median Error (ft) | Max Error (ft) | Outliers | Clock Skew Hint |",
+        "|---|---|---:|---:|---:|---:|---:|---|",
+    ]
+
+    for row in day_rows:
+        d_str = _esc_md_cell(row["date_str"])
+        gpx_fn = row.get("gpx_filename")
+        if gpx_fn is None:
+            lines.append(
+                f"| {d_str} | *missing* | {row['media_count']} | {row['geotagged_count']} | — | — | — | — |"
+            )
+            continue
+        med_v = row.get("median_err_ft")
+        max_v = row.get("max_err_ft")
+        med_s = f"{med_v:,.0f}" if med_v is not None else "—"
+        max_s = f"{max_v:,.0f}" if max_v is not None else "—"
+        best_off = int(row.get("best_offset_sec", 0))
+        best_med = float(row.get("best_median_ft", 0.0))
+        skew_s = (
+            f"{best_off:+d}s ({best_med:,.0f} ft)"
+            if row["geotagged_count"] and abs(best_off) >= 30
+            else "0s (aligned)"
+        )
+        lines.append(
+            f"| {d_str} | `{_esc_md_cell(gpx_fn)}` | {row['media_count']} | {row['geotagged_count']} | "
+            f"{med_s} | {max_s} | {row['outlier_count']} | {skew_s} |"
+        )
+
+    if collisions:
+        lines.extend(["", "## Same-Date Filename Collisions", ""])
+        for d_str, dups in sorted(collisions.items()):
+            for fname, paths in dups:
+                joined = ", ".join(_esc_md_cell(p) for p in paths)
+                lines.append(f"- `{_esc_md_cell(d_str)}` `{_esc_md_cell(fname)}`: {joined}")
+
+    if outliers:
+        lines.extend(["", f"## Spatial Outliers (> {outlier_ft:,.0f} ft)", ""])
+        for out in outliers:
+            lines.append(
+                f"- `{_esc_md_cell(out['date_str'])}` `{_esc_md_cell(out['filename'])}` "
+                f"({out['time_local']:%H:%M:%S}): offset **{out['error_ft']:,.0f} ft** "
+                f"({out['phase']}, nearest GPX gap {out['nearest_gap_sec']:.0f}s)"
+            )
+
+    return "\n".join(lines) + "\n"

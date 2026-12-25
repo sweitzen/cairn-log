@@ -16,17 +16,13 @@ from typing import Any
 
 from cairn_log.config import CairnConfig, save_resolved_config
 from cairn_log.core.biometrics import analyze_trip_biometrics
-from cairn_log.core.energy import (
-    analyze_trip_energy,
-    export_wide_energy_csv,
-    save_resolved_energy_snapshot,
-)
+from cairn_log.core.day_selectors import select_date_strings
+from cairn_log.core.energy import analyze_trip_energy, save_resolved_energy_snapshot
 from cairn_log.core.energy_scenarios import (
     run_parameter_sweep,
     run_scenario_comparison,
 )
 from cairn_log.core.gpx_io import load_gpx_dir_resolved
-from cairn_log.core.trip_plan import select_date_strings
 from cairn_log.domain.constants import TRIP_LOCK_FILENAME
 from cairn_log.renderers.charts import (
     render_energy_chart,
@@ -38,10 +34,13 @@ from cairn_log.renderers.markdown_reports import (
     format_parameter_sweep_markdown,
     format_scenario_comparison_markdown,
 )
+from cairn_log.renderers.telemetry_exports import export_wide_energy_csv
 
 
 def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
     """Register CLI flags and nested ``scenario`` / ``sweep`` subcommands for ``cairn energy``."""
+    parser.add_argument("--day", nargs="+", default=None, help="Filter analysis to specific day number(s) or YYYY-MM-DD date(s).")
+    parser.add_argument("--all", action="store_true", help="Analyze all discovered GPX dates (overriding trip.default_days).")
     parser.add_argument("--gpx-dir", type=Path, default=None, help="Override GPX directory.")
     parser.add_argument("--fuel-log", type=Path, default=None, help="Override fuel_log.yml path.")
     parser.add_argument("--out", type=Path, default=None, help="Output Markdown energy report path.")
@@ -137,7 +136,6 @@ def _run_scenario(args: argparse.Namespace, cfg: CairnConfig) -> int:
         render_scenario_comparison_chart(results, out_chart)
         print(f"Wrote scenario chart     : {out_chart}")
 
-    save_resolved_config(cfg, "energy scenario")
     return 0
 
 
@@ -169,7 +167,6 @@ def _run_sweep(args: argparse.Namespace, cfg: CairnConfig) -> int:
         render_parameter_sweep_chart(sweep, out_chart)
         print(f"Wrote sweep chart    : {out_chart}")
 
-    save_resolved_config(cfg, "energy sweep")
     return 0
 
 
@@ -187,9 +184,16 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     if sub_cmd == "sweep":
         return _run_sweep(args, active_cfg)
 
+    day_sel = getattr(args, "day", None)
+    run_all = bool(getattr(args, "all", False))
+    if day_sel and run_all:
+        select_date_strings([], day_sel, True, active_cfg)
+
     tracks = load_gpx_dir_resolved(active_cfg.paths.gpx_dir, active_cfg)
-    if tracks and active_cfg.trip.default_days:
-        keep_dates = set(select_date_strings(sorted({str(t["date_local"]) for t in tracks}), None, False, active_cfg))
+    if tracks:
+        keep_dates = set(
+            select_date_strings(sorted({str(t["date_local"]) for t in tracks}), day_sel, run_all, active_cfg)
+        )
         tracks = [t for t in tracks if str(t["date_local"]) in keep_dates]
     is_locked = active_cfg.trip_root is not None and (active_cfg.trip_root / TRIP_LOCK_FILENAME).is_file()
     do_archive = (not is_locked) if args.archive_slice is None else bool(args.archive_slice)

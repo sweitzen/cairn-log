@@ -38,51 +38,6 @@
   ];
 
   const DEFAULT_BASEMAPS = {
-    "Esri.Hybrid": {
-      label: "Esri Topo/Satellite Hybrid",
-      layers: [
-        {
-          url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-          maxNativeZoom: 18,
-          attribution: "Basemap: Esri World Imagery & Places"
-        },
-        {
-          url: "https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
-          maxNativeZoom: 18,
-          zIndex: 2
-        }
-      ]
-    },
-    "USGS.USTopo": {
-      label: "USGS US Topo",
-      layers: [
-        {
-          url: "https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}",
-          maxNativeZoom: 16,
-          attribution: "Basemap: USGS The National Map (US Topo)"
-        }
-      ]
-    },
-    "USGS.USImagery": {
-      label: "USGS Orthoimagery",
-      layers: [
-        {
-          url: "https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}",
-          maxNativeZoom: 16,
-          attribution: "Basemap: USGS The National Map (Orthoimagery)"
-        }
-      ]
-    },
-    "OpenTopoMap": {
-      label: "OpenTopoMap",
-      layers: [
-        {
-          url: "https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png",
-          maxNativeZoom: 17,
-          attribution: "Basemap: OpenTopoMap (CC-BY-SA) / OSM"
-        }
-      ]
-    },
     "Offline.Grid": {
       label: "Offline Coordinate Grid",
       layers: [
@@ -111,7 +66,7 @@
     mobileFiltersOpen: false,
     basemapKey: (TRIP.settings && BASEMAPS[TRIP.settings.default_basemap])
       ? TRIP.settings.default_basemap
-      : "Esri.Hybrid",
+      : (BASEMAPS["Esri.Hybrid"] ? "Esri.Hybrid" : Object.keys(BASEMAPS)[0]),
     lightboxItems: [],
     lightboxIdx: -1,
     activeBounds: null,
@@ -628,7 +583,8 @@
               dayMi: p[3] || 0,
               grade: p[4] || 0,
               time: p[5] || "",
-              dayId: d.day_id
+              dayId: d.day_id,
+              tzLabel: d.tz_label || TRIP.tz_label || ""
             });
           }
         });
@@ -648,7 +604,8 @@
               dayMi: p[3] || 0,
               grade: p[4] || 0,
               time: p[5] || "",
-              dayId: d.day_id
+              dayId: d.day_id,
+              tzLabel: d.tz_label || TRIP.tz_label || ""
             });
           }
         });
@@ -799,7 +756,8 @@
     let p = pts[bestIdx];
     renderElevationProfile(bestIdx);
     let gradeStr = (p.grade >= 0 ? "+" : "") + p.grade.toFixed(1) + "%";
-    let timeBit = p.time ? " · " + p.time + " " + (TRIP.tz_label || "") : "";
+    let pTz = p.tzLabel || TRIP.tz_label || "";
+    let timeBit = p.time ? " · " + p.time + (pTz ? " " + pTz : "") : "";
     eleReadout.textContent =
       p.dayId + " · mi " + p.dayMi.toFixed(2) + " · " + Math.round(p.ele).toLocaleString() + " ft · " + gradeStr + timeBit;
 
@@ -1492,7 +1450,8 @@
       let vis = visibleMediaForUnit(u);
       vis.forEach(function (m) {
         let telBits = [];
-        if (m.time_local) telBits.push(m.time_local + " " + (TRIP.tz_label || ""));
+        let uTz = (u._day && u._day.tz_label) ? u._day.tz_label : (TRIP.tz_label || "");
+        if (m.time_local) telBits.push(m.time_local + (uTz ? " " + uTz : ""));
         if (m.cum_mi != null) telBits.push("mi " + m.cum_mi.toFixed(2));
         if (m.ele_ft != null) telBits.push(Math.round(m.ele_ft).toLocaleString() + " ft");
         if (m.bearing_deg != null) telBits.push("Bearing " + Math.round(m.bearing_deg) + "°");

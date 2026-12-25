@@ -15,7 +15,6 @@ DST-safe UTC-stepped hourly weather tables.
 
 from __future__ import annotations
 
-import csv
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import math
@@ -26,17 +25,8 @@ from typing import Any
 from cairn_log.config import CairnConfig
 from cairn_log.core.gpx_io import load_gpx_dir_resolved
 from cairn_log.core.telemetry_db import TelemetryDB
-from cairn_log.domain.telemetry_models import (
-    WeatherRow,
-    dt_to_utc_ms,
-    utc_ms_to_dt,
-    utc_ms_to_iso,
-)
-from cairn_log.core.telemetry_slices import (
-    WEATHER_SLICE_FILENAME,
-    load_weather_slice_csv,
-    write_weather_slice_csv,
-)
+from cairn_log.core.telemetry_slices import WEATHER_SLICE_FILENAME, load_weather_slice_csv, write_weather_slice_rows
+from cairn_log.domain.telemetry_models import WeatherRow, dt_to_utc_ms, utc_ms_to_dt
 from cairn_log.domain.time_windows import HOUR_MS, iter_utc_hour_bins, local_day_bounds_utc, parse_local_hhmm
 
 
@@ -175,22 +165,18 @@ def calc_psychrometrics(temp_f: float, rh_pct: float) -> PsychroMetrics:
     dp_f = dp_c * 9.0 / 5.0 + 32.0
     vpd_kpa = max(0.0, (es_hpa - ea_hpa) * 0.1)
     ah_gm3 = 216.7 * ea_hpa / (t_c + 273.15)
-    return PsychroMetrics(
-        dew_point_f=round(dp_f, 2),
-        vpd_kpa=round(vpd_kpa, 3),
-        abs_humidity_gm3=round(ah_gm3, 2),
-    )
+    return PsychroMetrics(dew_point_f=round(dp_f, 2), vpd_kpa=round(vpd_kpa, 3), abs_humidity_gm3=round(ah_gm3, 2))
 
 
-def _load_weather_rows(
-    cfg: CairnConfig,
-    trip_start_ms: int,
-    trip_end_ms: int,
-) -> tuple[dict[str, list[WeatherRow]], str, str]:
-    """Load weather rows from trip-local tall CSV slice (Tier 1) or SQLite (Tier 2)."""
+def _load_weather_rows(cfg: CairnConfig, trip_start_ms: int, trip_end_ms: int) -> tuple[dict[str, list[WeatherRow]], str, str]:
+    """Load weather rows from trip-local tall CSV slice or SQLite across the ±10-day calibration window."""
+    pad_ms = 10 * 86_400_000
+    win_start_ms = trip_start_ms - pad_ms
+    win_end_ms = trip_end_ms + pad_ms
+
     slice_path = cfg.paths.weather_dir / WEATHER_SLICE_FILENAME
     if slice_path.is_file():
-        raw_rows = load_weather_slice_csv(slice_path)
+        raw_rows = load_weather_slice_csv(slice_path, start_ms=win_start_ms, end_ms=win_end_ms)
         by_dev: dict[str, list[WeatherRow]] = {}
         for r in raw_rows:
             by_dev.setdefault(r.device_id, []).append(r)
@@ -201,10 +187,8 @@ def _load_weather_rows(
 
     db_path = cfg.paths.shared_telemetry_db
     if db_path.is_file():
-        # Include ±10 days around trip bounds so post-trip quiet indoor calibration is captured
-        pad_ms = 10 * 86_400_000
         with TelemetryDB(db_path, create=False) as db:
-            q_rows = db.query_weather_samples(start_ms=trip_start_ms - pad_ms, end_ms=trip_end_ms + pad_ms)
+            q_rows = db.query_weather_samples(start_ms=win_start_ms, end_ms=win_end_ms)
         by_dev = {}
         for r in q_rows:
             by_dev.setdefault(r.device_id, []).append(r)
@@ -214,23 +198,11 @@ def _load_weather_rows(
     return {}, "none", "none"
 
 
-def _estimate_calibration(
-    rows_a: list[WeatherRow],
-    rows_b: list[WeatherRow],
-    trip_start_ms: int,
-    trip_end_ms: int,
-    cfg: CairnConfig,
-) -> CalibrationResult:
+def _estimate_calibration(rows_a: list[WeatherRow], rows_b: list[WeatherRow], trip_start_ms: int, trip_end_ms: int, cfg: CairnConfig) -> CalibrationResult:
     """Estimate Sensor A minus Sensor B offset over quiet co-located indoor periods."""
     wx = cfg.weather
     if wx.calibration_temp_offset_f is not None or wx.calibration_rh_offset_pct is not None:
-        return CalibrationResult(
-            applied=True,
-            source="manual",
-            pair_count=0,
-            median_dt_f=float(wx.calibration_temp_offset_f or 0.0),
-            median_drh_pct=float(wx.calibration_rh_offset_pct or 0.0),
-        )
+        return CalibrationResult(True, "manual", 0, float(wx.calibration_temp_offset_f or 0.0), float(wx.calibration_rh_offset_pct or 0.0))
     if not wx.auto_calibrate:
         return CalibrationResult(False, "disabled", 0, 0.0, 0.0)
 
@@ -265,13 +237,142 @@ def _estimate_calibration(
     if len(dt_vals) < 30:
         return CalibrationResult(False, "no_quiet_baseline", len(dt_vals), 0.0, 0.0)
 
-    return CalibrationResult(
-        applied=True,
-        source="auto_indoor",
-        pair_count=len(dt_vals),
-        median_dt_f=round(statistics.median(dt_vals), 4),
-        median_drh_pct=round(statistics.median(drh_vals), 4),
-    )
+    return CalibrationResult(True, "auto_indoor", len(dt_vals), round(statistics.median(dt_vals), 4), round(statistics.median(drh_vals), 4))
+
+
+def _classify_overnight_microclimates(
+    dates: list[str], all_min_ms: list[int], min_a: dict[int, WeatherRow],
+    min_b: dict[int, WeatherRow], primary_id: str, secondary_id: str | None, cfg: CairnConfig,
+) -> tuple[list[NightMicroclimate], dict[str, str | None]]:
+    """Classify overnight camp shelter placement, warmth benefit, and post-dawn chill across trip nights."""
+    local_tz = cfg.trip.tz
+    is_dual = secondary_id is not None
+    nights: list[NightMicroclimate] = []
+    prev_inside: str | None = None
+    tent_inside_by_night_morning: dict[str, str | None] = {}
+
+    for n_idx in range(len(dates) - 1):
+        d_eve, d_morn = dates[n_idx], dates[n_idx + 1]
+        deep_s_ms = dt_to_utc_ms(parse_local_hhmm(d_morn, "00:00", local_tz))
+        deep_e_ms = dt_to_utc_ms(parse_local_hhmm(d_morn, "05:30", local_tz))
+        camp_s_ms = dt_to_utc_ms(parse_local_hhmm(d_eve, "19:00", local_tz))
+        camp_e_ms = dt_to_utc_ms(parse_local_hhmm(d_morn, "06:30", local_tz))
+        dawn_e_ms = dt_to_utc_ms(parse_local_hhmm(d_morn, "09:30", local_tz))
+
+        paired_deep = [
+            (m, min_a[m], min_b[m])
+            for m in all_min_ms
+            if deep_s_ms <= m <= deep_e_ms and m in min_a and m in min_b
+        ]
+        inside_dev: str | None = None
+        outside_dev: str | None = None
+        warmth_f = rh_ex = ah_ex = None
+        role_swapped = False
+
+        if is_dual and len(paired_deep) >= 15 and secondary_id is not None:
+            med_dt = statistics.median(ra.temp_f - rb.temp_f for _, ra, rb in paired_deep)
+            med_drh = statistics.median(ra.rh_pct - rb.rh_pct for _, ra, rb in paired_deep)
+            med_dah = statistics.median(
+                calc_psychrometrics(ra.temp_f, ra.rh_pct).abs_humidity_gm3
+                - calc_psychrometrics(rb.temp_f, rb.rh_pct).abs_humidity_gm3
+                for _, ra, rb in paired_deep
+            )
+            a_tent = med_drh >= cfg.weather.tent_rh_excess_pct and med_dah >= cfg.weather.tent_ah_excess_gm3
+            b_tent = (-med_drh) >= cfg.weather.tent_rh_excess_pct and (-med_dah) >= cfg.weather.tent_ah_excess_gm3
+
+            if a_tent:
+                inside_dev, outside_dev = primary_id, secondary_id
+                role_code, role_label = "a_inside", f"{primary_id.upper()} inside / {secondary_id.upper()} outside"
+                warmth_f, rh_ex, ah_ex = round(med_dt, 2), round(med_drh, 1), round(med_dah, 2)
+            elif b_tent:
+                inside_dev, outside_dev = secondary_id, primary_id
+                role_code, role_label = "b_inside", f"{secondary_id.upper()} inside / {primary_id.upper()} outside"
+                warmth_f, rh_ex, ah_ex = round(-med_dt, 2), round(-med_drh, 1), round(-med_dah, 2)
+            elif abs(med_dt) >= 1.0 or abs(med_drh) >= 3.0:
+                role_code, role_label = "open_air_near_gear", "Open-air bivy (slight gear warmth offset)"
+                outside_dev = secondary_id if med_dt >= 0 else primary_id
+            else:
+                role_code, role_label, outside_dev = "open_air_converged", "Open-air bivy (sensors converged)", primary_id
+
+            if inside_dev is not None and prev_inside is not None and inside_dev != prev_inside:
+                role_swapped = True
+                role_label += " (ROLE SWAP)"
+            if inside_dev is not None:
+                prev_inside = inside_dev
+        else:
+            role_code, role_label, outside_dev = "single_sensor", f"Single sensor ({primary_id.upper()})", primary_id
+
+        tent_inside_by_night_morning[d_morn] = inside_dev
+        out_map = min_b if (outside_dev == secondary_id and secondary_id is not None) else min_a
+        in_map = (min_a if inside_dev == primary_id else min_b) if inside_dev is not None else None
+
+        camp_out = [(m, out_map[m]) for m in all_min_ms if camp_s_ms <= m <= camp_e_ms and m in out_map]
+        if not camp_out:
+            continue
+        low_m, low_row = min(camp_out, key=lambda pair: pair[1].temp_f)
+        camp_in = [in_map[m].temp_f for m in all_min_ms if camp_s_ms <= m <= camp_e_ms and m in in_map] if in_map else []
+        in_low = round(min(camp_in), 2) if camp_in else None
+        min_spread = round(min(r.temp_f - calc_psychrometrics(r.temp_f, r.rh_pct).dew_point_f for _, r in camp_out), 2)
+
+        dawn_pts = [(m, out_map[m]) for m in all_min_ms if camp_e_ms <= m <= dawn_e_ms and m in out_map]
+        pd_low_f: float | None = None
+        pd_low_dt: datetime | None = None
+        if dawn_pts:
+            dm, drow = min(dawn_pts, key=lambda pair: pair[1].temp_f)
+            if drow.temp_f <= low_row.temp_f + 1.0:
+                pd_low_f, pd_low_dt = round(drow.temp_f, 2), utc_ms_to_dt(dm).astimezone(local_tz)
+
+        nights.append(NightMicroclimate(
+            night_num=n_idx + 1, date_evening=d_eve, date_morning=d_morn,
+            role_code=role_code, role_label=role_label, inside_device=inside_dev,
+            outside_device=outside_dev, role_swapped=role_swapped,
+            outside_low_f=round(low_row.temp_f, 2), outside_low_local=utc_ms_to_dt(low_m).astimezone(local_tz),
+            inside_low_f=in_low, warmth_benefit_f=warmth_f, rh_excess_pct=rh_ex, ah_excess_gm3=ah_ex,
+            min_dew_spread_f=min_spread, condensation_risk=(min_spread <= cfg.weather.condensation_dew_spread_f),
+            post_dawn_low_f=pd_low_f, post_dawn_low_local=pd_low_dt,
+        ))
+    return nights, tent_inside_by_night_morning
+
+
+def _build_ambient_minute_stream(
+    all_min_ms: list[int], min_a: dict[int, WeatherRow], min_b: dict[int, WeatherRow],
+    primary_id: str, secondary_id: str | None, tent_inside_by_night_morning: dict[str, str | None], cfg: CairnConfig,
+) -> tuple[dict[int, tuple[float, float, PsychroMetrics]], dict[str, list[tuple[int, str, float, float]]]]:
+    """Build calibrated minute-aligned exterior ambient stream while isolating daytime solar pack-lid spikes."""
+    local_tz = cfg.trip.tz
+    ambient_by_min: dict[int, tuple[float, float, PsychroMetrics]] = {}
+    solar_by_date: dict[str, list[tuple[int, str, float, float]]] = {}
+
+    for m_ms in all_min_ms:
+        ra, rb = min_a.get(m_ms), min_b.get(m_ms)
+        dt_loc = utc_ms_to_dt(m_ms).astimezone(local_tz)
+        d_str = dt_loc.strftime("%Y-%m-%d")
+        if ra is not None and rb is not None and secondary_id is not None:
+            morn_key = (dt_loc + timedelta(days=1)).strftime("%Y-%m-%d") if dt_loc.hour >= 18 else d_str
+            in_dev = tent_inside_by_night_morning.get(morn_key) if (dt_loc.hour >= 18 or dt_loc.hour < 9) else None
+            if in_dev == primary_id:
+                amb_t, amb_rh = rb.temp_f, rb.rh_pct
+            elif in_dev == secondary_id:
+                amb_t, amb_rh = ra.temp_f, ra.rh_pct
+            else:
+                diff = ra.temp_f - rb.temp_f
+                if abs(diff) >= cfg.weather.solar_divergence_f and 7 <= dt_loc.hour <= 19:
+                    if diff > 0:
+                        amb_t, amb_rh = rb.temp_f, rb.rh_pct
+                        solar_by_date.setdefault(d_str, []).append((m_ms, primary_id, rb.temp_f, ra.temp_f))
+                    else:
+                        amb_t, amb_rh = ra.temp_f, ra.rh_pct
+                        solar_by_date.setdefault(d_str, []).append((m_ms, secondary_id, ra.temp_f, rb.temp_f))
+                else:
+                    amb_t, amb_rh = 0.5 * (ra.temp_f + rb.temp_f), 0.5 * (ra.rh_pct + rb.rh_pct)
+        elif ra is not None:
+            amb_t, amb_rh = ra.temp_f, ra.rh_pct
+        elif rb is not None:
+            amb_t, amb_rh = rb.temp_f, rb.rh_pct
+        else:
+            continue
+        ambient_by_min[m_ms] = (round(amb_t, 2), round(amb_rh, 2), calc_psychrometrics(amb_t, amb_rh))
+    return ambient_by_min, solar_by_date
 
 
 def analyze_trip_weather(
@@ -334,185 +435,26 @@ def analyze_trip_weather(
     if not all_min_ms:
         return None
 
-    sources: list[WeatherSourceInfo] = []
-    for d_id in (primary_id, secondary_id):
-        if d_id is None:
-            continue
-        in_win_cnt = sum(1 for r in by_dev[d_id] if trip_start_ms <= r.ts_ms <= trip_end_ms)
-        sources.append(
-            WeatherSourceInfo(
-                device_id=d_id,
-                label=label_by_id.get(d_id, f"Sensor {d_id.upper()}"),
-                scope=scope,
-                format=fmt,
-                sample_count=in_win_cnt,
-            )
+    sources = [
+        WeatherSourceInfo(
+            device_id=d_id,
+            label=label_by_id.get(d_id, f"Sensor {d_id.upper()}"),
+            scope=scope,
+            format=fmt,
+            sample_count=sum(1 for r in by_dev[d_id] if trip_start_ms <= r.ts_ms <= trip_end_ms),
         )
+        for d_id in (primary_id, secondary_id)
+        if d_id is not None
+    ]
 
-    # 1. Classify overnight camp microclimates (deep-sleep 00:00..05:30 local)
-    nights: list[NightMicroclimate] = []
-    prev_inside: str | None = None
-    tent_inside_by_night_morning: dict[str, str | None] = {}
-
-    for n_idx in range(len(dates) - 1):
-        d_eve = dates[n_idx]
-        d_morn = dates[n_idx + 1]
-        deep_s_ms = dt_to_utc_ms(parse_local_hhmm(d_morn, "00:00", local_tz))
-        deep_e_ms = dt_to_utc_ms(parse_local_hhmm(d_morn, "05:30", local_tz))
-        camp_s_ms = dt_to_utc_ms(parse_local_hhmm(d_eve, "19:00", local_tz))
-        camp_e_ms = dt_to_utc_ms(parse_local_hhmm(d_morn, "06:30", local_tz))
-        dawn_s_ms = camp_e_ms
-        dawn_e_ms = dt_to_utc_ms(parse_local_hhmm(d_morn, "09:30", local_tz))
-
-        paired_deep = [
-            (m, min_a[m], min_b[m])
-            for m in all_min_ms
-            if deep_s_ms <= m <= deep_e_ms and m in min_a and m in min_b
-        ]
-        inside_dev: str | None = None
-        outside_dev: str | None = None
-        warmth_f: float | None = None
-        rh_ex: float | None = None
-        ah_ex: float | None = None
-        role_swapped = False
-
-        if is_dual and len(paired_deep) >= 15 and secondary_id is not None:
-            dt_list = [ra.temp_f - rb.temp_f for _, ra, rb in paired_deep]
-            drh_list = [ra.rh_pct - rb.rh_pct for _, ra, rb in paired_deep]
-            dah_list = [
-                calc_psychrometrics(ra.temp_f, ra.rh_pct).abs_humidity_gm3
-                - calc_psychrometrics(rb.temp_f, rb.rh_pct).abs_humidity_gm3
-                for _, ra, rb in paired_deep
-            ]
-            med_dt = statistics.median(dt_list)
-            med_drh = statistics.median(drh_list)
-            med_dah = statistics.median(dah_list)
-
-            a_tent = med_drh >= cfg.weather.tent_rh_excess_pct and med_dah >= cfg.weather.tent_ah_excess_gm3
-            b_tent = (-med_drh) >= cfg.weather.tent_rh_excess_pct and (-med_dah) >= cfg.weather.tent_ah_excess_gm3
-
-            if a_tent:
-                inside_dev, outside_dev = primary_id, secondary_id
-                role_code = "a_inside"
-                role_label = f"{primary_id.upper()} inside / {secondary_id.upper()} outside"
-                warmth_f, rh_ex, ah_ex = round(med_dt, 2), round(med_drh, 1), round(med_dah, 2)
-            elif b_tent:
-                inside_dev, outside_dev = secondary_id, primary_id
-                role_code = "b_inside"
-                role_label = f"{secondary_id.upper()} inside / {primary_id.upper()} outside"
-                warmth_f, rh_ex, ah_ex = round(-med_dt, 2), round(-med_drh, 1), round(-med_dah, 2)
-            elif abs(med_dt) >= 1.0 or abs(med_drh) >= 3.0:
-                role_code = "open_air_near_gear"
-                role_label = "Open-air bivy (slight gear warmth offset)"
-                outside_dev = secondary_id if med_dt >= 0 else primary_id
-            else:
-                role_code = "open_air_converged"
-                role_label = "Open-air bivy (sensors converged)"
-                outside_dev = primary_id
-
-            if inside_dev is not None and prev_inside is not None and inside_dev != prev_inside:
-                role_swapped = True
-                role_label += " (ROLE SWAP)"
-            if inside_dev is not None:
-                prev_inside = inside_dev
-        else:
-            role_code = "single_sensor"
-            role_label = f"Single sensor ({primary_id.upper()})"
-            outside_dev = primary_id
-
-        tent_inside_by_night_morning[d_morn] = inside_dev
-        out_map = min_b if (outside_dev == secondary_id and secondary_id is not None) else min_a
-        in_map = (min_a if inside_dev == primary_id else min_b) if inside_dev is not None else None
-
-        camp_out = [(m, out_map[m]) for m in all_min_ms if camp_s_ms <= m <= camp_e_ms and m in out_map]
-        if not camp_out:
-            continue
-        low_m, low_row = min(camp_out, key=lambda pair: pair[1].temp_f)
-        in_low: float | None = None
-        if in_map is not None:
-            camp_in = [in_map[m].temp_f for m in all_min_ms if camp_s_ms <= m <= camp_e_ms and m in in_map]
-            if camp_in:
-                in_low = round(min(camp_in), 2)
-
-        dew_spreads = [
-            r.temp_f - calc_psychrometrics(r.temp_f, r.rh_pct).dew_point_f
-            for _, r in camp_out
-        ]
-        min_spread = round(min(dew_spreads), 2)
-
-        dawn_pts = [(m, out_map[m]) for m in all_min_ms if dawn_s_ms <= m <= dawn_e_ms and m in out_map]
-        pd_low_f: float | None = None
-        pd_low_dt: datetime | None = None
-        if dawn_pts:
-            dm, drow = min(dawn_pts, key=lambda pair: pair[1].temp_f)
-            if drow.temp_f <= low_row.temp_f + 1.0:
-                pd_low_f = round(drow.temp_f, 2)
-                pd_low_dt = utc_ms_to_dt(dm).astimezone(local_tz)
-
-        nights.append(
-            NightMicroclimate(
-                night_num=n_idx + 1,
-                date_evening=d_eve,
-                date_morning=d_morn,
-                role_code=role_code,
-                role_label=role_label,
-                inside_device=inside_dev,
-                outside_device=outside_dev,
-                role_swapped=role_swapped,
-                outside_low_f=round(low_row.temp_f, 2),
-                outside_low_local=utc_ms_to_dt(low_m).astimezone(local_tz),
-                inside_low_f=in_low,
-                warmth_benefit_f=warmth_f,
-                rh_excess_pct=rh_ex,
-                ah_excess_gm3=ah_ex,
-                min_dew_spread_f=min_spread,
-                condensation_risk=(min_spread <= cfg.weather.condensation_dew_spread_f),
-                post_dawn_low_f=pd_low_f,
-                post_dawn_low_local=pd_low_dt,
-            )
-        )
-
-    # 2. Build true ambient minute stream (choosing cooler sensor during daytime solar spikes & outside sensor at night)
+    nights, tent_inside_by_night_morning = _classify_overnight_microclimates(
+        dates, all_min_ms, min_a, min_b, primary_id, secondary_id, cfg
+    )
     gpx_by_date = {str(t["date_local"]): t for t in tracks}
-    ambient_by_min: dict[int, tuple[float, float, PsychroMetrics]] = {}
-    solar_by_date: dict[str, list[tuple[int, str, float, float]]] = {}
+    ambient_by_min, solar_by_date = _build_ambient_minute_stream(
+        all_min_ms, min_a, min_b, primary_id, secondary_id, tent_inside_by_night_morning, cfg
+    )
 
-    for m_ms in all_min_ms:
-        ra = min_a.get(m_ms)
-        rb = min_b.get(m_ms)
-        dt_loc = utc_ms_to_dt(m_ms).astimezone(local_tz)
-        d_str = dt_loc.strftime("%Y-%m-%d")
-
-        if ra is not None and rb is not None and secondary_id is not None:
-            # Check if inside an overnight tent camp window (18:00..09:00)
-            morn_key = (dt_loc + timedelta(days=1)).strftime("%Y-%m-%d") if dt_loc.hour >= 18 else d_str
-            in_dev = tent_inside_by_night_morning.get(morn_key) if (dt_loc.hour >= 18 or dt_loc.hour < 9) else None
-            if in_dev == primary_id:
-                amb_t, amb_rh = rb.temp_f, rb.rh_pct
-            elif in_dev == secondary_id:
-                amb_t, amb_rh = ra.temp_f, ra.rh_pct
-            else:
-                diff = ra.temp_f - rb.temp_f
-                if abs(diff) >= cfg.weather.solar_divergence_f and 7 <= dt_loc.hour <= 19:
-                    if diff > 0:
-                        amb_t, amb_rh = rb.temp_f, rb.rh_pct
-                        solar_by_date.setdefault(d_str, []).append((m_ms, primary_id, rb.temp_f, ra.temp_f))
-                    else:
-                        amb_t, amb_rh = ra.temp_f, ra.rh_pct
-                        solar_by_date.setdefault(d_str, []).append((m_ms, secondary_id, ra.temp_f, rb.temp_f))
-                else:
-                    amb_t = 0.5 * (ra.temp_f + rb.temp_f)
-                    amb_rh = 0.5 * (ra.rh_pct + rb.rh_pct)
-        elif ra is not None:
-            amb_t, amb_rh = ra.temp_f, ra.rh_pct
-        elif rb is not None:
-            amb_t, amb_rh = rb.temp_f, rb.rh_pct
-        else:
-            continue
-
-        ambient_by_min[m_ms] = (round(amb_t, 2), round(amb_rh, 2), calc_psychrometrics(amb_t, amb_rh))
-
-    # 3. Summarize per-day ambient metrics & DST-safe UTC-stepped hourly rows
     day_summaries: list[DayWeatherSummary] = []
     hourly_rows: list[HourlyWeatherRow] = []
 
@@ -528,7 +470,6 @@ def analyze_trip_weather(
         if not day_mins:
             continue
         trail_mins = [m for m in day_mins if trk_s_ms <= m <= trk_e_ms] or day_mins
-
         t_temps = [ambient_by_min[m][0] for m in trail_mins]
         t_rhs = [ambient_by_min[m][1] for m in trail_mins]
         t_vpds = [ambient_by_min[m][2].vpd_kpa for m in trail_mins]
@@ -539,36 +480,20 @@ def analyze_trip_weather(
         raw_sp = solar_by_date.get(d_str, [])
         if raw_sp:
             peak_m, hot_d, amb_v, sp_v = max(raw_sp, key=lambda x: x[3] - x[2])
-            spikes.append(
-                SolarSpikeEvent(
-                    date_str=d_str,
-                    peak_local=utc_ms_to_dt(peak_m).astimezone(local_tz),
-                    hot_device=hot_d,
-                    ambient_temp_f=round(amb_v, 1),
-                    spike_temp_f=round(sp_v, 1),
-                    excess_f=round(sp_v - amb_v, 1),
-                    duration_min=len(raw_sp),
-                )
-            )
+            spikes.append(SolarSpikeEvent(
+                date_str=d_str, peak_local=utc_ms_to_dt(peak_m).astimezone(local_tz),
+                hot_device=hot_d, ambient_temp_f=round(amb_v, 1),
+                spike_temp_f=round(sp_v, 1), excess_f=round(sp_v - amb_v, 1), duration_min=len(raw_sp),
+            ))
 
-        day_summaries.append(
-            DayWeatherSummary(
-                day_num=day_num,
-                date_str=d_str,
-                route_title=str(trk.get("route_title") or d_str),
-                sample_count=len(day_mins),
-                trail_min_f=round(min(t_temps), 1),
-                trail_max_f=round(max(t_temps), 1),
-                trail_avg_f=round(sum(t_temps) / len(t_temps), 1),
-                trail_min_rh=round(min(t_rhs), 1),
-                trail_max_rh=round(max(t_rhs), 1),
-                trail_max_vpd_kpa=round(max(t_vpds), 2),
-                day_min_f=round(min(d_temps), 1),
-                day_max_f=round(max(d_temps), 1),
-                min_dew_spread_f=round(min(d_spreads), 1),
-                solar_spikes=spikes,
-            )
-        )
+        day_summaries.append(DayWeatherSummary(
+            day_num=day_num, date_str=d_str, route_title=str(trk.get("route_title") or d_str),
+            sample_count=len(day_mins), trail_min_f=round(min(t_temps), 1),
+            trail_max_f=round(max(t_temps), 1), trail_avg_f=round(sum(t_temps) / len(t_temps), 1),
+            trail_min_rh=round(min(t_rhs), 1), trail_max_rh=round(max(t_rhs), 1),
+            trail_max_vpd_kpa=round(max(t_vpds), 2), day_min_f=round(min(d_temps), 1),
+            day_max_f=round(max(d_temps), 1), min_dew_spread_f=round(min(d_spreads), 1), solar_spikes=spikes,
+        ))
 
         for b0_ms, b1_ms, hr_loc in iter_utc_hour_bins(d_str, local_tz):
             b_mins = [m for m in day_mins if b0_ms <= m < b1_ms]
@@ -581,59 +506,35 @@ def analyze_trip_weather(
             b_ts = [min_b[m].temp_f for m in b_mins if m in min_b]
             a_rhs = [min_a[m].rh_pct for m in b_mins if m in min_a]
             b_rhs = [min_b[m].rh_pct for m in b_mins if m in min_b]
-            overlaps_trail = not (b1_ms <= trk_s_ms or b0_ms >= trk_e_ms)
-            hourly_rows.append(
-                HourlyWeatherRow(
-                    date_str=d_str,
-                    hour_start_ms=b0_ms,
-                    hour_local=hr_loc,
-                    phase="trail" if overlaps_trail else "camp",
-                    ambient_temp_f=round(avg_t, 1),
-                    ambient_rh_pct=round(avg_rh, 1),
-                    dew_point_f=psy.dew_point_f,
-                    vpd_kpa=psy.vpd_kpa,
-                    abs_humidity_gm3=psy.abs_humidity_gm3,
-                    sensor_a_temp_f=round(sum(a_ts) / len(a_ts), 1) if a_ts else None,
-                    sensor_b_temp_f=round(sum(b_ts) / len(b_ts), 1) if b_ts else None,
-                    sensor_a_rh_pct=round(sum(a_rhs) / len(a_rhs), 1) if a_rhs else None,
-                    sensor_b_rh_pct=round(sum(b_rhs) / len(b_rhs), 1) if b_rhs else None,
-                )
-            )
+            hourly_rows.append(HourlyWeatherRow(
+                date_str=d_str, hour_start_ms=b0_ms, hour_local=hr_loc,
+                phase="trail" if not (b1_ms <= trk_s_ms or b0_ms >= trk_e_ms) else "camp",
+                ambient_temp_f=round(avg_t, 1), ambient_rh_pct=round(avg_rh, 1),
+                dew_point_f=psy.dew_point_f, vpd_kpa=psy.vpd_kpa, abs_humidity_gm3=psy.abs_humidity_gm3,
+                sensor_a_temp_f=round(sum(a_ts) / len(a_ts), 1) if a_ts else None,
+                sensor_b_temp_f=round(sum(b_ts) / len(b_ts), 1) if b_ts else None,
+                sensor_a_rh_pct=round(sum(a_rhs) / len(a_rhs), 1) if a_rhs else None,
+                sensor_b_rh_pct=round(sum(b_rhs) / len(b_rhs), 1) if b_rhs else None,
+            ))
 
     if not day_summaries:
         return None
 
     return TripWeatherReport(
-        trip_slug=cfg.trip_slug,
-        tz_label=cfg.trip.tz_label_for(dates[0]),
-        sources=sources,
-        is_dual_sensor=is_dual,
-        primary_id=primary_id,
-        secondary_id=secondary_id,
-        calibration=cal,
-        days=day_summaries,
-        nights=nights,
-        hourly_rows=hourly_rows,
-        ambient_by_minute_ms=ambient_by_min,
+        trip_slug=cfg.trip_slug, tz_label=cfg.trip.tz_label_for(dates[0]),
+        sources=sources, is_dual_sensor=is_dual, primary_id=primary_id, secondary_id=secondary_id,
+        calibration=cal, days=day_summaries, nights=nights,
+        hourly_rows=hourly_rows, ambient_by_minute_ms=ambient_by_min,
     )
 
 
-def slice_unit_weather_metrics(
-    report: TripWeatherReport | None,
-    date_str: str,
-    ts_start: float,
-    ts_end: float,
-) -> dict[str, Any] | None:
+def slice_unit_weather_metrics(report: TripWeatherReport | None, date_str: str, ts_start: float, ts_end: float) -> dict[str, Any] | None:
     """Slice ambient temperature, RH, VPD, and post-dawn chill notes over ``[ts_start, ts_end]``."""
     if report is None or not report.ambient_by_minute_ms:
         return None
     s_ms = int(round((ts_start - 180.0) * 1000.0))
     e_ms = int(round((ts_end + 180.0) * 1000.0))
-    hits = [
-        (m, vals)
-        for m, vals in report.ambient_by_minute_ms.items()
-        if s_ms <= m <= e_ms
-    ]
+    hits = [(m, vals) for m, vals in report.ambient_by_minute_ms.items() if s_ms <= m <= e_ms]
     if not hits:
         return None
     hits.sort(key=lambda pair: pair[0])
@@ -652,29 +553,33 @@ def slice_unit_weather_metrics(
                 )
                 break
 
-    return {
-        "t_start_f": temps[0],
-        "t_end_f": temps[-1],
-        "t_min_f": min(temps),
-        "t_max_f": max(temps),
-        "rh_avg_pct": sum(rhs) / len(rhs),
-        "vpd_max_kpa": max(vpds),
-        "post_dawn_note": post_dawn_note,
-    }
+    return {"t_start_f": temps[0], "t_end_f": temps[-1], "t_min_f": min(temps), "t_max_f": max(temps), "rh_avg_pct": sum(rhs) / len(rhs), "vpd_max_kpa": max(vpds), "post_dawn_note": post_dawn_note}
 
 
 def archive_weather_slice(cfg: CairnConfig, *, tracks: list[dict[str, Any]] | None = None) -> Path | None:
-    """Export tall UTC ``trips/<slug>/weather/weather_samples.csv`` including calibration window."""
-    return write_weather_slice_csv(cfg, tracks=tracks)
+    """Query ``TelemetryDB`` and export tall UTC ``trips/<slug>/weather/weather_samples.csv`` with calibration rows."""
+    resolved = tracks if tracks is not None else load_gpx_dir_resolved(cfg.paths.gpx_dir, cfg)
+    if not resolved:
+        return None
+    dates = sorted({str(t["date_local"]) for t in resolved})
+    s_utc, _ = local_day_bounds_utc(dates[0], cfg.trip.tz)
+    _, e_utc = local_day_bounds_utc(dates[-1], cfg.trip.tz)
+    s_ms = dt_to_utc_ms(s_utc) - 12 * HOUR_MS
+    e_ms = dt_to_utc_ms(e_utc) + 12 * HOUR_MS
 
+    out_csv = cfg.paths.weather_dir / WEATHER_SLICE_FILENAME
+    db_path = cfg.paths.shared_telemetry_db
+    if not db_path.is_file():
+        return out_csv if out_csv.is_file() else None
 
-def export_wide_weather_csv(report: TripWeatherReport, out_path: Path) -> Path:
-    """Write minute-aligned wide ambient weather CSV to ``out_path``."""
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(["timestamp_utc", "ambient_temp_f", "ambient_rh_pct", "dew_point_f", "vpd_kpa", "abs_humidity_gm3"])
-        for m_ms in sorted(report.ambient_by_minute_ms.keys()):
-            t_f, rh, psy = report.ambient_by_minute_ms[m_ms]
-            writer.writerow([utc_ms_to_iso(m_ms), f"{t_f:.2f}", f"{rh:.1f}", f"{psy.dew_point_f:.2f}", f"{psy.vpd_kpa:.3f}", f"{psy.abs_humidity_gm3:.2f}"])
-    return out_path
+    pad_ms = 10 * 86_400_000
+    with TelemetryDB(db_path, create=False) as db:
+        all_near = db.query_weather_samples(start_ms=s_ms - pad_ms, end_ms=e_ms + pad_ms)
+
+    trip_rows = [r for r in all_near if s_ms <= r.ts_ms <= e_ms]
+    if not trip_rows:
+        return None
+    outside_rows = [r for r in all_near if r.ts_ms > e_ms + 6 * HOUR_MS][:4000]
+    if len(outside_rows) < 200:
+        outside_rows = [r for r in all_near if r.ts_ms < s_ms - 6 * HOUR_MS][-4000:]
+    return write_weather_slice_rows(out_csv, trip_rows + outside_rows)

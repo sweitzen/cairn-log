@@ -40,42 +40,94 @@ import shlex
 from cairn_log.cli import build_cli_parser, iter_cli_command_specs
 from cairn_log.config import DEFAULT_CONFIG, load_config, save_trip_lock
 from cairn_log.domain.constants import PACKAGE_VERSION, STATIC_BASEMAP_CHOICES, USER_AGENT, normalize_static_basemap
-import hashlib
-import json
-import types
-from unittest.mock import MagicMock, patch
-
-import numpy as np
-from PIL import Image
-
-from cairn_log.adapters.google_timeline import load_google_timeline
 from cairn_log.domain.geo import compute_framed_mercator_bounds, coords_in_us_3dep_bounds, extract_date_str
-from cairn_log.domain.telemetry_models import TimelineActivity, TimelinePoint, TimelineVisit, iso_to_utc_ms, parse_iso_utc
+from cairn_log.domain.telemetry_models import iso_to_utc_ms, parse_iso_utc
 from cairn_log.domain.time_windows import parse_local_hhmm, parse_local_time_window, parse_tz_window_spec, resolve_timezone
 from cairn_log.domain.yaml_io import dump_yaml_text, load_yaml_file, parse_frontmatter_tags, parse_yaml_text, split_markdown_sections
-from cairn_log.services.dem import bilinear_sample_dem_m, fetch_cached_dem_grid
-from cairn_log.services.exiftool import build_exiftool_record, run_exiftool_batch, verify_exiftool_readback
-from cairn_log.services.google_drive import upload_workbook_to_google_sheet
-from cairn_log.services.ors_routing import TrackPointRec, enrich_track_elevations
-from cairn_log.services.tiles import fetch_basemap_image, resolve_basemap_preset
+
+KNOWN_SUBPACKAGES: frozenset[str] = frozenset({
+    "domain", "config", "adapters", "services", "core", "renderers", "pipeline",
+})
 
 ALLOWED_LAYER_DEPS: dict[str, frozenset[str]] = {
+    "pkg_root": frozenset({"pkg_root", "domain"}),
     "domain": frozenset({"domain"}),
     "config": frozenset({"domain", "config"}),
     "adapters": frozenset({"domain", "adapters"}),
-    "services": frozenset({"domain", "config", "services"}),
+    "services": frozenset({"domain", "services"}),
     "core": frozenset({"domain", "config", "adapters", "services", "core"}),
     "renderers": frozenset({"domain", "config", "adapters", "services", "core", "renderers"}),
     "pipeline": frozenset({"domain", "config", "adapters", "services", "core", "renderers"}),
+    "cli": frozenset({"pkg_root", "config", "pipeline", "cli"}),
 }
 
 FORBIDDEN_LAYER_LIBS: dict[str, frozenset[str]] = {
-    "domain": frozenset({"matplotlib", "openpyxl", "PIL", "sqlite3"}),
-    "config": frozenset({"matplotlib", "openpyxl", "PIL", "sqlite3"}),
-    "adapters": frozenset({"matplotlib", "openpyxl", "PIL"}),
-    "services": frozenset({"matplotlib", "openpyxl"}),
-    "core": frozenset({"matplotlib", "openpyxl"}),
+    "pkg_root": frozenset({"gpxpy", "matplotlib", "numpy", "openpyxl", "PIL", "sqlite3", "urllib"}),
+    "domain": frozenset({"gpxpy", "matplotlib", "numpy", "openpyxl", "PIL", "sqlite3", "urllib"}),
+    "config": frozenset({"gpxpy", "matplotlib", "numpy", "openpyxl", "PIL", "sqlite3", "urllib"}),
+    "adapters": frozenset({"gpxpy", "matplotlib", "openpyxl", "PIL", "sqlite3", "urllib"}),
+    "services": frozenset({"gpxpy", "matplotlib", "openpyxl", "sqlite3"}),
+    "core": frozenset({"matplotlib", "openpyxl", "urllib"}),
+    "renderers": frozenset({"sqlite3", "urllib"}),
+    "pipeline": frozenset({"csv", "gpxpy", "matplotlib", "numpy", "openpyxl", "PIL", "sqlite3", "urllib"}),
+    "cli": frozenset({"csv", "gpxpy", "matplotlib", "numpy", "openpyxl", "PIL", "sqlite3", "urllib"}),
 }
+
+
+def classify_source_layer(pkg_rel: Path) -> str:
+    """Classify ``src/cairn_log/<pkg_rel>`` into its architectural layer identifier."""
+    if len(pkg_rel.parts) > 1:
+        return pkg_rel.parts[0]
+    return "cli" if pkg_rel.name == "cli.py" else "pkg_root"
+
+
+def resolve_import_targets(
+    node: ast.Import | ast.ImportFrom,
+    pkg_rel: Path | None,
+) -> tuple[list[str], bool]:
+    """Resolve absolute or relative ``Import``/``ImportFrom`` AST nodes into module paths and escape flag."""
+    if isinstance(node, ast.Import):
+        return [alias.name for alias in node.names if alias.name], False
+    if node.level == 0:
+        if node.module == "cairn_log":
+            return [f"cairn_log.{alias.name}" for alias in node.names if alias.name], False
+        return ([node.module] if node.module else []), False
+    if pkg_rel is None:
+        return ([node.module] if node.module else []), False
+    cur_pkg = ("cairn_log", *pkg_rel.parts[:-1])
+    ascend = node.level - 1
+    if ascend >= len(cur_pkg):
+        return [], True
+    base_pkg = ".".join(cur_pkg[: len(cur_pkg) - ascend])
+    if node.module:
+        return [f"{base_pkg}.{node.module}"], False
+    return [f"{base_pkg}.{alias.name}" for alias in node.names if alias.name], False
+
+
+def check_layer_imports_for_snippet(pkg_rel_posix: str, src_text: str) -> list[str]:
+    """Validate 7-layer DAG and forbidden-library rules on ``src/cairn_log/<pkg_rel_posix>``."""
+    pkg_rel = Path(pkg_rel_posix)
+    rel = f"src/cairn_log/{pkg_rel.as_posix()}"
+    layer = classify_source_layer(pkg_rel)
+    tree = ast.parse(src_text, filename=rel)
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+                continue
+            mod_names, escaped = resolve_import_targets(node, pkg_rel)
+            if escaped:
+                violations.append(f"RELATIVE_ESCAPE: {rel}:{node.lineno}")
+            for mod_name in mod_names:
+                root_lib = mod_name.split(".")[0]
+                if layer in FORBIDDEN_LAYER_LIBS and root_lib in FORBIDDEN_LAYER_LIBS[layer]:
+                    violations.append(f"FORBIDDEN_LIB: {rel}:{node.lineno} ({layer} imports {mod_name})")
+                if mod_name.startswith("cairn_log."):
+                    second = mod_name.split(".")[1]
+                    dep_layer = "cli" if second == "cli" else (second if second in KNOWN_SUBPACKAGES else "pkg_root")
+                    if layer in ALLOWED_LAYER_DEPS and dep_layer not in ALLOWED_LAYER_DEPS[layer]:
+                        violations.append(f"DAG_LEAK: {rel}:{node.lineno} ({layer} -> {mod_name})")
+    return violations
 
 FORBIDDEN_PERSONAL_TOKENS: tuple[str, ...] = (
     "H50" + "74", "BA" + "7B", "SM-" + "S938U", "SM-" + "S908U",
@@ -117,10 +169,11 @@ class TestArchitectureAndDrift(unittest.TestCase):
             if not mod_doc or len(mod_doc.strip()) < 15:
                 violations.append(f"THIN_MODULE_DOC: {rel}")
 
+            pkg_rel: Path | None = None
             layer = "tests"
             if is_src:
                 pkg_rel = py_path.relative_to(REPO_ROOT / "src" / "cairn_log")
-                layer = pkg_rel.parts[0] if len(pkg_rel.parts) > 1 else "root"
+                layer = classify_source_layer(pkg_rel)
 
             if layer == "pipeline" and "__main__" in src_text:
                 for node in tree.body:
@@ -152,22 +205,21 @@ class TestArchitectureAndDrift(unittest.TestCase):
                         if alias.name.startswith("_") and not alias.name.startswith("__"):
                             violations.append(f"PRIVATE_IMPORT: {rel}:{node.lineno} imports '{alias.name}'")
 
-                    # Check 7-layer DAG and forbidden UI/plotting libraries
-                    mod_names = (
-                        [node.module]
-                        if isinstance(node, ast.ImportFrom) and node.module
-                        else [a.name for a in node.names]
-                    )
+                    # Check 7-layer DAG (including relative imports) and forbidden libraries
+                    mod_names, escaped = resolve_import_targets(node, pkg_rel)
+                    if escaped:
+                        violations.append(f"RELATIVE_ESCAPE: {rel}:{node.lineno}")
                     for mod_name in mod_names:
                         root_lib = mod_name.split(".")[0]
                         if layer in FORBIDDEN_LAYER_LIBS and root_lib in FORBIDDEN_LAYER_LIBS[layer]:
                             violations.append(f"FORBIDDEN_LIB: {rel}:{node.lineno} ({layer} imports {mod_name})")
                         if is_src and mod_name.startswith("cairn_log."):
-                            parts = mod_name.split(".")
-                            if len(parts) >= 2:
-                                dep_layer = parts[1]
-                                if layer in ALLOWED_LAYER_DEPS and dep_layer not in ALLOWED_LAYER_DEPS[layer]:
-                                    violations.append(f"DAG_LEAK: {rel}:{node.lineno} ({layer} -> {mod_name})")
+                            second = mod_name.split(".")[1]
+                            dep_layer = (
+                                "cli" if second == "cli" else (second if second in KNOWN_SUBPACKAGES else "pkg_root")
+                            )
+                            if layer in ALLOWED_LAYER_DEPS and dep_layer not in ALLOWED_LAYER_DEPS[layer]:
+                                violations.append(f"DAG_LEAK: {rel}:{node.lineno} ({layer} -> {mod_name})")
 
                     if py_path.name != "__init__.py":
                         for alias in node.names:
@@ -583,93 +635,27 @@ class TestArchitectureAndDrift(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     load_config(root / "config.yml", trip="2026-08_cfg-guards", require_trip=True)
 
-    def test_timeline_domain_models_and_service_edge_hardening(self) -> None:
-        """Verify Layer-0 Timeline models, NoData DEM masking, 3DEP chunking, tiles, ExifTool, and Drive query escaping."""
-        tp = TimelinePoint(36.1, -112.1, datetime(2026, 8, 10, 12, 0, tzinfo=timezone.utc))
-        tv = TimelineVisit(36.1, -112.1, tp.time_utc, tp.time_utc)
-        ta = TimelineActivity(tp.time_utc, tp.time_utc, "HIKING", "foot-hiking")
-        self.assertEqual((tp.ts > 0.0, tv.lat, ta.mapped_profile), (True, 36.1, "foot-hiking"))
+    def test_ast_ratchet_catches_relative_upward_and_forbidden_layer_imports(self) -> None:
+        """Verify AST layer checker flags relative upward leaks, services->config, and forbidden cli/pipeline libs."""
+        v_rel = check_layer_imports_for_snippet("domain/geo.py", "from ..pipeline import tagger\n")
+        self.assertTrue(any("DAG_LEAK" in v for v in v_rel), v_rel)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            tl_p = root / "tl_bad_floats.json"
-            tl_p.write_text(json.dumps({
-                "semanticSegments": [{
-                    "startTime": "2026-08-10T12:00:00Z",
-                    "timelinePath": [{"point": "36.1000, -112.1000", "durationMinutesOffsetFromStartTime": "bad"}],
-                    "activity": {"topCandidate": {"type": "HIKING", "probability": "nan"}, "distanceMeters": "bad"},
-                }]
-            }), encoding="utf-8")
-            self.assertEqual(load_google_timeline(tl_p).total_points_kept, 1)
+        v_esc = check_layer_imports_for_snippet("domain/geo.py", "from ...outside import helper\n")
+        self.assertTrue(any("RELATIVE_ESCAPE" in v for v in v_esc), v_esc)
 
-            bounds = compute_framed_mercator_bounds([(-112.1, 36.1), (-112.0, 36.2)], 1.5, 0.1, 0.2)
-            xmin, xmax, ymin, ymax = bounds
-            cache_key = f"3dep_v1|{xmin:.1f},{ymin:.1f},{xmax:.1f},{ymax:.1f}|64x64"
-            tif_p = root / "cache" / "3dep_dem" / f"{hashlib.sha1(cache_key.encode('utf-8')).hexdigest()[:20]}.tif"
-            tif_p.parent.mkdir(parents=True, exist_ok=True)
-            grid_m = np.full((64, 64), 2000.0, dtype=np.float32)
-            grid_m[:20, :20] = -9999.0
-            Image.fromarray(grid_m, mode="F").save(tif_p, format="TIFF")
-            dem_ft = fetch_cached_dem_grid(bounds, 64, 64, root / "cache", offline=True, max_dim=64)
-            self.assertIsNone(bilinear_sample_dem_m(dem_ft, bounds, 36.21, -112.11))
-            self.assertAlmostEqual(bilinear_sample_dem_m(dem_ft, bounds, 36.10, -112.00) or 0.0, 2000.0, places=1)
+        v_svc_cfg = check_layer_imports_for_snippet("services/ors_routing.py", "from cairn_log.config import CairnConfig\n")
+        self.assertTrue(any("DAG_LEAK" in v for v in v_svc_cfg), v_svc_cfg)
 
-            cfg = load_config(REPO_ROOT / "config.yml", require_trip=False)
-            us_pts = [TrackPointRec(35.0 + i * 0.25, -111.0, None, tp.time_utc) for i in range(22)]
-            us_pts.append(TrackPointRec(23.0, -110.0, 800.0, tp.time_utc))
-            with patch("cairn_log.services.ors_routing.fetch_cached_dem_grid", return_value=np.full((8, 8), 3280.839895)) as m_dem:
-                self.assertIn("3dep", enrich_track_elevations(us_pts, cfg, api_key=None, offline=True))
-                self.assertGreaterEqual(m_dem.call_count, 20)
-                self.assertAlmostEqual(us_pts[21].ele_m or 0.0, 1000.0, places=1)
-                self.assertAlmostEqual(us_pts[-1].ele_m or 0.0, 800.0, places=1)
+        v_cli = check_layer_imports_for_snippet("cli.py", "import matplotlib\nfrom cairn_log.renderers import charts\n")
+        self.assertTrue(any("FORBIDDEN_LIB" in v for v in v_cli), v_cli)
+        self.assertTrue(any("DAG_LEAK" in v for v in v_cli), v_cli)
 
-            one_tile = Image.new("RGBA", (256, 256), (40, 60, 80, 255))
-            with patch("cairn_log.services.tiles._fetch_single_tile", side_effect=[one_tile] + [None] * 30):
-                _, had_t = fetch_basemap_image(
-                    resolve_basemap_preset("usgs_topo"), (-1.25e7, -1.24e7, 4.3e6, 4.4e6),
-                    400, 300, root / "tiles", offline=True, contour_color="#GGGGGG",
-                )
-                self.assertFalse(had_t)
+        v_root = check_layer_imports_for_snippet("__init__.py", "import PIL\nfrom cairn_log.core import gpx_io\n")
+        self.assertTrue(any("FORBIDDEN_LIB" in v for v in v_root), v_root)
+        self.assertTrue(any("DAG_LEAK" in v for v in v_root), v_root)
 
-            rec_dash = build_exiftool_record(Path("-leading_dash.jpg"), caption="2026", title="10420")
-            self.assertEqual(rec_dash["SourceFile"], "./-leading_dash.jpg")
-            seen_args: list[str] = []
-
-            def fake_exif_run(cmd: list[str], **_kw: object) -> MagicMock:
-                """Capture ExifTool ``-@`` argfile entry and return numeric JSON tags."""
-                seen_args.append(Path(cmd[cmd.index("-@") + 1]).read_text(encoding="utf-8").strip())
-                return MagicMock(returncode=0, stderr="", stdout=json.dumps([{
-                    "SourceFile": Path("./-leading_dash.jpg").resolve().as_posix(), "Description": 2026, "Title": 10420,
-                }]))
-
-            with patch("cairn_log.services.exiftool.subprocess.run", side_effect=fake_exif_run):
-                run_exiftool_batch(Path("/usr/bin/exiftool"), [{"SourceFile": "-leading_dash.jpg"}])
-                self.assertEqual(verify_exiftool_readback(Path("/usr/bin/exiftool"), [rec_dash]), [])
-            self.assertEqual(seen_args, ["./-leading_dash.jpg", "./-leading_dash.jpg"])
-
-            xlsx_p, tok_p = root / "tracks.xlsx", root / "token.json"
-            xlsx_p.write_bytes(b"PK")
-            tok_p.write_text("{}", encoding="utf-8")
-            fake_svc = MagicMock()
-            fake_svc.files.return_value.list.return_value.execute.return_value = {"files": []}
-            fake_svc.files.return_value.create.return_value.execute.return_value = {"id": "id1", "webViewLink": "u"}
-            fake_creds = MagicMock(from_authorized_user_file=MagicMock(return_value=MagicMock(valid=True)))
-            fake_mods = {
-                "google": types.ModuleType("google"),
-                "google.auth": types.ModuleType("google.auth"),
-                "google.auth.transport": types.ModuleType("google.auth.transport"),
-                "google.auth.transport.requests": types.SimpleNamespace(Request=MagicMock()),
-                "google.oauth2": types.ModuleType("google.oauth2"),
-                "google.oauth2.credentials": types.SimpleNamespace(Credentials=fake_creds),
-                "google_auth_oauthlib": types.ModuleType("google_auth_oauthlib"),
-                "google_auth_oauthlib.flow": types.SimpleNamespace(InstalledAppFlow=MagicMock()),
-                "googleapiclient": types.ModuleType("googleapiclient"),
-                "googleapiclient.discovery": types.SimpleNamespace(build=MagicMock(return_value=fake_svc)),
-                "googleapiclient.http": types.SimpleNamespace(MediaFileUpload=MagicMock()),
-            }
-            with patch.dict("sys.modules", fake_mods):
-                upload_workbook_to_google_sheet(xlsx_p, sheet_title="S", credentials_path=root / "c.json", token_path=tok_p, folder_id="dir'1\\2")
-            self.assertIn("'dir\\'1\\\\2' in parents", fake_svc.files.return_value.list.call_args.kwargs["q"])
+        v_pipe = check_layer_imports_for_snippet("pipeline/maps.py", "import sqlite3, urllib.request, PIL, gpxpy\n")
+        self.assertEqual(len([v for v in v_pipe if "FORBIDDEN_LIB" in v]), 4, v_pipe)
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, tzinfo
 import math
 import re
+from typing import Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 MINUTE_MS = 60_000
@@ -105,7 +106,7 @@ def _parse_fixed_utc_offset(text: str) -> tzinfo | None:
     return timezone(timedelta(minutes=total_min), name=f"UTC{match.group(1)}{hrs:02d}:{mins:02d}")
 
 
-def _localize_monotonic(naive: datetime, local_tz: tzinfo) -> datetime:
+def localize_monotonic(naive: datetime, local_tz: tzinfo) -> datetime:
     """Attach ``local_tz`` to ``naive``, clamping nonexistent spring-forward gap times to the transition instant."""
     dt0 = naive.replace(tzinfo=local_tz, fold=0)
     dt1 = naive.replace(tzinfo=local_tz, fold=1)
@@ -158,8 +159,8 @@ def local_day_bounds_utc(date_str: str, local_tz: tzinfo) -> tuple[datetime, dat
     """
     base = datetime.strptime(date_str, "%Y-%m-%d")
     next_day = base + timedelta(days=1)
-    start_local = _localize_monotonic(base, local_tz)
-    end_local = _localize_monotonic(next_day, local_tz)
+    start_local = localize_monotonic(base, local_tz)
+    end_local = localize_monotonic(next_day, local_tz)
     return start_local.astimezone(timezone.utc), end_local.astimezone(timezone.utc)
 
 
@@ -193,10 +194,10 @@ def parse_local_hhmm(date_str: str, hhmm: str, local_tz: tzinfo) -> datetime:
     second = int(parts[2]) if len(parts) == 3 else 0
     base = datetime.strptime(date_str, "%Y-%m-%d")
     if hour == 24 and minute == 0 and second == 0:
-        return _localize_monotonic(base + timedelta(days=1), local_tz)
+        return localize_monotonic(base + timedelta(days=1), local_tz)
     if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
         raise ValueError(f"Out-of-range time token {hhmm!r} on {date_str}.")
-    return _localize_monotonic(base.replace(hour=hour, minute=minute, second=second), local_tz)
+    return localize_monotonic(base.replace(hour=hour, minute=minute, second=second), local_tz)
 
 
 def parse_local_time_window(
@@ -272,3 +273,15 @@ def parse_tz_window_spec(spec: str) -> TravelTzWindow:
         tz_name=tz_name,
         snappable=False,
     )
+
+
+def tz_for_naive(
+    dt_naive: datetime,
+    default_tz: tzinfo,
+    windows: Sequence[TravelTzWindow],
+) -> tzinfo:
+    """Return the active ``tzinfo`` for ``dt_naive`` across travel windows or ``default_tz``."""
+    for win in windows:
+        if win.start_naive <= dt_naive <= win.end_naive:
+            return win.tz
+    return default_tz

@@ -17,6 +17,7 @@ from pathlib import Path
 import sqlite3
 from typing import Iterable
 
+from cairn_log.core.telemetry_schema import SCHEMA_VERSION, build_schema_sql
 from cairn_log.domain.telemetry_models import (
     BioActivityRecordRow,
     BioActivityRow,
@@ -28,172 +29,11 @@ from cairn_log.domain.telemetry_models import (
     IngestLogRecord,
     TelemetryDbStats,
     WeatherRow,
-    compute_file_sha256,
     dt_to_utc_ms,
     iso_to_utc_ms,
     utc_ms_to_dt,
     utc_ms_to_iso,
 )
-
-SCHEMA_VERSION = 1
-SUPPORTS_STRICT = sqlite3.sqlite_version_info >= (3, 37, 0)
-
-
-def _build_schema_sql() -> str:
-    """Return DDL for all 9 Schema v1 tables and 4 human-readable ISO-8601 UTC views."""
-    strict_kw = " STRICT" if SUPPORTS_STRICT else ""
-    return f"""
-    CREATE TABLE IF NOT EXISTS devices (
-        device_id TEXT PRIMARY KEY,
-        label TEXT NOT NULL,
-        domain TEXT NOT NULL,
-        vendor TEXT,
-        model TEXT,
-        meta_json TEXT
-    ){strict_kw};
-
-    CREATE TABLE IF NOT EXISTS ingest_log (
-        file_sha256 TEXT PRIMARY KEY,
-        source_path TEXT NOT NULL,
-        adapter TEXT NOT NULL,
-        ingested_at_utc TEXT NOT NULL,
-        row_count INTEGER NOT NULL,
-        min_ts_ms INTEGER,
-        max_ts_ms INTEGER
-    ){strict_kw};
-
-    CREATE TABLE IF NOT EXISTS weather_samples (
-        device_id TEXT NOT NULL,
-        ts_ms INTEGER NOT NULL,
-        temp_f REAL NOT NULL,
-        rh_pct REAL NOT NULL,
-        PRIMARY KEY (device_id, ts_ms)
-    ){strict_kw};
-    CREATE INDEX IF NOT EXISTS idx_weather_ts ON weather_samples (ts_ms);
-
-    CREATE TABLE IF NOT EXISTS bio_steps (
-        start_ms INTEGER NOT NULL,
-        end_ms INTEGER NOT NULL,
-        source TEXT NOT NULL,
-        steps INTEGER NOT NULL,
-        PRIMARY KEY (start_ms, end_ms, source)
-    ){strict_kw};
-    CREATE INDEX IF NOT EXISTS idx_bio_steps_end ON bio_steps (end_ms);
-
-    CREATE TABLE IF NOT EXISTS bio_samples (
-        ts_ms INTEGER NOT NULL,
-        source TEXT NOT NULL,
-        metric TEXT NOT NULL,
-        value REAL NOT NULL,
-        PRIMARY KEY (ts_ms, source, metric)
-    ){strict_kw};
-    CREATE INDEX IF NOT EXISTS idx_bio_samples_metric_ts ON bio_samples (metric, ts_ms);
-
-    CREATE TABLE IF NOT EXISTS bio_sleep (
-        start_ms INTEGER NOT NULL,
-        end_ms INTEGER NOT NULL,
-        source TEXT NOT NULL,
-        stage TEXT NOT NULL,
-        PRIMARY KEY (start_ms, source)
-    ){strict_kw};
-    CREATE INDEX IF NOT EXISTS idx_bio_sleep_end ON bio_sleep (end_ms);
-
-    CREATE TABLE IF NOT EXISTS bio_activities (
-        activity_id TEXT PRIMARY KEY,
-        source TEXT NOT NULL,
-        start_ms INTEGER NOT NULL,
-        end_ms INTEGER NOT NULL,
-        sport TEXT,
-        sub_sport TEXT,
-        pack_weight_kg REAL,
-        distance_m REAL,
-        ascent_m REAL,
-        descent_m REAL,
-        active_kcal INTEGER,
-        avg_hr INTEGER,
-        max_hr INTEGER,
-        avg_cadence_spm REAL,
-        avg_power_w REAL,
-        aerobic_te REAL,
-        anaerobic_te REAL,
-        training_load REAL,
-        gpx_exported TEXT
-    ){strict_kw};
-    CREATE INDEX IF NOT EXISTS idx_bio_activities_start ON bio_activities (start_ms);
-
-    CREATE TABLE IF NOT EXISTS bio_activity_records (
-        activity_id TEXT NOT NULL,
-        ts_ms INTEGER NOT NULL,
-        lat REAL,
-        lon REAL,
-        ele_m REAL,
-        hr_bpm INTEGER,
-        cadence_spm REAL,
-        speed_mps REAL,
-        power_w REAL,
-        grade_pct REAL,
-        temp_c REAL,
-        stamina_pct REAL,
-        PRIMARY KEY (activity_id, ts_ms),
-        FOREIGN KEY (activity_id) REFERENCES bio_activities(activity_id) ON DELETE CASCADE
-    ){strict_kw};
-
-    CREATE TABLE IF NOT EXISTS bio_daily (
-        date_local TEXT NOT NULL,
-        source TEXT NOT NULL,
-        resting_hr INTEGER,
-        hrv_avg_ms REAL,
-        hrv_status TEXT,
-        sleep_score INTEGER,
-        bb_min INTEGER,
-        bb_max INTEGER,
-        stress_avg INTEGER,
-        training_readiness INTEGER,
-        vo2_max REAL,
-        active_kcal INTEGER,
-        bmr_kcal INTEGER,
-        PRIMARY KEY (date_local, source)
-    ){strict_kw};
-
-    CREATE VIEW IF NOT EXISTS v_weather_samples AS
-    SELECT
-        strftime('%Y-%m-%dT%H:%M:%SZ', ts_ms / 1000, 'unixepoch') AS ts_utc,
-        ts_ms,
-        device_id,
-        temp_f,
-        rh_pct
-    FROM weather_samples;
-
-    CREATE VIEW IF NOT EXISTS v_bio_steps AS
-    SELECT
-        strftime('%Y-%m-%dT%H:%M:%SZ', start_ms / 1000, 'unixepoch') AS start_utc,
-        strftime('%Y-%m-%dT%H:%M:%SZ', end_ms / 1000, 'unixepoch') AS end_utc,
-        start_ms,
-        end_ms,
-        source,
-        steps
-    FROM bio_steps;
-
-    CREATE VIEW IF NOT EXISTS v_bio_samples AS
-    SELECT
-        strftime('%Y-%m-%dT%H:%M:%SZ', ts_ms / 1000, 'unixepoch') AS ts_utc,
-        ts_ms,
-        source,
-        metric,
-        value
-    FROM bio_samples;
-
-    CREATE VIEW IF NOT EXISTS v_bio_sleep AS
-    SELECT
-        strftime('%Y-%m-%dT%H:%M:%SZ', start_ms / 1000, 'unixepoch') AS start_utc,
-        strftime('%Y-%m-%dT%H:%M:%SZ', end_ms / 1000, 'unixepoch') AS end_utc,
-        start_ms,
-        end_ms,
-        source,
-        stage
-    FROM bio_sleep;
-    """
-
 
 class TelemetryDB:
     """Context-managed SQLite store for multi-trip weather and biometrics telemetry."""
@@ -212,7 +52,7 @@ class TelemetryDB:
             conn.execute("PRAGMA foreign_keys = ON")
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = NORMAL")
-            conn.executescript(_build_schema_sql())
+            conn.executescript(build_schema_sql())
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
         else:
@@ -306,15 +146,20 @@ class TelemetryDB:
         return len(payload)
 
     def delete_weather_device_samples(self, device_id: str) -> int:
-        """Delete ``weather_samples``, ``devices``, and matching ``ingest_log`` rows for ``device_id``."""
+        """Delete ``weather_samples``, ``devices``, and ``:<device_id>`` ``ingest_log`` rows for ``device_id``."""
         dev_low = device_id.strip().lower()
-        cur = self.conn.execute("DELETE FROM weather_samples WHERE device_id = ?", (device_id,))
-        self.conn.execute("DELETE FROM devices WHERE device_id = ? AND domain = 'weather'", (device_id,))
+        cur = self.conn.execute(
+            "DELETE FROM weather_samples WHERE device_id = ? OR lower(device_id) = ?",
+            (device_id, dev_low),
+        )
         self.conn.execute(
-            "DELETE FROM ingest_log WHERE lower(adapter) IN (?, ?) "
-            "OR (adapter IN ('govee_csv', 'govee_zip') AND (lower(source_path) LIKE ? "
-            "OR NOT EXISTS (SELECT 1 FROM devices WHERE domain = 'weather')))",
-            (f"govee_csv:{dev_low}", f"govee_zip:{dev_low}", f"%{dev_low}%"),
+            "DELETE FROM devices WHERE (device_id = ? OR lower(device_id) = ?) AND domain = 'weather'",
+            (device_id, dev_low),
+        )
+        self.conn.execute(
+            "DELETE FROM ingest_log WHERE instr(adapter, ':') > 0 "
+            "AND lower(substr(adapter, instr(adapter, ':') + 1)) = ?",
+            (dev_low,),
         )
         return cur.rowcount
 
@@ -685,6 +530,6 @@ def read_telemetry_db_stats(db_path: Path) -> TelemetryDbStats:
 __all__ = [
     "BioActivityRecordRow", "BioActivityRow", "BioDailyRow", "BioSampleRow", "BioSleepRow",
     "BioStepRow", "DeviceRecord", "IngestLogRecord", "SCHEMA_VERSION", "TelemetryDB",
-    "TelemetryDbStats", "WeatherRow", "compute_file_sha256", "dt_to_utc_ms",
+    "TelemetryDbStats", "WeatherRow", "dt_to_utc_ms",
     "iso_to_utc_ms", "read_telemetry_db_stats", "utc_ms_to_dt", "utc_ms_to_iso",
 ]

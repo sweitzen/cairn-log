@@ -18,7 +18,7 @@ from typing import Any
 
 from cairn_log.config import CairnConfig
 from cairn_log.domain.geo import extract_date_str
-from cairn_log.domain.yaml_io import load_yaml_file
+from cairn_log.domain.yaml_io import coerce_yaml_bool, load_yaml_file
 
 
 DEFAULT_EXCLUDE_DIRS: tuple[str, ...] = ("Edited", "RAW", "Rejects", "Trash")
@@ -65,23 +65,6 @@ def in_date_range(date_str: str, date_range: tuple[str | None, str | None] | Non
     if hi and date_str > hi:
         return False
     return True
-
-
-def _coerce_manifest_bool(val: Any, label: str, *, default: bool = False) -> bool:
-    """Strictly validate and coerce YAML boolean values in ``sources.yml``."""
-    if val is None:
-        return default
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, int) and val in (0, 1):
-        return bool(val)
-    if isinstance(val, str):
-        low = val.strip().lower()
-        if low in ("true", "yes", "on", "1"):
-            return True
-        if low in ("false", "no", "off", "0"):
-            return False
-    raise ValueError(f"Expected a boolean for '{label}', got {val!r}.")
 
 
 def flatten_exclude_specs(
@@ -180,7 +163,7 @@ def resolve_photo_sources(photos_path: Path) -> SourcePlan:
     if not resolved_dirs:
         raise ValueError(f"No valid photo directories configured in {manifest_file}.")
 
-    recursive = _coerce_manifest_bool(raw.get("recursive"), "sources.yml recursive", default=False)
+    recursive = coerce_yaml_bool(raw.get("recursive"), "sources.yml recursive", default=False)
     raw_excl_dirs = raw.get("exclude_dirs")
     if isinstance(raw_excl_dirs, list):
         excl_dirs = tuple(str(x).strip() for x in raw_excl_dirs if str(x).strip())

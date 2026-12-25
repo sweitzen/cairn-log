@@ -1,10 +1,10 @@
 """
-cairn-log :: Photo-vs-GPX Alignment & Clock Drift Diagnostics (`alignment.py`)
-==============================================================================
+cairn-log :: Photo-vs-GPX Alignment & Clock Drift Stage (`pipeline/alignment.py`)
+=================================================================================
 
-Implements ``cairn check``, comparing geotagged photo EXIF timestamps and GPS
-coordinates against daily GPX tracks to quantify camera clock skew, spatial
-interpolation error, and outlier frames (with ``--day`` filtering support).
+Implements ``cairn check``, orchestrating photo-to-GPX spatial alignment,
+camera clock-skew diagnostics, and Markdown report generation via ``core.gpx_io``
+and ``renderers.markdown_reports``.
 """
 
 from __future__ import annotations
@@ -12,14 +12,13 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 from pathlib import Path
-import statistics
-from typing import Any
 
 from cairn_log.config import CairnConfig, save_resolved_config
-from cairn_log.core.gpx_io import interpolate_gpx, load_gpx_dir_resolved
+from cairn_log.core.day_selectors import select_date_strings
+from cairn_log.core.gpx_io import evaluate_photo_gpx_alignment, load_gpx_dir_resolved
 from cairn_log.core.photo_sources import find_filename_collisions
-from cairn_log.core.trip_plan import scan_localized_media, select_date_strings
-from cairn_log.domain.geo import haversine_ft
+from cairn_log.core.trip_plan import scan_localized_media
+from cairn_log.renderers.markdown_reports import format_alignment_report_markdown
 
 
 def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
@@ -30,39 +29,6 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--day", nargs="+", default=None, help="Filter diagnostics to specific day number(s) or YYYY-MM-DD date(s).")
     parser.add_argument("--all", action="store_true", help="Inspect all discovered dates.")
     parser.add_argument("--outlier-ft", type=float, default=None, help="Spatial error threshold in feet for flagging outliers.")
-
-
-def _estimate_best_clock_offset_sec(
-    geotagged_items: list[dict[str, Any]],
-    gpx: dict[str, Any],
-) -> tuple[int, float]:
-    """Grid-search camera clock offsets in ``[-600, +600]`` seconds minimizing median spatial error."""
-    if not geotagged_items:
-        return 0, 0.0
-
-    def _median_err_ft(offset_s: int) -> float:
-        """Compute median photo-to-GPX spatial error (ft) at ``offset_s`` seconds."""
-        return statistics.median(
-            haversine_ft(
-                float(it["exif_lat"]),
-                float(it["exif_lon"]),
-                pos["gpx_lat"],
-                pos["gpx_lon"],
-            )
-            for it in geotagged_items
-            for pos in (interpolate_gpx(gpx, float(it["ts"]) + offset_s),)
-        )
-
-    best_offset = 0
-    best_med = _median_err_ft(0)
-    for cand in range(-600, 601, 15):
-        if cand == 0:
-            continue
-        med = _median_err_ft(cand)
-        if med + 1e-6 < best_med or (abs(med - best_med) <= 1e-6 and abs(cand) < abs(best_offset)):
-            best_med = med
-            best_offset = cand
-    return best_offset, best_med
 
 
 def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
@@ -87,59 +53,16 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
 
     target_dates = select_date_strings(all_dates, args.day, bool(args.all), active_cfg)
     collisions = find_filename_collisions({d: items_by_date.get(d, []) for d in target_dates})
-
-    slug_label = active_cfg.trip_slug or "trip"
-    md_lines: list[str] = [
-        f"# Photo-vs-GPX Alignment Check — `{slug_label}`",
-        "",
-        "| Date | GPX Track | Media | Geotagged | Median Error (ft) | Max Error (ft) | Outliers | Clock Skew Hint |",
-        "|---|---|---:|---:|---:|---:|---:|---|",
-    ]
-    outlier_details: list[str] = []
-
-    for d_str in target_dates:
-        gpx = gpx_by_date.get(d_str)
-        day_items = items_by_date.get(d_str, [])
-        geo_items = [it for it in day_items if it.get("exif_lat") is not None and it.get("exif_lon") is not None]
-
-        if gpx is None:
-            md_lines.append(f"| {d_str} | *missing* | {len(day_items)} | {len(geo_items)} | — | — | — | — |")
-            continue
-
-        errs: list[float] = []
-        day_outliers = 0
-        for it in geo_items:
-            interp = interpolate_gpx(gpx, float(it["ts"]))
-            err = haversine_ft(float(it["exif_lat"]), float(it["exif_lon"]), interp["gpx_lat"], interp["gpx_lon"])
-            errs.append(err)
-            if err > outlier_ft:
-                day_outliers += 1
-                gap_s = float(interp["nearest_gap_sec"])
-                outlier_details.append(
-                    f"- `{d_str}` `{it['filename']}` ({it['time_local']:%H:%M:%S}): "
-                    f"offset **{err:,.0f} ft** ({interp['phase']}, nearest GPX gap {gap_s:.0f}s)"
-                )
-
-        med_s = f"{statistics.median(errs):,.0f}" if errs else "—"
-        max_s = f"{max(errs):,.0f}" if errs else "—"
-        best_off, best_med = _estimate_best_clock_offset_sec(geo_items, gpx)
-        skew_s = f"{best_off:+d}s ({best_med:,.0f} ft)" if geo_items and abs(best_off) >= 30 else "0s (aligned)"
-        md_lines.append(
-            f"| {d_str} | `{gpx['filename']}` | {len(day_items)} | {len(geo_items)} | "
-            f"{med_s} | {max_s} | {day_outliers} | {skew_s} |"
-        )
-
-    if collisions:
-        md_lines.extend(["", "## Same-Date Filename Collisions", ""])
-        for d_str, dups in sorted(collisions.items()):
-            for fname, paths in dups:
-                joined = ", ".join(str(p) for p in paths)
-                md_lines.append(f"- `{d_str}` `{fname}`: {joined}")
-
-    if outlier_details:
-        md_lines.extend(["", f"## Spatial Outliers (> {outlier_ft:,.0f} ft)", "", *outlier_details])
-
-    report_text = "\n".join(md_lines) + "\n"
+    day_rows, outliers = evaluate_photo_gpx_alignment(
+        target_dates, gpx_by_date, items_by_date, outlier_ft=outlier_ft
+    )
+    report_text = format_alignment_report_markdown(
+        active_cfg.trip_slug or "trip",
+        day_rows,
+        outliers,
+        collisions,
+        outlier_ft=outlier_ft,
+    )
     print(report_text.rstrip())
 
     if args.out is not None:

@@ -17,13 +17,9 @@ from pathlib import Path
 from typing import Any
 
 from cairn_log.config import CairnConfig
-from cairn_log.core.bearings import resolve_item_bearings
-from cairn_log.core.descriptions import StoryUnitDescription
 from cairn_log.core.gpx_io import is_breadcrumb_gpx, slice_gpx_points_for_unit
-from cairn_log.core.trip_plan import effective_coords
 from cairn_log.domain.geo import (
     compute_framed_mercator_bounds,
-    format_duration,
     lonlat_to_mercator,
 )
 from cairn_log.renderers.map_clustering import (
@@ -71,97 +67,6 @@ class _MapCanvasContext:
     panel_h_px: int
     bounds: tuple[float, float, float, float]
     contour_polylines: list[tuple[int, list[tuple[float, float]]]]
-
-
-def prepare_unit_for_mapping(
-    unit: dict[str, Any],
-    date_str: str,
-    desc: StoryUnitDescription | None,
-    cfg: CairnConfig,
-) -> dict[str, Any]:
-    """Align unit items with culled ``output/<date>/<unit>/`` files, indices, and 3-tier bearings."""
-    unit_id = unit["unit_id"]
-    items = list(unit.get("items") or [])
-
-    exported_dir = cfg.paths.output_dir / date_str / unit_id
-    if exported_dir.is_dir():
-        kept_names = {
-            p.name.lower()
-            for p in exported_dir.iterdir()
-            if p.is_file() and p.suffix.lower() in cfg.media.all_media_exts
-        }
-        if kept_names:
-            filtered = [it for it in items if it["filename"].lower() in kept_names]
-            if filtered:
-                items = filtered
-
-    media_lookup = desc.media_by_filename if desc else {}
-    prepared_items: list[dict[str, Any]] = []
-
-    for pos, it in enumerate(items, start=1):
-        entry = media_lookup.get(it["filename"].lower())
-        display_idx = entry.index if (entry and entry.index is not None) else pos
-        caption = entry.description if entry else None
-
-        lat, lon, coord_src = effective_coords(it)
-        is_excluded_pin = bool(it.get("is_gps_status")) and not cfg.maps.include_gps_status_pins
-        bearings = (
-            []
-            if is_excluded_pin
-            else resolve_item_bearings(it, caption, parse_captions=cfg.maps.parse_caption_directions)
-        )
-        prepared_items.append({
-            **it,
-            "display_idx": display_idx,
-            "caption": caption,
-            "pin_lat": lat,
-            "pin_lon": lon,
-            "pin_coord_src": coord_src,
-            "exclude_pin": is_excluded_pin,
-            "bearings": bearings,
-        })
-
-    if not prepared_items:
-        mile_s = float(unit.get("mile_start", 0.0))
-        mile_e = float(unit.get("mile_end", mile_s))
-        mile_span = max(0.0, mile_e - mile_s)
-        return {
-            **unit,
-            "title": desc.title if (desc and desc.title) else None,
-            "prepared_items": [],
-            "plottable_items": [],
-            "kept_count": 0,
-            "mile_start": mile_s,
-            "mile_end": mile_e,
-            "mile_span": mile_span,
-            "is_stationary": (mile_span < 0.02) or (unit.get("phase_str") in {"PRE", "POST"}),
-        }
-
-    first, last = prepared_items[0], prepared_items[-1]
-    mile_start = float(first.get("cum_mi", 0.0))
-    mile_end = float(last.get("cum_mi", 0.0))
-    mile_span = max(0.0, mile_end - mile_start)
-    is_stationary = (mile_span < 0.02) or (unit.get("phase_str") in {"PRE", "POST"})
-
-    return {
-        **unit,
-        "title": desc.title if (desc and desc.title) else None,
-        "prepared_items": prepared_items,
-        "plottable_items": [
-            it for it in prepared_items
-            if (not it["exclude_pin"]) and it["pin_lat"] is not None and it["pin_lon"] is not None
-        ],
-        "kept_count": len(prepared_items),
-        "ts_start": first["ts"],
-        "ts_end": last["ts"],
-        "time_start": first["time_local"],
-        "time_end": last["time_local"],
-        "duration_str": format_duration(last["ts"] - first["ts"]),
-        "mile_start": mile_start,
-        "mile_end": mile_end,
-        "mile_span": mile_span,
-        "is_stationary": is_stationary,
-    }
 
 
 def _init_map_card_canvas(

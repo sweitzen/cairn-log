@@ -15,19 +15,18 @@ from dataclasses import replace
 from pathlib import Path
 
 from cairn_log.config import CairnConfig, save_resolved_config
+from cairn_log.core.day_selectors import select_date_strings
 from cairn_log.core.gpx_io import load_gpx_dir_resolved
-from cairn_log.core.trip_plan import select_date_strings
-from cairn_log.core.weather import (
-    analyze_trip_weather,
-    archive_weather_slice,
-    export_wide_weather_csv,
-)
+from cairn_log.core.weather import analyze_trip_weather, archive_weather_slice
 from cairn_log.renderers.charts import render_weather_chart
 from cairn_log.renderers.markdown_reports import format_weather_log_markdown
+from cairn_log.renderers.telemetry_exports import export_wide_weather_csv
 
 
 def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
     """Register CLI flags for ``cairn weather``."""
+    parser.add_argument("--day", nargs="+", default=None, help="Filter analysis to specific day number(s) or YYYY-MM-DD date(s).")
+    parser.add_argument("--all", action="store_true", help="Analyze all discovered GPX dates (overriding trip.default_days).")
     parser.add_argument("--gpx-dir", type=Path, default=None, help="Override GPX directory.")
     parser.add_argument("--out", type=Path, default=None, help="Output Markdown weather report path.")
     parser.add_argument("--csv-out", type=Path, default=None, help="Optional wide minute-grid ambient weather CSV path.")
@@ -52,9 +51,14 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     if args.gpx_dir is not None:
         active_cfg = replace(active_cfg, paths=replace(active_cfg.paths, gpx_dir=Path(args.gpx_dir).resolve()))
 
+    if args.day and args.all:
+        select_date_strings([], args.day, True, active_cfg)
+
     tracks = load_gpx_dir_resolved(active_cfg.paths.gpx_dir, active_cfg)
-    if tracks and active_cfg.trip.default_days:
-        keep_dates = set(select_date_strings(sorted({str(t["date_local"]) for t in tracks}), None, False, active_cfg))
+    if tracks:
+        keep_dates = set(
+            select_date_strings(sorted({str(t["date_local"]) for t in tracks}), args.day, bool(args.all), active_cfg)
+        )
         tracks = [t for t in tracks if str(t["date_local"]) in keep_dates]
 
     report = analyze_trip_weather(active_cfg, gpx_tracks=tracks)

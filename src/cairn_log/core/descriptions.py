@@ -21,6 +21,7 @@ from cairn_log.domain.constants import (
     UNIT_FOLDER_RE,
 )
 from cairn_log.domain.yaml_io import (
+    coerce_yaml_int,
     parse_frontmatter_tags,
     split_frontmatter,
     split_markdown_sections,
@@ -89,7 +90,7 @@ def parse_description_file(path: Path) -> StoryUnitDescription:
         raise ValueError(f"Invalid story-unit identifier {unit!r} in {path}.")
 
     tags = parse_frontmatter_tags(fm)
-    exp_cnt = int(fm["expected_count"]) if fm.get("expected_count") is not None else None
+    exp_cnt = coerce_yaml_int(fm["expected_count"], f"{path.name} expected_count") if fm.get("expected_count") is not None else None
 
     sections = split_markdown_sections(body)
     story_lines = sections.get("story", [])
@@ -281,9 +282,7 @@ def validate_unbundled_description_entry(rel_posix: str, markdown_text: str) -> 
     if not UNIT_FOLDER_RE.match(unit) or unit.lower() != stem_unit.lower():
         raise ValueError(f"Mismatched or invalid frontmatter unit {unit!r} for {fname!r}.")
     if fm.get("expected_count") is not None:
-        if isinstance(fm["expected_count"], bool):
-            raise ValueError(f"Invalid boolean expected_count in {fname!r}.")
-        int(fm["expected_count"])
+        coerce_yaml_int(fm["expected_count"], f"{fname} expected_count")
     secs = split_markdown_sections(body)
     if not fm and not any(k in secs for k in ("story", "media", "media captions")):
         raise ValueError(f"Bundled description {fname!r} is missing YAML frontmatter and ## Story / ## Media sections.")

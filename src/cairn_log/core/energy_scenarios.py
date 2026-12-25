@@ -23,7 +23,7 @@ from cairn_log.core.biometrics import analyze_trip_biometrics
 from cairn_log.core.energy import TripEnergyReport, analyze_trip_energy
 from cairn_log.core.gpx_io import load_gpx_dir_resolved
 from cairn_log.core.pack_state import coerce_fuel_bool, load_fuel_log_model, resolve_energy_snapshot_path
-from cairn_log.core.trip_plan import select_date_strings
+from cairn_log.core.day_selectors import select_date_strings
 from cairn_log.domain.yaml_io import load_yaml_file
 
 SWEEP_PARAM_ALIASES: dict[str, str] = {

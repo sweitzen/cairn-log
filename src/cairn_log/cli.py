@@ -34,6 +34,7 @@ from cairn_log.pipeline import (
 )
 
 TRIP_OPTIONAL_COMMANDS: frozenset[str] = frozenset({"init", "status", "ingest", "clean-cache"})
+AUTO_TRIP_DISABLED_COMMANDS: frozenset[str] = frozenset({"init", "status", "ingest"})
 
 
 class TrackingArgumentParser(argparse.ArgumentParser):
@@ -179,7 +180,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     require_trip = cmd not in TRIP_OPTIONAL_COMMANDS
-    allow_auto_trip = cmd != "init"
+    allow_auto_trip = (cmd not in AUTO_TRIP_DISABLED_COMMANDS) or bool(getattr(args, "trip", None))
     try:
         cfg = load_config(
             getattr(args, "config", None),
@@ -195,6 +196,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         ImportError,
         KeyError,
         ValueError,
+        TypeError,
+        OverflowError,
         RuntimeError,
         OSError,
     ) as exc:
