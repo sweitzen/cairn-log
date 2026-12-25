@@ -35,6 +35,16 @@ from cairn_log.domain.telemetry_models import (
     utc_ms_to_iso,
 )
 
+def format_sqlite_ro_uri(raw_posix_path: str) -> str:
+    """Format a resolved POSIX-slash filesystem path as an escaped read-only SQLite ``file:`` URI."""
+    esc_p = raw_posix_path.replace("%", "%25").replace("?", "%3f").replace("#", "%23")
+    if esc_p.startswith("//"):
+        return f"file:{esc_p}?mode=ro"
+    if esc_p.startswith("/"):
+        return f"file://{esc_p}?mode=ro"
+    return f"file:///{esc_p}?mode=ro"
+
+
 class TelemetryDB:
     """Context-managed SQLite store for multi-trip weather and biometrics telemetry."""
 
@@ -56,8 +66,7 @@ class TelemetryDB:
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
         else:
-            esc_p = self.db_path.resolve().as_posix().replace("%", "%25").replace("?", "%3f").replace("#", "%23")
-            uri = f"file:{esc_p}?mode=ro"
+            uri = format_sqlite_ro_uri(self.db_path.resolve().as_posix())
             conn = sqlite3.connect(uri, uri=True)
         self._conn = conn
         return self
@@ -531,5 +540,5 @@ __all__ = [
     "BioActivityRecordRow", "BioActivityRow", "BioDailyRow", "BioSampleRow", "BioSleepRow",
     "BioStepRow", "DeviceRecord", "IngestLogRecord", "SCHEMA_VERSION", "TelemetryDB",
     "TelemetryDbStats", "WeatherRow", "dt_to_utc_ms",
-    "iso_to_utc_ms", "read_telemetry_db_stats", "utc_ms_to_dt", "utc_ms_to_iso",
+    "iso_to_utc_ms", "format_sqlite_ro_uri", "read_telemetry_db_stats", "utc_ms_to_dt", "utc_ms_to_iso",
 ]

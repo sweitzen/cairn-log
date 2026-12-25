@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -36,7 +37,7 @@ from cairn_log.adapters.libreview import parse_libreview_csv
 from cairn_log.config import load_config
 from cairn_log.core.ingest import ingest_telemetry_sources
 from cairn_log.core.route_synth import export_garmin_track_to_gpx
-from cairn_log.core.telemetry_db import TelemetryDB
+from cairn_log.core.telemetry_db import TelemetryDB, format_sqlite_ro_uri
 from cairn_log.core.tz_history import extract_timeline_tz_windows
 from cairn_log.core.biometrics import analyze_trip_biometrics, archive_biometrics_slice
 from cairn_log.renderers.telemetry_exports import export_wide_biometrics_csv
@@ -201,8 +202,17 @@ class TestTelemetryEdgeAndInvariants(unittest.TestCase):
                 [("06:45Z", 46.0), ("07:45Z", 44.0), ("08:15Z", 41.0), ("09:15Z", 39.0)],
             )
 
-            # 3. TelemetryDB NaN float resilience & read-only URI escaping for '?', '#', and '%' in folder paths
-            special_db = root / "folder?with#special%20chars" / "telemetry.sqlite"
+            # 3. TelemetryDB NaN float resilience & read-only URI escaping across Windows/POSIX paths
+            self.assertEqual(
+                format_sqlite_ro_uri("C:/Users/alice/dir?a#b%20c/telemetry.sqlite"),
+                "file:///C:/Users/alice/dir%3fa%23b%2520c/telemetry.sqlite?mode=ro",
+            )
+            self.assertEqual(
+                format_sqlite_ro_uri("//nas/share/dir#1/telemetry.sqlite"),
+                "file://nas/share/dir%231/telemetry.sqlite?mode=ro",
+            )
+            special_folder = "folder#with%20special_chars" if os.name == "nt" else "folder?with#special%20chars"
+            special_db = root / special_folder / "telemetry.sqlite"
             t_ms = dt_to_utc_ms(datetime(2026, 8, 10, 12, 0, tzinfo=timezone.utc))
             with TelemetryDB(special_db, create=True) as db:
                 n_wx = db.upsert_weather_samples([

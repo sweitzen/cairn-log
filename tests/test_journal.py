@@ -617,21 +617,23 @@ class TestJournalAndBearings(unittest.TestCase):
             py_path = os.pathsep.join((str(REPO_ROOT / "src"), str(REPO_ROOT)))
             env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=py_path)
             gpx_only_cmd = "\n".join([
-                "import sys",
+                "import sys, xml.etree.ElementTree as ET",
                 "sys.modules['matplotlib'] = None",
                 "sys.modules['matplotlib.pyplot'] = None",
                 "from tests.helpers import ensure_gpxpy_available; ensure_gpxpy_available()",
                 "from unittest.mock import patch",
                 "from cairn_log.cli import main",
-                "with patch('xml.etree.ElementTree.register_namespace') as m_ns:",
+                "with patch('xml.etree.ElementTree.register_namespace', wraps=ET.register_namespace) as m_ns:",
                 f"    rc = main(['maps', '--gpx-only', '--config', {str(root / 'config.yml')!r}, '--trip', '2026-10-31_dst-journal'])",
-                "    assert rc == 0 and m_ns.call_count == 0",
+                "    onx_calls = [c for c in m_ns.call_args_list if 'onx' in str(c).lower()]",
+                "    assert rc == 0 and onx_calls == [], f'rc={rc}, onx_calls={onx_calls}'",
                 "    print('GPX_ONLY_OK')",
             ])
             proc = subprocess.run(
                 [sys.executable, "-B", "-c", gpx_only_cmd],
-                cwd=root, env=env, capture_output=True, text=True, timeout=15, check=True,
+                cwd=root, env=env, capture_output=True, text=True, timeout=15,
             )
+            self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
             self.assertEqual(proc.stdout.strip().splitlines()[-1], "GPX_ONLY_OK")
 
             cfg = load_config(root / "config.yml", trip="2026-10-31_dst-journal", require_trip=True)

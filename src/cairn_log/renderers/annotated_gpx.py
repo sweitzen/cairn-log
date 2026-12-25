@@ -35,14 +35,15 @@ def _attach_onx_color(gpx_elem: Any, color: str, icon: str | None = None) -> Non
 
 
 def _normalize_onx_xml_namespace(xml_text: str) -> str:
-    """Normalize local ElementTree ``nsN`` prefixes bound to ``ONX_NS`` into ``onx:*`` tags."""
+    """Normalize serialized ``ONX_NS`` extension tags into valid ``onx:*`` GPX 1.1 elements."""
     esc_ns = re.escape(ONX_NS)
-    prefixes = set(re.findall(rf'xmlns:(ns\d+)="{esc_ns}"', xml_text))
-    normalized = xml_text
+    normalized = xml_text.replace(f"<{ONX_NS}:", "<onx:").replace(f"</{ONX_NS}:", "</onx:")
+    prefixes = set(re.findall(rf'xmlns:(ns\d+)="{esc_ns}"', normalized))
     for pfx in sorted(prefixes):
         normalized = re.sub(rf'\s+xmlns:{pfx}="{esc_ns}"', "", normalized)
         normalized = normalized.replace(f"<{pfx}:", "<onx:").replace(f"</{pfx}:", "</onx:")
-    if "<onx:" in normalized and f'xmlns:onx="{ONX_NS}"' not in normalized:
+    if "<onx:" in normalized:
+        normalized = re.sub(rf'\s+xmlns:onx="{esc_ns}"', "", normalized)
         normalized = re.sub(r"<gpx\b", f'<gpx xmlns:onx="{ONX_NS}"', normalized, count=1)
     return normalized
 
