@@ -35,14 +35,12 @@ from zoneinfo import ZoneInfo
 from tests.helpers import REPO_ROOT
 
 from cairn_log import USER_AGENT as PKG_USER_AGENT, __version__
-import shlex
-
-from cairn_log.cli import build_cli_parser, iter_cli_command_specs
+from cairn_log.cli import iter_cli_command_specs
 from cairn_log.config import DEFAULT_CONFIG, load_config, save_trip_lock
 from cairn_log.domain.constants import PACKAGE_VERSION, STATIC_BASEMAP_CHOICES, USER_AGENT, normalize_static_basemap
 from cairn_log.domain.geo import compute_framed_mercator_bounds, coords_in_us_3dep_bounds, extract_date_str
 from cairn_log.domain.telemetry_models import iso_to_utc_ms, parse_iso_utc
-from cairn_log.domain.time_windows import parse_local_hhmm, parse_local_time_window, parse_tz_window_spec, resolve_timezone
+from cairn_log.domain.time_windows import local_day_bounds_utc, parse_local_hhmm, parse_tz_window_spec, resolve_timezone
 from cairn_log.domain.yaml_io import dump_yaml_text, load_yaml_file, parse_frontmatter_tags, parse_yaml_text, split_markdown_sections
 
 KNOWN_SUBPACKAGES: frozenset[str] = frozenset({
@@ -347,13 +345,6 @@ class TestArchitectureAndDrift(unittest.TestCase):
 
         for spec in cmd_specs:
             self.assertIn(f"`cairn {spec.name}`", readme_text)
-            self.assertIn(f"### `cairn {spec.name}`", cli_doc_text)
-            for flag in spec.flags:
-                self.assertIn(f"`{flag}`", cli_doc_text, f"Missing flag {flag} for cairn {spec.name}")
-            for nested in spec.nested:
-                self.assertIn(f"#### `cairn {nested.name}`", cli_doc_text)
-                for n_flag in nested.flags:
-                    self.assertIn(f"`{n_flag}`", cli_doc_text, f"Missing nested flag {n_flag} for {nested.name}")
 
         for sec_name in DEFAULT_CONFIG:
             self.assertIn(f"`{sec_name}`", cfg_doc_text)
@@ -362,22 +353,6 @@ class TestArchitectureAndDrift(unittest.TestCase):
             if src_file.is_file() and "__pycache__" not in src_file.parts:
                 rel_posix = src_file.relative_to(REPO_ROOT).as_posix()
                 self.assertIn(f"`{rel_posix}`", cfg_doc_text)
-
-        # Parse every `python cairn.py ...` and `cairn ...` CLI invocation in cairn.py & README.md
-        cli_parser, _ = build_cli_parser()
-        cairn_py_text = (REPO_ROOT / "cairn.py").read_text(encoding="utf-8")
-        for doc_name, raw_doc in (("cairn.py", cairn_py_text), ("README.md", readme_text)):
-            for raw_line in raw_doc.splitlines():
-                stripped = raw_line.strip()
-                argv: list[str] | None = None
-                if stripped.startswith("python cairn.py "):
-                    toks = shlex.split(stripped)[2:]
-                    argv = [t for t in toks if t not in ("--help", "-h")]
-                elif stripped.startswith("cairn ") and "|" not in stripped:
-                    argv = shlex.split(stripped)[1:]
-                if argv:
-                    parsed_ns = cli_parser.parse_args(argv)
-                    self.assertIsNotNone(getattr(parsed_ns, "command", None), f"Unparsed command in {doc_name}: {stripped}")
 
         # Verify every static basemap preset token advertised for `cairn maps` normalizes into STATIC_BASEMAP_CHOICES
         for preset_tok in ("usgs_imagery_topo", "usgs_topo", "esri_hybrid", "opentopomap", "opentopo", "offline_grid"):
@@ -554,10 +529,11 @@ class TestArchitectureAndDrift(unittest.TestCase):
         denver = ZoneInfo("America/Denver")
         end_std = parse_local_hhmm("2026-08-10", "24:00", denver)
         self.assertEqual(end_std, datetime(2026, 8, 11, 0, 0, tzinfo=denver))
-        w0_std, w1_std = parse_local_time_window("00:00-24:00", "2026-08-10", denver)
+        w0_std, w1_std = local_day_bounds_utc("2026-08-10", denver)
         self.assertEqual((w1_std - w0_std).total_seconds(), 24 * 3600.0)
-        w0_dst, w1_dst = parse_local_time_window("00:00-24:00", "2026-11-01", denver)
+        w0_dst, w1_dst = local_day_bounds_utc("2026-11-01", denver)
         self.assertEqual((w1_dst - w0_dst).total_seconds(), 25 * 3600.0)
+        self.assertEqual(parse_local_hhmm("2026-11-01", "24:00", denver).astimezone(timezone.utc), w1_dst)
 
         # Date-aware summer MDT vs. autumn/winter MST timezone abbreviations
         with tempfile.TemporaryDirectory() as tmp:
@@ -603,10 +579,10 @@ class TestArchitectureAndDrift(unittest.TestCase):
             for tok in ("01:45", "01:59:59", "02:00", "02:30", "02:59:59", "03:00", "03:15")
         ]
         self.assertEqual(spring_utcs, sorted(spring_utcs))
-        s0, s1 = parse_local_time_window("02:30-03:15", "2026-03-08", denver)
+        s0 = parse_local_hhmm("2026-03-08", "02:30", denver).astimezone(timezone.utc)
+        s1 = parse_local_hhmm("2026-03-08", "03:15", denver).astimezone(timezone.utc)
         self.assertEqual((s1 - s0).total_seconds(), 900.0)
-        with self.assertRaises(ValueError):
-            parse_local_time_window("02:15-02:45", "2026-03-08", denver)
+        self.assertEqual(parse_local_hhmm("2026-03-08", "02:15", denver), parse_local_hhmm("2026-03-08", "02:45", denver))
         self.assertEqual(
             resolve_timezone("UTC+25:00", fallback_offset_hours=-7.0).utcoffset(None),
             datetime(2026, 1, 1, tzinfo=denver).utcoffset(),

@@ -12,12 +12,13 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from cairn_log.config import CairnConfig, save_resolved_config
+from cairn_log.config import CairnConfig, resolve_cli_path, save_resolved_config
 from cairn_log.core.day_selectors import select_date_strings
 from cairn_log.core.gpx_alignment import evaluate_photo_gpx_alignment
 from cairn_log.core.gpx_io import load_gpx_dir_resolved
 from cairn_log.core.photo_sources import find_filename_collisions
 from cairn_log.core.trip_plan import scan_localized_media
+from cairn_log.domain.yaml_io import coerce_yaml_finite_float
 from cairn_log.renderers.markdown_reports import format_alignment_report_markdown
 
 
@@ -34,11 +35,16 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
 def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Execute ``cairn check`` photo-to-GPX alignment diagnostics."""
     active_cfg = cfg.with_paths(
-        photos_dir=Path(args.photos_dir).resolve() if args.photos_dir is not None else None,
-        gpx_dir=Path(args.gpx_dir).resolve() if args.gpx_dir is not None else None,
+        photos_dir=resolve_cli_path(args.photos_dir),
+        gpx_dir=resolve_cli_path(args.gpx_dir),
     )
 
-    outlier_ft = float(args.outlier_ft) if args.outlier_ft is not None else active_cfg.telemetry.outlier_threshold_ft
+    if args.outlier_ft is not None:
+        outlier_ft = coerce_yaml_finite_float(args.outlier_ft, "--outlier-ft")
+        if outlier_ft < 0.0:
+            raise ValueError(f"'--outlier-ft' must be >= 0.0, got {outlier_ft}.")
+    else:
+        outlier_ft = active_cfg.telemetry.outlier_threshold_ft
     tracks = load_gpx_dir_resolved(active_cfg.paths.gpx_dir, active_cfg)
     gpx_by_date = {str(t["date_local"]): t for t in tracks}
 
@@ -64,11 +70,12 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     )
     print(report_text.rstrip())
 
-    if args.out is not None:
-        out_path = Path(args.out).resolve()
+    out_path = resolve_cli_path(args.out)
+    if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(report_text, encoding="utf-8")
         print(f"\nWrote alignment report: {out_path}")
+        if out_path.is_relative_to(active_cfg.paths.output_dir.resolve()):
+            save_resolved_config(active_cfg, "check")
 
-    save_resolved_config(active_cfg, "check")
     return 0

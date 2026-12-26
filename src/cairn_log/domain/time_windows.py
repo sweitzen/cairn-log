@@ -24,12 +24,6 @@ HOUR_MS = 3_600_000
 DAY_MS = 86_400_000
 
 UTC_OFFSET_RE = re.compile(r"^UTC([+-])(\d{1,2})(?::(\d{2}))?$", re.IGNORECASE)
-TIME_WINDOW_RE = re.compile(
-    r"^\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*(?:-|–|to)\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*$",
-    re.IGNORECASE,
-)
-
-
 @dataclass(frozen=True)
 class TravelTzWindow:
     """Naive device-clock window ``[start_naive, end_naive]`` mapped to a destination timezone."""
@@ -224,27 +218,6 @@ def parse_local_hhmm(date_str: str, hhmm: str, local_tz: tzinfo) -> datetime:
     return localize_monotonic(base.replace(hour=hour, minute=minute, second=second), local_tz)
 
 
-def parse_local_time_window(
-    spec: str,
-    date_str: str,
-    local_tz: tzinfo,
-) -> tuple[datetime, datetime]:
-    """Parse a local time window like ``'08:30-16:30'`` or ``'00:00-24:00'`` into ``(start_utc, end_utc)``."""
-    match = TIME_WINDOW_RE.match(spec or "")
-    if not match:
-        raise ValueError(
-            f"Invalid --time-window value '{spec}'. Expected 'HH:MM-HH:MM' (e.g., '08:30-16:30')."
-        )
-    start_tok, end_tok = match.group(1), match.group(2)
-    if start_tok.split(":", 1)[0] == "24":
-        raise ValueError(f"Invalid start time in --time-window '{spec}'.")
-    t0_utc = parse_local_hhmm(date_str, start_tok, local_tz).astimezone(timezone.utc)
-    t1_utc = parse_local_hhmm(date_str, end_tok, local_tz).astimezone(timezone.utc)
-    if t1_utc <= t0_utc:
-        raise ValueError(f"--time-window end must be after start: '{spec}'.")
-    return t0_utc, t1_utc
-
-
 def parse_window_bound(raw: str, is_end: bool = False) -> datetime:
     """Parse a naive device-time window bound (``YYYY-MM-DD`` or ``YYYY-MM-DD HH:MM[:SS]``)."""
     text = raw.strip().replace("T", " ")
@@ -271,6 +244,38 @@ def _host_has_iana_tzdata() -> bool:
         return False
 
 
+def validate_timezone_name(
+    tz_name: str | None,
+    fallback_offset_hours: float | None = None,
+    *,
+    label: str = "timezone",
+) -> tuple[str, tzinfo]:
+    """Validate an IANA timezone or ``'UTC±HH[:MM]'`` token and return ``(clean_name, tzinfo)``."""
+    clean_tz = (tz_name or "").strip()
+    if not clean_tz:
+        raise ValueError(f"Missing timezone name in {label}.")
+    if is_utc_timezone_name(clean_tz):
+        return clean_tz, timezone.utc
+    if UTC_OFFSET_RE.match(clean_tz) or clean_tz.upper().startswith(("UTC+", "UTC-")):
+        fixed_tz = _parse_fixed_utc_offset(clean_tz)
+        if fixed_tz is None:
+            raise ValueError(f"Out-of-range UTC offset {clean_tz!r} in {label}.")
+        return clean_tz, fixed_tz
+    try:
+        return clean_tz, ZoneInfo(clean_tz)
+    except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
+        if (
+            fallback_offset_hours is not None
+            and not _host_has_iana_tzdata()
+            and math.isfinite(fallback_offset_hours)
+            and -24.0 < fallback_offset_hours < 24.0
+        ):
+            fb = float(fallback_offset_hours)
+            tz_obj: tzinfo = timezone.utc if fb == 0.0 else timezone(timedelta(hours=fb))
+            return clean_tz, tz_obj
+        raise ValueError(f"Unknown IANA timezone {clean_tz!r} in {label}.") from exc
+
+
 def make_travel_tz_window(
     start_raw: str,
     end_raw: str,
@@ -280,30 +285,11 @@ def make_travel_tz_window(
     snappable: bool = False,
 ) -> TravelTzWindow:
     """Validate bounds and IANA/UTC timezone tokens and construct a ``TravelTzWindow``."""
-    clean_tz = tz_name.strip()
-    if not clean_tz:
-        raise ValueError("Missing timezone name in travel timezone window.")
-    if is_utc_timezone_name(clean_tz):
-        tz_obj: tzinfo = timezone.utc
-    elif UTC_OFFSET_RE.match(clean_tz):
-        fixed_tz = _parse_fixed_utc_offset(clean_tz)
-        if fixed_tz is None:
-            raise ValueError(f"Out-of-range UTC offset {clean_tz!r} in travel timezone window.")
-        tz_obj = fixed_tz
-    else:
-        try:
-            tz_obj = ZoneInfo(clean_tz)
-        except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
-            if (
-                fallback_offset_hours is not None
-                and not _host_has_iana_tzdata()
-                and math.isfinite(fallback_offset_hours)
-                and -24.0 < fallback_offset_hours < 24.0
-            ):
-                fb = float(fallback_offset_hours)
-                tz_obj = timezone.utc if fb == 0.0 else timezone(timedelta(hours=fb))
-            else:
-                raise ValueError(f"Unknown IANA timezone {clean_tz!r} in travel timezone window.") from exc
+    clean_tz, tz_obj = validate_timezone_name(
+        tz_name,
+        fallback_offset_hours=fallback_offset_hours,
+        label="travel timezone window",
+    )
     start_naive = parse_window_bound(start_raw, is_end=False)
     end_naive = parse_window_bound(end_raw, is_end=True)
     if end_naive < start_naive:

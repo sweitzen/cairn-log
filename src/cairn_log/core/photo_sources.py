@@ -274,11 +274,3 @@ def find_filename_collisions(by_date: dict[str, list[dict[str, Any]]]) -> dict[s
             collisions[date_str] = dups
     return collisions
 
-
-def format_source_summary(scan: MediaScanResult) -> str:
-    """Format a concise one-line human-readable summary of scanned photo sources."""
-    dirs_str = ", ".join(str(d) for d in scan.plan.directories)
-    excl_note = f", {len(scan.excluded_files)} excluded" if scan.excluded_files else ""
-    if scan.plan.manifest_path is not None:
-        return f"{scan.plan.manifest_path.name} -> [{dirs_str}] ({len(scan.media_files)} media files{excl_note})"
-    return f"{dirs_str} ({len(scan.media_files)} media files{excl_note})"

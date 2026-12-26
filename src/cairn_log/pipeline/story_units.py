@@ -17,7 +17,7 @@ from pathlib import Path
 import shutil
 from typing import Any
 
-from cairn_log.config import CairnConfig, save_resolved_config
+from cairn_log.config import CairnConfig, resolve_cli_path, save_resolved_config
 from cairn_log.core.biometrics import TripBiometricsReport, analyze_trip_biometrics
 from cairn_log.core.day_selectors import select_target_days
 from cairn_log.core.descriptions import (
@@ -30,7 +30,7 @@ from cairn_log.core.descriptions import (
 )
 from cairn_log.core.energy import TripEnergyReport, analyze_trip_energy
 from cairn_log.core.field_notes import FieldNotesBook, load_field_notes, resolve_day_field_notes
-from cairn_log.core.gpx_io import load_optional_waypoints
+from cairn_log.core.gpx_alignment import load_optional_waypoints
 from cairn_log.core.photo_sources import match_exclude_pattern
 from cairn_log.core.summaries import (
     bundle_existing_summaries_text,
@@ -73,6 +73,8 @@ def add_sync_splits_arguments(parser: argparse.ArgumentParser) -> None:
     """Register CLI flags for ``cairn sync-splits``."""
     parser.add_argument("--day", nargs="+", default=None, help="Specific day number(s) or YYYY-MM-DD date(s) to re-sync.")
     parser.add_argument("--all", action="store_true", help="Re-sync all days in output/.")
+    parser.add_argument("--photos-dir", type=Path, default=None, help="Override photos directory or sources.yml path.")
+    parser.add_argument("--gpx-dir", type=Path, default=None, help="Override GPX directory.")
     parser.add_argument("--out-dir", type=Path, default=None, help="Override output directory.")
     parser.add_argument("--sheets", action=argparse.BooleanOptionalAction, default=True, help="Regenerate unit contact sheet JPEGs.")
     parser.add_argument("--weather", action=argparse.BooleanOptionalAction, default=None, help="Include weather metrics in manifests.")
@@ -221,9 +223,9 @@ def _write_day_review_artifacts(
 def run_units(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Execute ``cairn units`` story-unit segmentation or ``--summary-input`` compilation."""
     active_cfg = cfg.with_paths(
-        photos_dir=Path(args.photos_dir).resolve() if args.photos_dir is not None else None,
-        gpx_dir=Path(args.gpx_dir).resolve() if args.gpx_dir is not None else None,
-        output_dir=Path(args.out_dir).resolve() if args.out_dir is not None else None,
+        photos_dir=resolve_cli_path(args.photos_dir),
+        gpx_dir=resolve_cli_path(args.gpx_dir),
+        output_dir=resolve_cli_path(args.out_dir),
     )
     inc_wx, inc_bio, inc_en, inc_notes, inc_priv = _resolve_manifest_flags(args, active_cfg)
     copy_rev = active_cfg.story_units.copy_descriptions_to_review if args.copy_review is None else bool(args.copy_review)
@@ -251,7 +253,7 @@ def run_units(args: argparse.Namespace, cfg: CairnConfig) -> int:
             notes_book=notes_book,
             include_private_notes=inc_priv,
         )
-        out_md = Path(args.out).resolve() if args.out else (active_cfg.paths.output_dir / "_bundles" / "trip_summary_input.md")
+        out_md = resolve_cli_path(args.out) or (active_cfg.paths.output_dir / "_bundles" / "trip_summary_input.md")
         out_md.parent.mkdir(parents=True, exist_ok=True)
         out_md.write_text(text, encoding="utf-8")
         save_resolved_config(active_cfg, "units --summary-input")
@@ -294,21 +296,34 @@ def run_units(args: argparse.Namespace, cfg: CairnConfig) -> int:
 def run_sync_splits(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Execute ``cairn sync-splits`` after manual folder splits/culls in ``output/<date>/``."""
     active_cfg = cfg.with_paths(
-        output_dir=Path(args.out_dir).resolve() if args.out_dir is not None else None,
+        photos_dir=resolve_cli_path(args.photos_dir),
+        gpx_dir=resolve_cli_path(args.gpx_dir),
+        output_dir=resolve_cli_path(args.out_dir),
     )
     inc_wx, inc_bio, inc_en, inc_notes, inc_priv = _resolve_manifest_flags(args, active_cfg)
     copy_rev = active_cfg.story_units.copy_descriptions_to_review
 
     day_plans, _ = build_trip_plan(active_cfg)
+    if not day_plans:
+        print("No matching GPX + media days discovered for split synchronization.")
+        return 0
     targets = select_target_days(day_plans, args.day, bool(args.all), active_cfg)
     waypoints = load_optional_waypoints(active_cfg.paths.waypoints_csv)
+    synced_days: list[dict[str, Any]] = []
+    for dp in targets:
+        dp_synced, found_disk, _ = sync_day_plan_with_output(dp, waypoints, active_cfg)
+        if found_disk:
+            synced_days.append(dp_synced)
+    if not synced_days:
+        print(f"No exported story-unit folders found in {active_cfg.paths.output_dir} (run 'cairn units' first).")
+        return 0
+
     wx_rep, bio_rep, en_rep, notes_book = _load_manifest_telemetry(
-        active_cfg, targets, inc_wx=inc_wx, inc_bio=inc_bio, inc_en=inc_en, inc_notes=inc_notes
+        active_cfg, synced_days, inc_wx=inc_wx, inc_bio=inc_bio, inc_en=inc_en, inc_notes=inc_notes
     )
     desc_map = load_descriptions_map(active_cfg.paths.descriptions_dir) if copy_rev else None
 
-    for dp in targets:
-        dp_synced, _, _ = sync_day_plan_with_output(dp, waypoints, active_cfg)
+    for dp_synced in synced_days:
         _write_day_review_artifacts(
             dp_synced,
             active_cfg,
@@ -331,7 +346,7 @@ def run_sync_splits(args: argparse.Namespace, cfg: CairnConfig) -> int:
 
 def run_bundle(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Execute ``cairn bundle`` concatenating unit descriptions or summaries into a single file."""
-    desc_dir = Path(args.descriptions_dir).resolve() if args.descriptions_dir else cfg.paths.descriptions_dir
+    desc_dir = resolve_cli_path(args.descriptions_dir) or cfg.paths.descriptions_dir
     if args.summaries:
         text, files = bundle_existing_summaries_text(desc_dir)
         default_out = cfg.paths.output_dir / "_bundles" / "all_summaries_bundle.md"
@@ -344,20 +359,22 @@ def run_bundle(args: argparse.Namespace, cfg: CairnConfig) -> int:
         print(f"No Markdown files found to bundle in {desc_dir}.")
         return 0
 
-    out_path = Path(args.out).resolve() if args.out else default_out
+    out_path = resolve_cli_path(args.out) or default_out
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(text, encoding="utf-8")
+    if out_path.resolve().is_relative_to(cfg.paths.output_dir.resolve()):
+        save_resolved_config(cfg, "bundle")
     print(f"Bundled {len(files)} file(s) -> {out_path}")
     return 0
 
 
 def run_unbundle(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Execute ``cairn unbundle`` unpacking a combined Markdown bundle into ``descriptions/``."""
-    src_path = Path(args.source).resolve()
-    if not src_path.is_file():
-        raise FileNotFoundError(f"Bundle file does not exist: {src_path}")
+    src_path = resolve_cli_path(args.source)
+    if src_path is None or not src_path.is_file():
+        raise FileNotFoundError(f"Bundle file does not exist: {args.source}")
 
-    desc_dir = (Path(args.descriptions_dir).resolve() if args.descriptions_dir else cfg.paths.descriptions_dir).resolve()
+    desc_dir = (resolve_cli_path(args.descriptions_dir) or cfg.paths.descriptions_dir).resolve()
     raw_text = src_path.read_text(encoding="utf-8-sig")
     entries = unbundle_summaries_text(raw_text) if args.summaries else unbundle_descriptions_text(raw_text)
     if not entries:

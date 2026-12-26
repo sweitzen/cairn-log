@@ -14,7 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from cairn_log.config import CairnConfig, save_resolved_config
+from cairn_log.config import CairnConfig, resolve_cli_path, save_resolved_config
 from cairn_log.domain.constants import JOURNAL_BASEMAP_CHOICES, normalize_journal_basemap
 from cairn_log.core.journal_model import compile_journal_trip_data
 from cairn_log.renderers.journal_bundle import write_journal_bundle
@@ -102,11 +102,7 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     if jr_updates:
         active_cfg = replace(active_cfg, journal=replace(active_cfg.journal, **jr_updates))
 
-    out_dir = (
-        Path(args.out_dir).resolve()
-        if args.out_dir
-        else (active_cfg.paths.output_dir / active_cfg.journal.output_subdir)
-    )
+    out_dir = resolve_cli_path(args.out_dir) or (active_cfg.paths.output_dir / active_cfg.journal.output_subdir)
 
     payload, media_jobs = compile_journal_trip_data(active_cfg, day_args=args.day, run_all=bool(args.all))
     if not payload.get("days"):

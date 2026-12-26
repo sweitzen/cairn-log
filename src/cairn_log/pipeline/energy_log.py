@@ -13,7 +13,7 @@ import argparse
 from pathlib import Path
 from typing import Any
 
-from cairn_log.config import CairnConfig, save_resolved_config
+from cairn_log.config import CairnConfig, resolve_cli_path, save_resolved_config
 from cairn_log.core.biometrics import analyze_trip_biometrics
 from cairn_log.core.energy import analyze_trip_energy, save_resolved_energy_snapshot
 from cairn_log.core.energy_scenarios import (
@@ -113,7 +113,7 @@ def _run_scenario(args: argparse.Namespace, cfg: CairnConfig) -> int:
         if val is not None:
             adhoc[attr_key] = float(val)
 
-    fuel_path = Path(args.fuel_log).resolve() if args.fuel_log else None
+    fuel_path = resolve_cli_path(args.fuel_log)
     eff_day = getattr(args, "sub_day", None) or getattr(args, "day", None)
     eff_all_days = bool(getattr(args, "all_days", False) or getattr(args, "all", False))
     results = run_scenario_comparison(
@@ -132,13 +132,13 @@ def _run_scenario(args: argparse.Namespace, cfg: CairnConfig) -> int:
         return 0
 
     md = format_scenario_comparison_markdown(results)
-    out_md = Path(args.out).resolve() if args.out else (cfg.paths.output_dir / "_energy_scenarios.md")
+    out_md = resolve_cli_path(args.out) or (cfg.paths.output_dir / "_energy_scenarios.md")
     out_md.parent.mkdir(parents=True, exist_ok=True)
     out_md.write_text(md, encoding="utf-8")
     print(f"Wrote scenario comparison: {out_md}")
 
     if args.chart:
-        out_chart = Path(args.chart_out).resolve() if args.chart_out else (cfg.paths.output_dir / "_energy_scenarios_chart.png")
+        out_chart = resolve_cli_path(args.chart_out) or (cfg.paths.output_dir / "_energy_scenarios_chart.png")
         render_scenario_comparison_chart(results, out_chart)
         print(f"Wrote scenario chart     : {out_chart}")
 
@@ -147,7 +147,7 @@ def _run_scenario(args: argparse.Namespace, cfg: CairnConfig) -> int:
 
 def _run_sweep(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Execute ``cairn energy sweep`` 1-D sensitivity analysis and optional PNG chart."""
-    fuel_path = Path(args.fuel_log).resolve() if args.fuel_log else None
+    fuel_path = resolve_cli_path(args.fuel_log)
     eff_day = getattr(args, "sub_day", None) or getattr(args, "day", None)
     eff_all_days = bool(getattr(args, "sub_all_days", False) or getattr(args, "all", False))
     sweep = run_parameter_sweep(
@@ -163,17 +163,13 @@ def _run_sweep(args: argparse.Namespace, cfg: CairnConfig) -> int:
         return 0
 
     md = format_parameter_sweep_markdown(sweep)
-    out_md = Path(args.out).resolve() if args.out else (cfg.paths.output_dir / f"_energy_sweep_{sweep.param_key}.md")
+    out_md = resolve_cli_path(args.out) or (cfg.paths.output_dir / f"_energy_sweep_{sweep.param_key}.md")
     out_md.parent.mkdir(parents=True, exist_ok=True)
     out_md.write_text(md, encoding="utf-8")
     print(f"Wrote parameter sweep: {out_md}")
 
     if args.chart:
-        out_chart = (
-            Path(args.chart_out).resolve()
-            if args.chart_out
-            else (cfg.paths.output_dir / f"_energy_sweep_{sweep.param_key}.png")
-        )
+        out_chart = resolve_cli_path(args.chart_out) or (cfg.paths.output_dir / f"_energy_sweep_{sweep.param_key}.png")
         render_parameter_sweep_chart(sweep, out_chart)
         print(f"Wrote sweep chart    : {out_chart}")
 
@@ -183,8 +179,8 @@ def _run_sweep(args: argparse.Namespace, cfg: CairnConfig) -> int:
 def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Execute ``cairn energy`` (or dispatch ``scenario`` / ``sweep``)."""
     active_cfg = cfg.with_paths(
-        gpx_dir=Path(args.gpx_dir).resolve() if getattr(args, "gpx_dir", None) is not None else None,
-        fuel_log=Path(args.fuel_log).resolve() if getattr(args, "fuel_log", None) is not None else None,
+        gpx_dir=resolve_cli_path(getattr(args, "gpx_dir", None)),
+        fuel_log=resolve_cli_path(getattr(args, "fuel_log", None)),
     )
 
     sub_cmd = getattr(args, "energy_cmd", None)
@@ -218,18 +214,19 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
         )
         return 0
 
-    out_md = Path(args.out).resolve() if args.out else (active_cfg.paths.output_dir / "_energy_log.md")
+    out_md = resolve_cli_path(args.out) or (active_cfg.paths.output_dir / "_energy_log.md")
     out_md.parent.mkdir(parents=True, exist_ok=True)
     out_md.write_text(format_energy_log_markdown(report), encoding="utf-8")
     print(f"Wrote energy report  : {out_md}")
 
     if args.chart:
-        out_chart = Path(args.chart_out).resolve() if args.chart_out else (active_cfg.paths.output_dir / "_energy_chart.png")
+        out_chart = resolve_cli_path(args.chart_out) or (active_cfg.paths.output_dir / "_energy_chart.png")
         render_energy_chart(report, out_chart)
         print(f"Wrote energy chart   : {out_chart}")
 
-    if args.csv_out is not None:
-        csv_path = export_wide_energy_csv(report, Path(args.csv_out).resolve())
+    csv_out_path = resolve_cli_path(args.csv_out)
+    if csv_out_path is not None:
+        csv_path = export_wide_energy_csv(report, csv_out_path)
         print(f"Wrote wide CSV       : {csv_path}")
 
     if do_archive:

@@ -211,20 +211,3 @@ def resolve_item_bearings(
             return cap_b
     return []
 
-
-def extract_camera_bearing_deg(
-    media_path: Path,
-    caption: str | None = None,
-    kind: str = "photo",
-    *,
-    parse_captions: bool = True,
-) -> tuple[float | None, str | None]:
-    """Return ``(bearing_deg, 'exif' | 'caption')`` or ``(None, None)`` for journal media items."""
-    samples = resolve_item_bearings(
-        {"kind": kind, "path": media_path},
-        caption,
-        parse_captions=parse_captions,
-    )
-    if samples:
-        return samples[0].bearing_deg, samples[0].source
-    return None, None

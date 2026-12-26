@@ -12,7 +12,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from cairn_log.config import CairnConfig
+from cairn_log.config import CairnConfig, resolve_cli_path
 from cairn_log.core.ingest import ingest_telemetry_sources
 from cairn_log.core.telemetry_db import TelemetryDB, read_telemetry_db_stats
 
@@ -68,7 +68,7 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
 def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Execute ``cairn ingest`` against ``shared/telemetry.sqlite``."""
     active_cfg = cfg.with_paths(
-        timeline_json=Path(args.timeline).resolve() if args.timeline is not None else None,
+        timeline_json=resolve_cli_path(args.timeline),
     )
 
     if args.delete_weather_device:
@@ -86,8 +86,12 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     if not args.sources and args.delete_weather_device:
         return 0
 
-    export_dir = Path(args.export_gpx_dir).resolve() if args.export_gpx_dir else None
-    explicit_sources = [Path(p).resolve() for p in args.sources] if args.sources else None
+    export_dir = resolve_cli_path(args.export_gpx_dir)
+    explicit_sources = (
+        [resolved for p in args.sources for resolved in (resolve_cli_path(p),) if resolved is not None]
+        if args.sources
+        else None
+    )
     summary = ingest_telemetry_sources(
         active_cfg,
         sources=explicit_sources,

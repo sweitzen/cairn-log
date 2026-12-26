@@ -30,9 +30,10 @@ from PIL import Image
 from tests.helpers import REPO_ROOT, ensure_gpxpy_available, make_geotagged_jpg, run_cli_quiet, write_synthetic_gpx
 
 from cairn_log.config import load_config
-from cairn_log.core.bearings import extract_camera_bearing_deg, parse_caption_bearings
+from cairn_log.core.bearings import parse_caption_bearings, resolve_item_bearings
 from cairn_log.core.biometrics import BiometricsStoreInfo, HourlyBiometricsRow, TripBiometricsReport
-from cairn_log.core.gpx_io import estimate_best_clock_offset_sec, evaluate_photo_gpx_alignment, load_gpx_file
+from cairn_log.core.gpx_alignment import estimate_best_clock_offset_sec, evaluate_photo_gpx_alignment
+from cairn_log.core.gpx_io import load_gpx_file
 from cairn_log.core.journal_model import compile_journal_trip_data
 from cairn_log.core.telemetry_db import TelemetryDB
 from cairn_log.domain.telemetry_models import BioStepRow, WeatherRow, dt_to_utc_ms
@@ -263,14 +264,16 @@ class TestJournalAndBearings(unittest.TestCase):
             )
 
             # Priority 1: EXIF GPSImgDirection wins even if caption mentions another direction
-            deg1, src1 = extract_camera_bearing_deg(p_exif, caption="Looking south across the bench.")
-            self.assertAlmostEqual(deg1 or 0.0, 312.4, places=1)
-            self.assertEqual(src1, "exif")
+            b1 = resolve_item_bearings({"kind": "photo", "path": p_exif}, "Looking south across the bench.")
+            self.assertEqual(len(b1), 1)
+            self.assertAlmostEqual(b1[0].bearing_deg, 312.4, places=1)
+            self.assertEqual(b1[0].source, "exif")
 
             # Priority 2: Explicit directional phrase in caption
-            deg2, src2 = extract_camera_bearing_deg(p_plain, caption="Alpenglow looking NNW toward the ridge.")
-            self.assertAlmostEqual(deg2 or 0.0, 337.5, places=1)
-            self.assertEqual(src2, "caption")
+            b2 = resolve_item_bearings({"kind": "photo", "path": p_plain}, "Alpenglow looking NNW toward the ridge.")
+            self.assertEqual(len(b2), 1)
+            self.assertAlmostEqual(b2[0].bearing_deg, 337.5, places=1)
+            self.assertEqual(b2[0].source, "caption")
 
             # Panoramic sweep parsing
             pano = parse_caption_bearings("Wide panorama panning from WNW to NNE across the basin.")
@@ -284,9 +287,8 @@ class TestJournalAndBearings(unittest.TestCase):
                 "Afternoon light on East Temple spires.",
                 "Crossing West Fork creek on stepping stones.",
             ):
-                deg_none, src_none = extract_camera_bearing_deg(p_plain, caption=proper_caption)
-                self.assertIsNone(deg_none, f"False bearing emitted for: {proper_caption}")
-                self.assertIsNone(src_none)
+                b_none = resolve_item_bearings({"kind": "photo", "path": p_plain}, proper_caption)
+                self.assertEqual(b_none, [], f"False bearing emitted for: {proper_caption}")
 
     def test_journal_web_and_link_local_privacy_webp_exif_stripping_and_caching(self) -> None:
         """Verify cairn journal WebP transcoding, EXIF stripping, privacy defaults, and opt-in telemetry."""

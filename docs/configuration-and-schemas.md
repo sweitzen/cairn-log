@@ -11,7 +11,7 @@
 5. **Trip Config (`trips/<slug>/trip.yml`, gitignored):** Trip-specific timezone, basemap presets, `media.exclude_files`, `story_units.manual_splits` anchors, and journal privacy flags.
 6. **CLI Flags:** Explicit command-line arguments (`--day`, `--basemap`, `--weather/--no-weather`, etc.).
 
-Every trip-scoped pipeline run writes an epistemic build receipt to disposable `trips/<slug>/output/_resolved_config.yml`. Running `cairn archive` writes a portable, workstation-path-free `trips/<slug>/trip.lock.yml` alongside `weather/weather_samples.csv`, `biometrics/biometrics_*.csv`, and `energy/resolved_energy.yml`.
+Canonical trip-scoped build stages writing artifacts under `trips/<slug>/output/` record an epistemic build receipt at disposable `trips/<slug>/output/_resolved_config.yml` (while read-only `cairn check` without `--out`, counterfactual `cairn energy scenario` / `sweep`, `cairn unbundle`, and `cairn archive` leave `output/_resolved_config.yml` untouched). Running `cairn archive` writes a portable, workstation-path-free `trips/<slug>/trip.lock.yml` alongside `weather/weather_samples.csv`, `biometrics/biometrics_*.csv`, and `energy/resolved_energy.yml`.
 
 ### Telemetry Data Resolution Precedence (Trip Slices vs. `shared/telemetry.sqlite`)
 

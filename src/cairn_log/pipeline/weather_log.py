@@ -13,7 +13,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from cairn_log.config import CairnConfig, save_resolved_config
+from cairn_log.config import CairnConfig, resolve_cli_path, save_resolved_config
 from cairn_log.core.gpx_io import load_filtered_gpx_tracks, load_gpx_dir_resolved
 from cairn_log.core.weather import analyze_trip_weather, archive_weather_slice
 from cairn_log.renderers.charts import render_weather_chart
@@ -46,7 +46,7 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
 def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Execute ``cairn weather`` analysis and output rendering."""
     active_cfg = cfg.with_paths(
-        gpx_dir=Path(args.gpx_dir).resolve() if args.gpx_dir is not None else None,
+        gpx_dir=resolve_cli_path(args.gpx_dir),
     )
     tracks = load_filtered_gpx_tracks(active_cfg, day_args=args.day, run_all=bool(args.all))
 
@@ -55,18 +55,19 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
         print("No weather telemetry found for this trip (run 'cairn ingest' or check trips/<slug>/weather/).")
         return 0
 
-    out_md = Path(args.out).resolve() if args.out else (active_cfg.paths.output_dir / "_weather_log.md")
+    out_md = resolve_cli_path(args.out) or (active_cfg.paths.output_dir / "_weather_log.md")
     out_md.parent.mkdir(parents=True, exist_ok=True)
     out_md.write_text(format_weather_log_markdown(report), encoding="utf-8")
     print(f"Wrote weather report: {out_md}")
 
     if args.chart:
-        out_chart = Path(args.chart_out).resolve() if args.chart_out else (active_cfg.paths.output_dir / "_weather_chart.png")
+        out_chart = resolve_cli_path(args.chart_out) or (active_cfg.paths.output_dir / "_weather_chart.png")
         render_weather_chart(report, out_chart)
         print(f"Wrote weather chart : {out_chart}")
 
-    if args.csv_out is not None:
-        csv_path = export_wide_weather_csv(report, Path(args.csv_out).resolve())
+    csv_out_path = resolve_cli_path(args.csv_out)
+    if csv_out_path is not None:
+        csv_path = export_wide_weather_csv(report, csv_out_path)
         print(f"Wrote wide CSV      : {csv_path}")
 
     if args.archive_slice:

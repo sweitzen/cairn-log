@@ -49,16 +49,14 @@ from cairn_log.core.energy import (
     looney_lcda_w_per_kg,
 )
 from cairn_log.core.energy_scenarios import apply_scenario_overlay, parse_sweep_spec, run_parameter_sweep, run_scenario_comparison
-from cairn_log.core.gpx_io import load_gpx_file, load_optional_waypoints, slice_gpx_points_for_unit
+from cairn_log.core.day_selectors import select_date_strings
+from cairn_log.core.gpx_alignment import load_optional_waypoints
+from cairn_log.core.gpx_io import load_gpx_file, slice_gpx_points_for_unit
 from cairn_log.core.journal_model import compile_journal_trip_data
 from cairn_log.core.pack_state import AthleteProfile, PackStateTimeline, load_fuel_log_model
 from cairn_log.core.telemetry_db import TelemetryDB
 from cairn_log.core.telemetry_slices import load_biometrics_slices_dir
-from cairn_log.core.trip_plan import (
-    build_trip_plan,
-    select_date_strings,
-    sync_day_plan_with_output,
-)
+from cairn_log.core.trip_plan import build_trip_plan, sync_day_plan_with_output
 from cairn_log.core.weather import analyze_trip_weather, calc_psychrometrics
 from cairn_log.domain.telemetry_models import (
     BioActivityRow,

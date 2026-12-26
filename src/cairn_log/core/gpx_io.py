@@ -586,25 +586,16 @@ def load_filtered_gpx_tracks(
     return [t for t in tracks if str(t["date_local"]) in keep_dates]
 
 
-_ALIGNMENT_EXPORTS: frozenset[str] = frozenset({
-    "estimate_best_clock_offset_sec",
-    "evaluate_photo_gpx_alignment",
-    "load_optional_waypoints",
-})
-
-
-def __getattr__(name: str) -> Any:
-    """Lazily delegate waypoint and alignment helpers to ``cairn_log.core.gpx_alignment``."""
-    if name in _ALIGNMENT_EXPORTS:
-        from cairn_log.core import gpx_alignment
-
-        return getattr(gpx_alignment, name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
 __all__ = [
-    "classify_gpx_source_tag", "ensure_kinematic_points", "estimate_best_clock_offset_sec",
-    "evaluate_photo_gpx_alignment", "format_gpx_provenance", "interpolate_gpx",
-    "is_annotated_gpx_filename", "is_breadcrumb_gpx", "load_filtered_gpx_tracks",
-    "load_gpx_dir_resolved", "load_gpx_file", "load_optional_waypoints",
-    "pretty_route_title", "slice_gpx_points_for_unit",
+    "classify_gpx_source_tag",
+    "ensure_kinematic_points",
+    "format_gpx_provenance",
+    "interpolate_gpx",
+    "is_annotated_gpx_filename",
+    "is_breadcrumb_gpx",
+    "load_filtered_gpx_tracks",
+    "load_gpx_dir_resolved",
+    "load_gpx_file",
+    "pretty_route_title",
+    "slice_gpx_points_for_unit",
 ]

@@ -187,17 +187,28 @@ class PackMassSnapshot:
         return self.water_lb * KG_PER_LB
 
 
+def _require_bound(val: float, low: float, label: str, *, strict: bool = False, high: float | None = None) -> float:
+    """Validate that finite ``val`` satisfies lower (and optional upper) physical bounds."""
+    if (val <= low if strict else val < low) or (high is not None and val > high):
+        op = ">" if strict else ">="
+        hi_str = f" and <= {high}" if high is not None else ""
+        raise ValueError(f"'{label}' must be {op} {low}{hi_str}, got {val}.")
+    return val
+
+
 def _parse_athlete_dict(raw: dict[str, Any]) -> AthleteProfile:
     """Build ``AthleteProfile`` from a YAML dictionary."""
-    rmr = raw.get("rmr_kcal_day")
-    vo2 = raw.get("vo2_max")
+    rmr, vo2 = raw.get("rmr_kcal_day"), raw.get("vo2_max")
+    age = coerce_yaml_int(raw.get("age", 35), "athlete.age")
+    if age <= 0:
+        raise ValueError(f"'athlete.age' must be > 0, got {age}.")
     return AthleteProfile(
-        body_weight_lb=coerce_yaml_finite_float(raw.get("body_weight_lb", 170.0), "athlete.body_weight_lb"),
-        height_in=coerce_yaml_finite_float(raw.get("height_in", 70.0), "athlete.height_in"),
-        age=coerce_yaml_int(raw.get("age", 35), "athlete.age"),
+        body_weight_lb=_require_bound(coerce_yaml_finite_float(raw.get("body_weight_lb", 170.0), "athlete.body_weight_lb"), 0.0, "athlete.body_weight_lb", strict=True),
+        height_in=_require_bound(coerce_yaml_finite_float(raw.get("height_in", 70.0), "athlete.height_in"), 0.0, "athlete.height_in", strict=True),
+        age=age,
         sex=str(raw.get("sex", "male")),
-        rmr_kcal_day=coerce_yaml_finite_float(rmr, "athlete.rmr_kcal_day") if rmr is not None else None,
-        vo2_max=coerce_yaml_finite_float(vo2, "athlete.vo2_max") if vo2 is not None else None,
+        rmr_kcal_day=_require_bound(coerce_yaml_finite_float(rmr, "athlete.rmr_kcal_day"), 0.0, "athlete.rmr_kcal_day", strict=True) if rmr is not None else None,
+        vo2_max=_require_bound(coerce_yaml_finite_float(vo2, "athlete.vo2_max"), 0.0, "athlete.vo2_max", strict=True) if vo2 is not None else None,
     )
 
 
@@ -251,7 +262,7 @@ def _build_intake_event(
 ) -> IntakeEvent:
     """Construct a resolved ``IntakeEvent`` from either a catalog reference or custom entry."""
     item_k = str(entry["item"]).strip() if entry.get("item") else None
-    qty = coerce_yaml_finite_float(entry.get("qty", 1.0), f"intake.{date_s}.qty")
+    qty = _require_bound(coerce_yaml_finite_float(entry.get("qty", 1.0), f"intake.{date_s}.qty"), 0.0, f"intake.{date_s}.qty")
     phase = str(entry.get("phase") or "trail").strip().lower()
     carried = coerce_fuel_bool(entry.get("carried"), phase != "pre_hike")
     t_hhmm = str(entry["time"]).strip() if entry.get("time") else None
@@ -349,8 +360,9 @@ def load_fuel_log_model(
             catalog.update(_parse_catalog_items(items_sub))
 
     pack_raw = raw_fuel.get("pack") if isinstance(raw_fuel.get("pack"), dict) else {}
-    def_tf = coerce_yaml_finite_float(
-        pack_raw.get("default_terrain_factor", cfg.energy.default_terrain_factor), "pack.default_terrain_factor"
+    def_tf = _require_bound(
+        coerce_yaml_finite_float(pack_raw.get("default_terrain_factor", cfg.energy.default_terrain_factor), "pack.default_terrain_factor"),
+        0.5, "pack.default_terrain_factor", high=5.0,
     )
     init_fg = pack_raw.get("initial_food_gross_lb")
 
@@ -360,7 +372,7 @@ def load_fuel_log_model(
         if not isinstance(d_spec, dict):
             continue
         date_s = str(d_key).strip()
-        day_tf = coerce_yaml_finite_float(d_spec.get("terrain_factor", def_tf), f"days.{date_s}.terrain_factor")
+        day_tf = _require_bound(coerce_yaml_finite_float(d_spec.get("terrain_factor", def_tf), f"days.{date_s}.terrain_factor"), 0.5, f"days.{date_s}.terrain_factor", high=5.0)
         intakes = [
             _build_intake_event(date_s, entry, catalog, target_path.name)
             for entry in (d_spec.get("intake") or [])
@@ -410,17 +422,17 @@ def load_fuel_log_model(
         source_path=target_path,
         source_scope=scope,
         athlete=athlete,
-        base_weight_lb=coerce_yaml_finite_float(pack_raw.get("base_weight_lb", 15.0), "pack.base_weight_lb"),
-        food_container_lb=coerce_yaml_finite_float(pack_raw.get("food_container_lb", 0.0), "pack.food_container_lb"),
-        initial_water_l=coerce_yaml_finite_float(pack_raw.get("initial_water_l", 2.0), "pack.initial_water_l"),
-        max_water_capacity_l=coerce_yaml_finite_float(pack_raw.get("max_water_capacity_l", 8.0), "pack.max_water_capacity_l"),
+        base_weight_lb=_require_bound(coerce_yaml_finite_float(pack_raw.get("base_weight_lb", 15.0), "pack.base_weight_lb"), 0.0, "pack.base_weight_lb"),
+        food_container_lb=_require_bound(coerce_yaml_finite_float(pack_raw.get("food_container_lb", 0.0), "pack.food_container_lb"), 0.0, "pack.food_container_lb"),
+        initial_water_l=_require_bound(coerce_yaml_finite_float(pack_raw.get("initial_water_l", 2.0), "pack.initial_water_l"), 0.0, "pack.initial_water_l"),
+        max_water_capacity_l=_require_bound(coerce_yaml_finite_float(pack_raw.get("max_water_capacity_l", 8.0), "pack.max_water_capacity_l"), 0.0, "pack.max_water_capacity_l", strict=True),
         default_terrain_factor=def_tf,
         rest_pack_off=coerce_fuel_bool(pack_raw.get("rest_pack_off"), True),
         initial_food_gross_lb=(
-            coerce_yaml_finite_float(init_fg, "pack.initial_food_gross_lb") if init_fg is not None else None
+            _require_bound(coerce_yaml_finite_float(init_fg, "pack.initial_food_gross_lb"), 0.0, "pack.initial_food_gross_lb") if init_fg is not None else None
         ),
-        drink_l_per_hr_trail=coerce_yaml_finite_float(
-            pack_raw.get("drink_l_per_hr_trail", 0.45), "pack.drink_l_per_hr_trail"
+        drink_l_per_hr_trail=_require_bound(
+            coerce_yaml_finite_float(pack_raw.get("drink_l_per_hr_trail", 0.45), "pack.drink_l_per_hr_trail"), 0.0, "pack.drink_l_per_hr_trail"
         ),
         catalog=catalog,
         days=days_out,

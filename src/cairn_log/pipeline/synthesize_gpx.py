@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from cairn_log.adapters.google_timeline import TimelineDayData, load_google_timeline
-from cairn_log.config import CairnConfig, save_resolved_config
+from cairn_log.config import CairnConfig, resolve_cli_path, save_resolved_config
 from cairn_log.core.day_selectors import select_date_strings
 from cairn_log.core.gpx_io import classify_gpx_source_tag, is_annotated_gpx_filename, load_gpx_file
 from cairn_log.core.photo_sources import in_date_range
@@ -66,7 +66,7 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
 def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Execute ``cairn synth`` across selected trip dates."""
     active_cfg = cfg.with_paths(
-        photos_dir=Path(args.photos_dir).resolve() if args.photos_dir is not None else None,
+        photos_dir=resolve_cli_path(args.photos_dir),
     )
 
     pg_updates: dict[str, Any] = {}
@@ -79,21 +79,21 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     if pg_updates:
         active_cfg = replace(active_cfg, photo_gpx=replace(active_cfg.photo_gpx, **pg_updates))
 
-    out_dir = Path(args.out_dir).resolve() if args.out_dir else active_cfg.photo_gpx.output_dir
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = resolve_cli_path(args.out_dir) or active_cfg.photo_gpx.output_dir
 
     recorded_dates: set[str] = set()
-    for existing_gpx in sorted(out_dir.glob("*.gpx")):
-        if is_annotated_gpx_filename(existing_gpx.name):
-            continue
-        tag = classify_gpx_source_tag(existing_gpx)
-        if tag not in ("photo_routed", "photo_breadcrumb"):
-            try:
-                parsed = load_gpx_file(existing_gpx, active_cfg)
-                if parsed:
-                    recorded_dates.add(str(parsed["date_local"]))
-            except (OSError, ValueError):
+    if out_dir.is_dir():
+        for existing_gpx in sorted(out_dir.glob("*.gpx")):
+            if is_annotated_gpx_filename(existing_gpx.name):
                 continue
+            tag = classify_gpx_source_tag(existing_gpx)
+            if tag not in ("photo_routed", "photo_breadcrumb"):
+                try:
+                    parsed = load_gpx_file(existing_gpx, active_cfg)
+                    if parsed:
+                        recorded_dates.add(str(parsed["date_local"]))
+                except (OSError, ValueError):
+                    continue
 
     localized = scan_localized_media(active_cfg.paths.photos_dir, active_cfg)
     scan = localized.scan
@@ -119,7 +119,7 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
                 "source": "photo",
             })
 
-    tl_path = Path(args.timeline).resolve() if args.timeline else active_cfg.paths.timeline_json
+    tl_path = resolve_cli_path(args.timeline) or active_cfg.paths.timeline_json
     tl_days: dict[str, TimelineDayData] = {}
     if tl_path is not None and tl_path.is_file():
         tl_res = load_google_timeline(
@@ -188,6 +188,7 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
             f"({len(stops)} stop(s), {len(pts)} trackpoint(s), {routed_n}/{len(legs)} ORS legs)"
         )
 
-    save_resolved_config(active_cfg, "synth")
+    if written > 0:
+        save_resolved_config(active_cfg, "synth")
     print(f"Synthesized {written} daily GPX file(s) in {out_dir}.")
     return 0

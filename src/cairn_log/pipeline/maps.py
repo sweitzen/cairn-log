@@ -15,10 +15,10 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from cairn_log.config import CairnConfig, save_resolved_config
+from cairn_log.config import CairnConfig, resolve_cli_path, save_resolved_config
 from cairn_log.core.descriptions import StoryUnitDescription, load_descriptions_map
-from cairn_log.core.gpx_io import load_optional_waypoints
-from cairn_log.core.day_selectors import select_target_days
+from cairn_log.core.gpx_alignment import load_optional_waypoints
+from cairn_log.core.day_selectors import select_target_days, validate_unit_selectors
 from cairn_log.core.trip_plan import (
     build_trip_plan,
     prepare_unit_for_mapping,
@@ -98,7 +98,7 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
 def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Execute ``cairn maps`` map card rendering and optional annotated GPX export."""
     active_cfg = cfg.with_paths(
-        output_dir=Path(args.out_dir).resolve() if args.out_dir is not None else None,
+        output_dir=resolve_cli_path(args.out_dir),
     )
 
     mp_updates: dict[str, Any] = {}
@@ -132,6 +132,15 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
 
     targets = select_target_days(day_plans, args.day, bool(args.all), active_cfg)
     shared_waypoints = load_optional_waypoints(active_cfg.paths.waypoints_csv)
+    synced_targets = [
+        sync_day_plan_with_output(dp, shared_waypoints, active_cfg)[0]
+        if active_cfg.maps.sync_units_from_output
+        else dp
+        for dp in targets
+    ]
+    available_units = [str(u["unit_id"]) for dp in synced_targets for u in dp["units"]]
+    want_units = validate_unit_selectors(args.unit, available_units)
+
     preset = None
     render_day_overview_fn = None
     render_unit_fn = None
@@ -149,17 +158,16 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
         else {}
     )
 
-    want_units = {u.strip().lower() for u in args.unit} if args.unit else None
     all_gpx_tracks: list[Any] = []
     all_gpx_wpts: list[Any] = []
     rendered_cards = 0
 
-    for dp in targets:
-        if active_cfg.maps.sync_units_from_output:
-            dp, _, _ = sync_day_plan_with_output(dp, shared_waypoints, active_cfg)
+    for dp in synced_targets:
         date_str = dp["date_str"]
         day_num = dp["day_num"]
-        units = dp["units"]
+        units = [u for u in dp["units"] if want_units is None or str(u["unit_id"]).lower() in want_units]
+        if want_units is not None and not units:
+            continue
         day_waypoints = shared_waypoints + list(dp["gpx"].get("waypoints") or [])
 
         prepared = [
@@ -167,7 +175,6 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
             for u in units
         ]
         maps_dir = active_cfg.paths.output_dir / date_str / active_cfg.maps.output_subdir
-        maps_dir.mkdir(parents=True, exist_ok=True)
 
         if active_cfg.maps.archive_source_gpx and dp["gpx"].get("path"):
             archive_source_gpx(Path(dp["gpx"]["path"]), maps_dir)
@@ -184,6 +191,7 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
             continue
 
         if active_cfg.maps.include_day_overview and want_units is None and preset is not None and render_day_overview_fn is not None:
+            maps_dir.mkdir(parents=True, exist_ok=True)
             ov_out = maps_dir / f"Day{day_num:02d}_overview_map.jpg"
             render_day_overview_fn(dp, prepared, day_waypoints, preset, ov_out, active_cfg, offline=bool(args.offline))
             rendered_cards += 1
@@ -191,12 +199,11 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
 
         for prep_u in prepared:
             uid = prep_u["unit_id"]
-            if want_units is not None and uid.lower() not in want_units:
-                continue
             if prep_u["kept_count"] == 0:
                 continue
             if preset is None or render_unit_fn is None:
                 continue
+            maps_dir.mkdir(parents=True, exist_ok=True)
             u_out = maps_dir / f"{uid}_map.jpg"
             n_clusters, n_wedges = render_unit_fn(
                 dp, prep_u, day_waypoints, preset, u_out, active_cfg, offline=bool(args.offline)

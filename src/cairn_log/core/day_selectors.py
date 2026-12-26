@@ -96,9 +96,35 @@ def select_target_days(
     return selected
 
 
+def validate_unit_selectors(
+    unit_args: Sequence[str] | None,
+    available_unit_ids: Sequence[str],
+) -> set[str] | None:
+    """Validate CLI ``--unit`` tokens against ``available_unit_ids``, returning lowercase target IDs or ``None``."""
+    clean = [str(u).strip() for u in (unit_args or ()) if str(u).strip()]
+    if not clean:
+        return None
+    avail_ordered: list[str] = []
+    avail_by_low: dict[str, str] = {}
+    for uid in available_unit_ids:
+        u_str = str(uid).strip()
+        if u_str and u_str.lower() not in avail_by_low:
+            avail_ordered.append(u_str)
+            avail_by_low[u_str.lower()] = u_str
+    avail_lbl = ", ".join(avail_ordered) if avail_ordered else "none"
+    want: set[str] = set()
+    for raw_u in clean:
+        low = raw_u.lower()
+        if low not in avail_by_low:
+            raise ValueError(f"Unknown unit selector '{raw_u}'. Available units: {avail_lbl}")
+        want.add(low)
+    return want
+
+
 __all__ = [
     "match_day_token",
     "resolve_active_selectors",
     "select_date_strings",
     "select_target_days",
+    "validate_unit_selectors",
 ]

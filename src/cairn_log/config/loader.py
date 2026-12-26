@@ -29,7 +29,7 @@ from cairn_log.domain.constants import (
     USER_CONFIG_FILENAMES, normalize_journal_basemap, normalize_static_basemap,
 )
 from cairn_log.domain.geo import extract_date_str, extract_year_month_str
-from cairn_log.domain.time_windows import parse_tz_window_spec
+from cairn_log.domain.time_windows import parse_tz_window_spec, validate_timezone_name
 from cairn_log.domain.yaml_io import (
     coerce_yaml_bool, coerce_yaml_finite_float, coerce_yaml_int,
     dump_yaml_text, load_yaml_file, load_yaml_mapping,
@@ -60,6 +60,13 @@ def deep_merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str
         else:
             merged[key] = copy.deepcopy(val)
     return merged
+
+
+def resolve_cli_path(raw_path: str | Path | None) -> Path | None:
+    """Expand user ``~`` and resolve an optional CLI ``Path`` flag against the working directory."""
+    if raw_path is None:
+        return None
+    return Path(raw_path).expanduser().resolve()
 
 
 def _find_first_existing(directory: Path, names: tuple[str, ...]) -> Path | None:
@@ -448,8 +455,16 @@ def load_config(
         coerce_yaml_finite_float(tr_raw.get("fallback_utc_offset_hours", 0.0), "trip.fallback_utc_offset_hours"),
         "trip.fallback_utc_offset_hours",
     )
+    raw_trip_tz = tr_raw.get("timezone")
+    if isinstance(raw_trip_tz, bool):
+        raise ValueError("Expected a timezone string for 'trip.timezone', got bool.")
+    trip_tz_name, _ = validate_timezone_name(
+        "UTC" if raw_trip_tz is None else str(raw_trip_tz),
+        fallback_offset_hours=tr_fb,
+        label="trip.timezone",
+    )
     trip_cfg = TripConfig(
-        timezone=str(tr_raw.get("timezone") or "UTC"),
+        timezone=trip_tz_name,
         fallback_utc_offset_hours=tr_fb,
         timezone_label=str(tr_raw["timezone_label"]).strip() if tr_raw.get("timezone_label") else None,
         default_days=coerced_days,
@@ -489,11 +504,22 @@ def load_config(
         "sensors": (),
     }, "weather")
     _validate_utc_offset_hours(wx_base.fallback_utc_offset_hours, "weather.fallback_utc_offset_hours")
-    weather_cfg = replace(wx_base, sensors=tuple(sensors_list))
+    wx_tz_name, _ = validate_timezone_name(
+        wx_base.export_timezone,
+        fallback_offset_hours=wx_base.fallback_utc_offset_hours,
+        label="weather.export_timezone",
+    )
+    weather_cfg = replace(wx_base, export_timezone=wx_tz_name, sensors=tuple(sensors_list))
 
     bio_raw = dict(_validate_known_keys(BiometricsConfig, merged["biometrics"], "biometrics"))
     lr_cfg = _coerce_simple_section(LibreViewConfig, bio_raw.pop("libreview", {}) or {}, "biometrics.libreview")
     _validate_utc_offset_hours(lr_cfg.fallback_utc_offset_hours, "biometrics.libreview.fallback_utc_offset_hours")
+    lr_tz_name, _ = validate_timezone_name(
+        lr_cfg.home_timezone,
+        fallback_offset_hours=lr_cfg.fallback_utc_offset_hours,
+        label="biometrics.libreview.home_timezone",
+    )
+    lr_cfg = replace(lr_cfg, home_timezone=lr_tz_name)
     for spec in lr_cfg.timezone_windows:
         parse_tz_window_spec(spec)
     bio_base = _coerce_simple_section(BiometricsConfig, {**bio_raw, "libreview": lr_cfg}, "biometrics")

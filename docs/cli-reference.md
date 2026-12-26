@@ -6,7 +6,7 @@ All pipeline stages run through the unified `cairn` executable (`python cairn.py
 
 - **Global Selection:** `--config <path>` and `--trip <slug-or-path>` work either before or after any subcommand (including nested `cairn energy scenario` and `cairn energy sweep`). For completeness, global flags are listed once under **Global Flags** and omitted from individual command tables below unless specific positional interplay applies.
 - **Trip Workspace Requirement:** Trip-scoped commands require an active trip under `trips/<slug>/` (auto-selected when a single trip workspace exists, or selected explicitly via `--trip`). Global commands (`init`, `status`, `ingest`, `clean-cache`) run with `require_trip=False` and do not auto-bind a sole trip workspace unless `--trip` is explicitly supplied.
-- **Disposable Build Receipts:** Every trip-scoped stage writes a resolved configuration snapshot to `trips/<slug>/output/_resolved_config.yml`. Everything inside `trips/<slug>/output/` is strictly disposable and reproducible.
+- **Disposable Build Receipts:** Canonical trip-scoped stages writing build artifacts into `trips/<slug>/output/` record a resolved configuration snapshot at `trips/<slug>/output/_resolved_config.yml` (read-only `cairn check` without `--out`, counterfactual `cairn energy scenario` / `sweep`, `cairn unbundle`, and `cairn archive` do not overwrite this receipt). Everything inside `trips/<slug>/output/` is strictly disposable and reproducible.
 - **Output Paths:** `--out` names a single output file; `--out-dir` names an output directory.
 - **Input Overrides:** `--photos-dir`, `--gpx-dir`, `--descriptions-dir`, `--fuel-log`, and `--source` use uniform names across stages.
 - **Boolean Feature Toggles:** Paired `--<feature>` / `--no-<feature>` switches use `argparse.BooleanOptionalAction` so config defaults can be overridden in either direction.
@@ -335,6 +335,8 @@ Inspects existing `output/<YYYY-MM-DD>/DayXX_YY/` subdirectories after you manua
 | :--- | :--- |
 | `--day` | Specific day number(s) or `YYYY-MM-DD` date(s) to re-sync (repeatable). |
 | `--all` | Re-sync all date directories discovered in `output/`. |
+| `--photos-dir` | Override photos directory or `sources.yml` path. |
+| `--gpx-dir` | Override GPX directory (default: `trips/<slug>/gpx/`). |
 | `--out-dir` | Override base output directory (default: `trips/<slug>/output/`). |
 | `--sheets` | Regenerate unit contact sheet JPEGs to match updated folder contents. |
 | `--no-sheets` | Skip regenerating unit contact sheet JPEGs. |

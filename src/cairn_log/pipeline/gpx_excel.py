@@ -13,7 +13,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from cairn_log.config import CairnConfig, save_resolved_config
+from cairn_log.config import CairnConfig, resolve_cli_path, save_resolved_config
 from cairn_log.core.biometrics import analyze_trip_biometrics
 from cairn_log.core.energy import analyze_trip_energy
 from cairn_log.core.gpx_alignment import load_optional_waypoints
@@ -71,18 +71,18 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
 def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Execute ``cairn excel`` local workbook build and optional Google Drive upload."""
     active_cfg = cfg.with_paths(
-        gpx_dir=Path(args.gpx_dir).resolve() if args.gpx_dir is not None else None,
+        gpx_dir=resolve_cli_path(args.gpx_dir),
     )
 
     default_xlsx = active_cfg.paths.output_dir / active_cfg.excel_upload.output_filename
-    out_xlsx = Path(args.out).resolve() if args.out else default_xlsx
+    out_xlsx = resolve_cli_path(args.out) or default_xlsx
 
     if not args.upload_only:
         tracks = load_filtered_gpx_tracks(
             active_cfg, day_args=args.day, run_all=bool(args.all), require_tracks=True
         )
 
-        wp_path = Path(args.waypoints).resolve() if args.waypoints else active_cfg.paths.waypoints_csv
+        wp_path = resolve_cli_path(args.waypoints) or active_cfg.paths.waypoints_csv
         waypoints = (
             load_optional_waypoints(wp_path)
             if active_cfg.excel_upload.include_waypoints_sheet or args.waypoints

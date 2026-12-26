@@ -14,8 +14,8 @@ from pathlib import Path
 import shutil
 from typing import Any
 
-from cairn_log.config import CairnConfig, save_resolved_config
-from cairn_log.core.day_selectors import select_date_strings
+from cairn_log.config import CairnConfig, resolve_cli_path, save_resolved_config
+from cairn_log.core.day_selectors import select_date_strings, validate_unit_selectors
 from cairn_log.core.descriptions import (
     load_descriptions_map,
     validate_unit_description,
@@ -80,8 +80,8 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
 def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Execute ``cairn tag`` validation and ExifTool batch metadata writing."""
     active_cfg = cfg.with_paths(
-        descriptions_dir=Path(args.descriptions_dir).resolve() if args.descriptions_dir is not None else None,
-        output_dir=Path(args.out_dir).resolve() if args.out_dir is not None else None,
+        descriptions_dir=resolve_cli_path(args.descriptions_dir),
+        output_dir=resolve_cli_path(args.out_dir),
     )
 
     out_root = active_cfg.paths.output_dir
@@ -110,7 +110,13 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     desc_by_unit = load_descriptions_map(active_cfg.paths.descriptions_dir, strict=True)
     day_sums: dict[int, DaySummary] = load_day_summaries_map(active_cfg.paths.descriptions_dir, strict=True)
 
-    want_units = {u.strip().lower() for u in args.unit} if args.unit else None
+    available_units = [
+        u_dir.name
+        for d_dir in date_dirs
+        if d_dir.name in target_dates
+        for u_dir in sorted(p for p in d_dir.iterdir() if p.is_dir() and UNIT_FOLDER_RE.match(p.name))
+    ]
+    want_units = validate_unit_selectors(args.unit, available_units)
     records: list[dict[str, Any]] = []
     errors: list[str] = []
     warnings: list[str] = []
@@ -238,7 +244,7 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
         print("No matching files queued for ExifTool tagging.")
         return 0
 
-    exiftool_bin = resolve_exiftool_binary(args.exiftool, active_cfg.paths.exiftool_path)
+    exiftool_bin = resolve_exiftool_binary(resolve_cli_path(args.exiftool), active_cfg.paths.exiftool_path)
     run_exiftool_batch(exiftool_bin, records)
     print(f"Tagged {len(records)} file(s) via {exiftool_bin.name}.")
 

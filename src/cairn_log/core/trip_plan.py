@@ -1,11 +1,11 @@
 """
-cairn-log :: Unified Trip Media Discovery, DP Story Units & Selector Engine
-===========================================================================
+cairn-log :: Unified Trip Media Discovery & DP Story-Unit Segmentation Engine
+=============================================================================
 
 Centralizes localized media discovery, day/story-unit alignment, dynamic-programming
-story-unit partitioning, ``manual_splits`` override partitioning,
-``output/<date>/DayXX_YY/`` disk folder synchronization, and ``--day`` / ``--all``
-selector resolution so downstream stages never import each other sideways.
+story-unit partitioning, ``manual_splits`` override partitioning, and
+``output/<date>/DayXX_YY/`` disk folder synchronization so downstream stages never
+import each other sideways.
 """
 
 from __future__ import annotations
@@ -17,13 +17,9 @@ from typing import Any
 
 from cairn_log.config import CairnConfig
 from cairn_log.core.bearings import resolve_item_bearings
-from cairn_log.core.day_selectors import select_date_strings, select_target_days
 from cairn_log.core.descriptions import StoryUnitDescription
-from cairn_log.core.gpx_io import (
-    interpolate_gpx,
-    load_gpx_dir_resolved,
-    load_optional_waypoints,
-)
+from cairn_log.core.gpx_alignment import load_optional_waypoints
+from cairn_log.core.gpx_io import interpolate_gpx, load_gpx_dir_resolved
 from cairn_log.core.media_io import extract_media_item
 from cairn_log.core.photo_sources import (
     DiscoveredMediaFile,
@@ -598,7 +594,5 @@ __all__ = [
     "effective_coords",
     "prepare_unit_for_mapping",
     "scan_localized_media",
-    "select_date_strings",
-    "select_target_days",
     "sync_day_plan_with_output",
 ]
