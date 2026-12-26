@@ -17,7 +17,7 @@ All time-series calculations operate on **UTC epoch milliseconds** (`int64`) and
 | **Govee (`govee.py`)** | Single CSVs or multi-sensor export `.zip` bundles | Temperature and Relative Humidity (`weather_samples`), tracking monotonic sequence flow across 25-hour DST fall-back repeats (`fold=0` vs. `fold=1`). |
 | **Google Fit (`google_fit.py`)** | Google Takeout `Fit/` `.zip` archives | `estimated_steps` intervals (`bio_steps`, dropping synthetic phone distance and zero-step heartbeats), historical HR (`bio_samples`, filtering `0 bpm` sentinels), and sleep stage segments (`bio_sleep`). |
 | **Garmin FIT (`garmin_fit.py`)** | Binary `.fit` files, folders, or `.zip` archives (uses optional `garmin-fit-sdk`) | Activity sessions (`bio_activities`, including rucking `pack_weight_kg` and double-foot cadence conversion), 1 Hz records (`bio_activity_records`), monitoring step deltas, HR/stress/Body Battery/SpO2/respiration/HRV (`bio_samples`), sleep levels, and daily summaries (`bio_daily`), stripping Garmin invalid sentinels (`0`, `255`, `65535`, `-2`). Optional `--export-gpx-dir` writes multi-band GNSS + barometric elevation GPX 1.1 tracks. |
-| **LibreView CGM (`libreview.py`)** | Abbott FreeStyle LibreView `*_glucose_*.csv` downloads (do not re-save in Excel) | Passive continuous glucose (`Record Type == 0`, 5-min or 15-min) and manual scans (`Record Type == 1`) into `bio_samples` (`metric = 'glucose_mg_dl'`), preserving true readings above the app's visual 350 mg/dL graph ceiling. |
+| **LibreView CGM (`libreview.py`)** | Abbott FreeStyle LibreView `*_glucose_*.csv` downloads (do not re-save in Excel) | Passive continuous glucose (`Record Type == 0` -> `glucose_mg_dl`, 5-min or 15-min), manual scans (`Record Type == 1` -> `glucose_scan_mg_dl`), and blood strip readings (`Record Type == 2` -> `glucose_strip_mg_dl`) into `bio_samples`, preserving true readings above the app's visual 350 mg/dL graph ceiling. |
 
 ### Resolving Floating-Local Sensor Clocks Across Travel & DST
 
@@ -52,7 +52,7 @@ During overnight camp windows (specifically the `00:00–05:30` local deep-sleep
 
 ## 3. Multi-Source Biometrics, Pro-Rating & Terrain-Grade Stride (`cairn biometrics`)
 
-When multiple devices record overlapping physiology (for example, a Garmin watch worn on the trail, an Android phone logging Health Connect steps in a pocket, and a LibreView CGM patch), `domain/telemetry_models.py` resolves conflicts deterministically using `biometrics.source_priority`:
+When multiple devices record overlapping physiology (for example, a Garmin watch worn on the trail, an Android phone logging Health Connect steps in a pocket, and a LibreView CGM patch), `domain/bio_resolution.py` resolves conflicts deterministically using `biometrics.source_priority`:
 
 1. **Exact Interval Step Pro-Rating (`resolve_steps_by_priority` & `resample_steps_to_bins`):** Higher-priority step intervals carve out their exact `[start_ms, end_ms)` window from lower-priority overlapping intervals, pro-rating only the uncovered remainder of the lower-priority interval. Resampling onto arbitrary grids (`5min`, `1h`, or GPX segment windows) conserves total step counts up to floating-point precision.
 2. **Sample, Sleep & Activity Deduplication:** Point metrics (`hr_bpm`, `stress`, `body_battery`, `spo2_pct`, `hrv_ms`, `glucose_mg_dl`), sleep stage intervals, and workout activities resolve per metric/window to the highest-priority source present.
@@ -119,10 +119,10 @@ Running `cairn excel` (or `cairn excel --hourly`) consolidates route kinematics 
 | :--- | :--- | :--- |
 | `Summary` | Always | Per-day 2D/3D distance, moving/elapsed `HH:MM:SS`, start/end/min/max elevation, cumulative ascent/descent, and multi-source GPX provenance |
 | `D01_YYYY-MM-DD_<route>` ... | One per resolved GPX day | Smoothed trackpoint table (UTC & local timestamps, source tag, lat, lon, raw/smoothed elevation ft, cumulative miles, gain/loss, speed mph, grade %, moving flag) |
-| `Waypoints` | `waypoints.csv` present & enabled | Named summits, springs, passes, and camps with coordinates and elevations |
-| `Weather_Summary` / `Weather_Hourly` | Weather telemetry present (`--hourly` for hourly tab) | Daily trail/camp highs & lows, night shelter classification, warmth benefit, dew-point spread, and 1-hour UTC psychrometric series |
-| `Biometrics_Summary` / `Biometrics_Hourly` | Biometrics present (`--hourly` for hourly tab) | Daily total/trail/camp steps, active vs. rest minutes, effective stride, HR mean/max, sleep duration, and optional CGM glucose bands |
-| `Energy_Summary` / `Energy_Hourly` | `fuel_log.yml` or `resolved_energy.yml` present (`--hourly` for hourly tab) | Daily 5-state TDEE breakdown, TEF, intake kcal & macros, trail carbs/hr, net & cumulative deficit, start/end/peak pack lb, and aligned hourly burn + pack state + CGM/HR |
+| `Waypoints` | `waypoints.csv` present & enabled | Named landmarks (`Name`, `Latitude`, `Longitude`, `Elevation_ft`, `Source`) loaded from `waypoints.csv` |
+| `Weather_Summary` / `Weather_Hourly` | Weather telemetry present (`--hourly` for hourly tab) | Daily trail min/max/avg temp, trail RH range, max VPD, full-day min/max temp, and minimum dew-point spread (`Weather_Summary`), plus 1-hour UTC ambient temp, RH, dew point, VPD, and absolute humidity (`Weather_Hourly`) |
+| `Biometrics_Summary` / `Biometrics_Hourly` | Biometrics present (`--hourly` for hourly tab) | Daily total/trail/camp steps, foot distance, effective stride, cadence, trail HR avg/max, sleep duration, and optional CGM summary/excursion counts (`Biometrics_Summary`), plus 1-hour UTC steps, cadence, HR, and optional CGM avg/min/max (`Biometrics_Hourly`) |
+| `Energy_Summary` / `Energy_Hourly` | `fuel_log.yml` or `resolved_energy.yml` present (`--hourly` for hourly tab) | Daily terrain factor, BMR, trail/camp active kcal, TEF, TDEE, intake kcal, net & cumulative balance, start/end pack lb, remaining food/trash/water, and optional Garmin FIT active kcal (`Energy_Summary`), plus 1-hour UTC 5-state kcal breakdown, intake, cumulative balance, and decomposed pack/base/food/trash/water lb (`Energy_Hourly`) |
 
 Beyond `output/gpx_tracks.xlsx`, these same resolved reports automatically enrich:
 - **`output/<date>/_review/manifest.md` (`cairn units`):** Injects day-level `## Weather`, `## Biometrics & Movement`, and `## Energy & Pack Weight` tables plus per-unit micro-cues (`Weather Cue`, `Biometrics Cue`, `Energy Cue`) alongside camera contact sheets.

@@ -26,6 +26,7 @@ from cairn_log.core.telemetry_slices import (
     load_biometrics_slices_dir,
     write_biometrics_slices_dir,
 )
+from cairn_log.domain.constants import TRIP_LOCK_FILENAME
 from cairn_log.domain.geo import FT_PER_MI, m_to_mi
 from cairn_log.domain.bio_resolution import (
     resample_steps_to_bins,
@@ -209,7 +210,8 @@ def _load_biometrics_tier(
             return (*sliced, "trip")
         return [], [], [], [], "none"
 
-    if not prefer_sqlite:
+    is_locked_archive = cfg.trip_root is not None and (cfg.trip_root / TRIP_LOCK_FILENAME).is_file()
+    if not prefer_sqlite and not is_locked_archive:
         from_db = _query_sqlite_biometrics(cfg.paths.shared_telemetry_db, start_ms, end_ms)
         if from_db is not None:
             return (*from_db, "sqlite")

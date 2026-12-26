@@ -26,6 +26,7 @@ from cairn_log.config import CairnConfig
 from cairn_log.core.gpx_io import load_gpx_dir_resolved
 from cairn_log.core.telemetry_db import TelemetryDB
 from cairn_log.core.telemetry_slices import WEATHER_SLICE_FILENAME, load_weather_slice_csv, write_weather_slice_rows
+from cairn_log.domain.constants import TRIP_LOCK_FILENAME
 from cairn_log.domain.telemetry_models import WeatherRow, dt_to_utc_ms, utc_ms_to_dt
 from cairn_log.domain.time_windows import (
     HOUR_MS,
@@ -174,11 +175,35 @@ def calc_psychrometrics(temp_f: float, rh_pct: float) -> PsychroMetrics:
     return PsychroMetrics(dew_point_f=round(dp_f, 2), vpd_kpa=round(vpd_kpa, 3), abs_humidity_gm3=round(ah_gm3, 2))
 
 
-def _load_weather_rows(cfg: CairnConfig, trip_start_ms: int, trip_end_ms: int) -> tuple[dict[str, list[WeatherRow]], str, str]:
+def _query_sqlite_weather(db_path: Path, start_ms: int, end_ms: int) -> dict[str, list[WeatherRow]] | None:
+    """Query ``TelemetryDB`` weather rows in ``[start_ms, end_ms]``, or return ``None`` when absent/empty."""
+    if not db_path.is_file():
+        return None
+    with TelemetryDB(db_path, create=False) as db:
+        q_rows = db.query_weather_samples(start_ms=start_ms, end_ms=end_ms)
+    by_dev: dict[str, list[WeatherRow]] = {}
+    for r in q_rows:
+        by_dev.setdefault(r.device_id, []).append(r)
+    return by_dev if by_dev else None
+
+
+def _load_weather_rows(
+    cfg: CairnConfig,
+    trip_start_ms: int,
+    trip_end_ms: int,
+    *,
+    prefer_sqlite: bool = False,
+) -> tuple[dict[str, list[WeatherRow]], str, str]:
     """Load weather rows from trip-local tall CSV slice or SQLite across the ±10-day calibration window."""
     pad_ms = 10 * 86_400_000
     win_start_ms = trip_start_ms - pad_ms
     win_end_ms = trip_end_ms + pad_ms
+    is_locked_archive = cfg.trip_root is not None and (cfg.trip_root / TRIP_LOCK_FILENAME).is_file()
+
+    if prefer_sqlite:
+        from_db = _query_sqlite_weather(cfg.paths.shared_telemetry_db, win_start_ms, win_end_ms)
+        if from_db is not None:
+            return from_db, "sqlite", "sqlite"
 
     slice_path = cfg.paths.weather_dir / WEATHER_SLICE_FILENAME
     if slice_path.is_file():
@@ -190,16 +215,12 @@ def _load_weather_rows(cfg: CairnConfig, trip_start_ms: int, trip_end_ms: int) -
             for dev in by_dev:
                 by_dev[dev].sort(key=lambda x: x.ts_ms)
             return by_dev, "trip", "slice_csv"
+        return {}, "none", "none"
 
-    db_path = cfg.paths.shared_telemetry_db
-    if db_path.is_file():
-        with TelemetryDB(db_path, create=False) as db:
-            q_rows = db.query_weather_samples(start_ms=win_start_ms, end_ms=win_end_ms)
-        by_dev = {}
-        for r in q_rows:
-            by_dev.setdefault(r.device_id, []).append(r)
-        if by_dev:
-            return by_dev, "sqlite", "sqlite"
+    if not prefer_sqlite and not is_locked_archive:
+        from_db = _query_sqlite_weather(cfg.paths.shared_telemetry_db, win_start_ms, win_end_ms)
+        if from_db is not None:
+            return from_db, "sqlite", "sqlite"
 
     return {}, "none", "none"
 
@@ -385,6 +406,7 @@ def analyze_trip_weather(
     cfg: CairnConfig,
     *,
     gpx_tracks: list[dict[str, Any]] | None = None,
+    prefer_sqlite: bool = False,
 ) -> TripWeatherReport | None:
     """Analyze trip weather, cross-sensor calibration, tent nights, and hourly tables."""
     if not cfg.weather.enabled:
@@ -400,7 +422,7 @@ def analyze_trip_weather(
     trip_start_ms = dt_to_utc_ms(first_start_utc)
     trip_end_ms = dt_to_utc_ms(last_end_utc)
 
-    by_dev, scope, fmt = _load_weather_rows(cfg, trip_start_ms, trip_end_ms)
+    by_dev, scope, fmt = _load_weather_rows(cfg, trip_start_ms, trip_end_ms, prefer_sqlite=prefer_sqlite)
     if not by_dev:
         return None
 

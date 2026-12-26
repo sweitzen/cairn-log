@@ -61,10 +61,10 @@ Checked-in starter templates for every gitignored YAML file are maintained in `e
   rmr_kcal_day: null      # Optional measured RMR override (bypasses Mifflin-St Jeor)
   vo2_max: null           # Optional mL/kg/min for Keytel HR refinement
   ```
-- **`shared/food_catalog.yml` (`examples/food_catalog.example.yml`):** Reusable ration dictionary keyed by slug (`kcal`, `gross_g` including wrapper, `net_g` edible mass so `gross_g - net_g` transfers automatically to carried pack trash upon consumption, plus `carbs_g`, `fat_g`, `protein_g`, and optional `sodium_mg` / `caffeine_mg`).
+- **`shared/food_catalog.yml` (`examples/food_catalog.example.yml`):** Reusable ration dictionary keyed by slug (`kcal`, `gross_g` including wrapper, `net_g` edible mass so `gross_g - net_g` transfers automatically to carried pack trash upon consumption, plus `carbs_g`, `fat_g`, `protein_g`, and optional `sodium_mg`, `caffeine_mg`, and `water_mix_ml` reconstitution water deducted from carried pack water at consumption time).
 - **`shared/timezone_windows.yml` (`examples/timezone_windows.example.yml`):** Chronological `timezone_windows` list (`start`, `end`, `timezone`, optional `fallback_offset_hours` and `note`) translating floating-local sensor exports (Govee CSVs, LibreView CGM CSVs) into exact UTC epoch milliseconds across travel flights and border crossings.
 - **`trips/<slug>/trip.yml` (`examples/trip.example.yml`):** Partial `config.yml` overlay scoped to a single expedition (`trip.timezone`, `maps.basemap`, `media.exclude_files`, `story_units.manual_splits`, `journal.*`).
-- **`trips/<slug>/sources.yml` (`examples/sources.example.yml`):** External master media pointer (`date_range: [YYYY-MM-DD, YYYY-MM-DD]`, `directories: [...]` list of NAS/local paths, and optional `recursive: true`). Master folders are opened strictly read-only.
+- **`trips/<slug>/sources.yml` (`examples/sources.example.yml`):** External master media pointer (`date_range: [YYYY-MM-DD, YYYY-MM-DD]` or `{start, end}` mapping, `directories: [...]` list of NAS/local paths, optional `recursive: true`, and optional `exclude_dirs: [...]` skipped folder names such as `Edited`, `RAW`, `Rejects`, `Trash`). Master folders are opened strictly read-only.
 - **`trips/<slug>/fuel_log.yml` (`examples/fuel_log.example.yml`):** Expedition load-carriage, hydration, ration intake, and counterfactual `scenarios` log (see `docs/telemetry-and-energy.md` Section 4 for the complete event grammar).
 - **`trips/<slug>/energy/resolved_energy.yml`:** Self-contained archival snapshot written by `cairn energy --archive-slice` and `cairn archive` capturing resolved athlete stats, expanded food-catalog ration items, and hourly pack trajectory so archived trips never depend on `shared/athlete_profile.yml` or `shared/food_catalog.yml`.
 - **`trips/<slug>/trip.lock.yml`:** Workstation-path-free configuration lockfile written by `cairn archive` (`portable=False` fields automatically stripped by `serialize_dataclass_to_dict(..., portable_only=True)`).
@@ -104,7 +104,7 @@ Morning shade held along the upper limestone alcoves as the grade steepened belo
 **Validation Rules (`cairn tag`):**
 - `unit` must match the target folder ID (`DayXX_YY`), and `expected_count` must equal both the number of `## Media` items and the count of media files on disk inside `output/<YYYY-MM-DD>/DayXX_YY/`.
 - Every filename in `## Media` must match an on-disk file case-insensitively (1:1 bijection—no missing files, no extra uncaptioned files).
-- `## Story` must not exceed `tagging.instagram_max_chars` (`2,200` characters by default), and each individual caption written to legacy IPTC (`## Story` on overview maps or per-item caption + story composite depending on configuration) is checked against UTF-8 `tagging.iptc_max_bytes` (`2,000` bytes).
+- `## Story` must not exceed `tagging.instagram_max_chars` (`2,200` characters by default), and every narrative embedded into IPTC—each `## Media` item caption, `## Story` when `output/<date>/_maps/DayXX_YY_map.jpg` is present on disk, and `## Summary` on `DayXX_overview_map.jpg`—is checked against UTF-8 `tagging.iptc_max_bytes` (`2,000` bytes).
 - Compass viewing phrases inside `## Media` captions (such as *"Looking northeast..."* or *"facing SSW (`205°`)"*) are parsed automatically by `core/bearings.py` when EXIF `GPSImgDirection` is absent (see `docs/storytelling-workflow.md` Section 4.1).
 
 ### 4.2 Day Summaries (`trips/<slug>/descriptions/DayXX_summary.md`)
@@ -163,7 +163,7 @@ Freeform expedition notebook grouped under `## Trip` / `## Trip Notes` (expediti
 ```
 
 - **Unit Assignment Precedence:** Bullets anchored to a specific filename (`IMG_...jpg`) bind directly to that item's Story Unit; timestamped bullets (`[HH:MM]`) bind to the enclosing or nearest Story Unit on that date; un-timestamped date bullets appear at the day level.
-- **Privacy Gating (`[private]`):** Any bullet containing `[private]` is stripped by default across `cairn units`, `cairn sync-splits`, `cairn units --summary-input`, and `cairn journal` unless `--private-notes` is explicitly passed.
+- **Privacy Gating (`[private]` / `[secret]` / `[personal]`):** Any bullet tagged `[private]` (or `[secret]` / `[personal]`, leading in bracketed metadata or inline in the note body) is stripped by default across `cairn units`, `cairn sync-splits`, `cairn units --summary-input`, and `cairn journal` unless `--private-notes` is explicitly passed.
 
 ### 4.5 Named Landmarks (`trips/<slug>/waypoints.csv`)
 

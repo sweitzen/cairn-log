@@ -325,7 +325,7 @@ def load_fuel_log_model(
     ath_dict: dict[str, Any] = {}
     if prefer_snapshot and snap_raw is not None and isinstance(snap_raw.get("athlete"), dict):
         ath_dict.update(snap_raw["athlete"])
-    if (not prefer_snapshot or not ath_dict) and cfg.paths.shared_athlete_profile.is_file():
+    if not prefer_snapshot and cfg.paths.shared_athlete_profile.is_file():
         ath_dict.update(load_yaml_mapping(cfg.paths.shared_athlete_profile, label="Athlete profile"))
     if not ath_dict and snap_raw is not None and isinstance(snap_raw.get("athlete"), dict):
         ath_dict.update(snap_raw["athlete"])
@@ -336,7 +336,7 @@ def load_fuel_log_model(
     catalog: dict[str, FoodItemSpec] = {}
     if prefer_snapshot and snap_raw is not None and isinstance(snap_raw.get("food_catalog"), dict):
         catalog.update(_parse_catalog_items(snap_raw["food_catalog"]))
-    if (not prefer_snapshot or not catalog) and cfg.paths.shared_food_catalog.is_file():
+    if not prefer_snapshot and cfg.paths.shared_food_catalog.is_file():
         raw_cat = load_yaml_mapping(cfg.paths.shared_food_catalog, label="Food catalog")
         items_block = raw_cat.get("items") if isinstance(raw_cat.get("items"), dict) else raw_cat
         catalog.update(_parse_catalog_items(items_block))

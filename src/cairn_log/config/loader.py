@@ -275,7 +275,13 @@ def _validate_dataclass_fields(cls: type, kwargs: dict[str, Any], section: str) 
     return cls(**kwargs)
 
 
-def _resolve_paths(raw_paths: dict[str, Any], repo_root: Path, trip_root: Path | None) -> PathsConfig:
+def _resolve_paths(
+    raw_paths: dict[str, Any],
+    repo_root: Path,
+    trip_root: Path | None,
+    *,
+    is_locked_trip: bool = False,
+) -> PathsConfig:
     """Resolve repository-scoped and trip-scoped filesystem paths onto ``PathsConfig``."""
     _validate_known_keys(PathsConfig, raw_paths, "paths")
     base_for_trip = trip_root if trip_root is not None else repo_root
@@ -299,8 +305,13 @@ def _resolve_paths(raw_paths: dict[str, Any], repo_root: Path, trip_root: Path |
                 p_cand = Path(str(raw_v)).expanduser()
                 if p_cand.is_absolute():
                     kwargs[fld.name] = p_cand
-                elif trip_root is not None and (trip_root / "Timeline.json").is_file() and str(raw_v) == "shared/Timeline.json":
-                    kwargs[fld.name] = trip_root / "Timeline.json"
+                elif str(raw_v) == "shared/Timeline.json":
+                    if trip_root is not None and (trip_root / "Timeline.json").is_file():
+                        kwargs[fld.name] = trip_root / "Timeline.json"
+                    elif is_locked_trip:
+                        kwargs[fld.name] = None
+                    else:
+                        kwargs[fld.name] = repo_root / p_cand
                 else:
                     kwargs[fld.name] = repo_root / p_cand
         elif scope == "trip_photos":
@@ -415,9 +426,11 @@ def load_config(
         repo_root, trips_dir, trip, allow_auto_trip=allow_auto_trip, require_trip=require_trip
     )
 
+    is_locked_trip = False
     if trip_root is not None:
         lock_path = trip_root / TRIP_LOCK_FILENAME
         if lock_path.is_file():
+            is_locked_trip = True
             merged = deep_merge_dicts(merged, _sanitize_lock_payload(load_yaml_file(lock_path), lock_path, trip_root))
         if trip_cfg_path is not None:
             merged = deep_merge_dicts(merged, load_yaml_mapping(trip_cfg_path))
@@ -426,7 +439,7 @@ def load_config(
     if unknown_top:
         raise ValueError(f"Unknown top-level configuration section(s): {sorted(unknown_top)}.")
 
-    paths_cfg = _resolve_paths(merged["paths"], repo_root, trip_root)
+    paths_cfg = _resolve_paths(merged["paths"], repo_root, trip_root, is_locked_trip=is_locked_trip)
 
     tr_raw = _validate_known_keys(TripConfig, merged["trip"], "trip")
     def_days = tr_raw.get("default_days")

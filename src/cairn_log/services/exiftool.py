@@ -48,8 +48,9 @@ def resolve_exiftool_binary(cli_path: Path | None, cfg_path: Path | None) -> Pat
 
     raise FileNotFoundError(
         "ExifTool executable not found on PATH. "
-        "Install ExifTool (https://exiftool.org, 'brew install exiftool', or "
-        "'apt install libimage-exiftool-perl') or set paths.exiftool_path in shared/user.yml."
+        "Install ExifTool (https://exiftool.org, 'brew install exiftool', "
+        "'apt install libimage-exiftool-perl', or 'winget install OliverBetz.ExifTool') "
+        "or set paths.exiftool_path in shared/user.yml."
     )
 
 

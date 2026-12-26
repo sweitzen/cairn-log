@@ -20,7 +20,7 @@ from cairn_log.core.energy_scenarios import (
     run_parameter_sweep,
     run_scenario_comparison,
 )
-from cairn_log.core.gpx_io import load_filtered_gpx_tracks
+from cairn_log.core.gpx_io import load_filtered_gpx_tracks, load_gpx_dir_resolved
 from cairn_log.domain.constants import RESOLVED_ENERGY_FILENAME, TRIP_LOCK_FILENAME
 from cairn_log.renderers.charts import (
     render_energy_chart,
@@ -193,15 +193,17 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     if sub_cmd == "sweep":
         return _run_sweep(args, active_cfg)
 
+    all_tracks = load_gpx_dir_resolved(active_cfg.paths.gpx_dir, active_cfg)
     tracks = load_filtered_gpx_tracks(
         active_cfg,
         day_args=getattr(args, "day", None),
         run_all=bool(getattr(args, "all", False)),
     )
+    is_full_trip = len(tracks) == len(all_tracks)
     is_locked = active_cfg.trip_root is not None and (active_cfg.trip_root / TRIP_LOCK_FILENAME).is_file()
-    do_archive = (not is_locked) if args.archive_slice is None else bool(args.archive_slice)
+    do_archive = (not is_locked and is_full_trip) if args.archive_slice is None else bool(args.archive_slice)
     explicit_refresh = args.archive_slice is True
-    bio_rep = analyze_trip_biometrics(active_cfg, gpx_tracks=tracks)
+    bio_rep = analyze_trip_biometrics(active_cfg, gpx_tracks=tracks, prefer_sqlite=explicit_refresh)
     report = analyze_trip_energy(
         active_cfg,
         gpx_tracks=tracks,
@@ -231,8 +233,21 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
         print(f"Wrote wide CSV       : {csv_path}")
 
     if do_archive:
+        snap_rep = report
+        if not is_full_trip:
+            full_bio = analyze_trip_biometrics(active_cfg, gpx_tracks=all_tracks, prefer_sqlite=explicit_refresh)
+            snap_rep = (
+                analyze_trip_energy(
+                    active_cfg,
+                    gpx_tracks=all_tracks,
+                    bio_report=full_bio,
+                    include_tef=args.tef,
+                    prefer_shared=explicit_refresh,
+                )
+                or report
+            )
         snap_path = active_cfg.paths.energy_dir / RESOLVED_ENERGY_FILENAME
-        save_resolved_energy_snapshot(report, snap_path, cfg=active_cfg)
+        save_resolved_energy_snapshot(snap_rep, snap_path, cfg=active_cfg)
         print(f"Saved energy snapshot: {snap_path}")
 
     save_resolved_config(active_cfg, "energy")

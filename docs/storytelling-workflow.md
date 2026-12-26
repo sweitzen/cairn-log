@@ -80,20 +80,20 @@ Renders `output/<YYYY-MM-DD>/_maps/DayXX_overview_map.jpg` and `DayXX_YY_map.jpg
 cairn tag --all --verify
 ```
 
-Validates every caption and summary before invoking ExifTool in batch `-json=` mode across the localized `output/<date>/DayXX_YY/` copies (and `DayXX_overview_map.jpg` when `tagging.tag_overview_maps: true`):
+Validates every caption and summary before invoking ExifTool in batch `-json=` mode across the localized `output/<date>/DayXX_YY/` media copies, `output/<date>/_maps/DayXX_YY_map.jpg` unit maps (`## Story`), and `DayXX_overview_map.jpg` overview maps (`DayXX_summary.md` when `tagging.tag_overview_maps: true`):
 
-| Semantic Field | Still Images (`.jpg`, `.jpeg`, `.heic`, `.png`) | Video Containers (`.mp4`, `.mov`) |
-| :--- | :--- | :--- |
-| **Caption / Story Narrative** | `XMP-dc:Description`, `EXIF:ImageDescription`, `IPTC:Caption-Abstract` (UTF-8 coded character set) | `XMP-dc:Description`, `QuickTime:Description`, `QuickTime:Comment` |
-| **Unit / Day Title** (`--write-title`) | `XMP-dc:Title`, `IPTC:ObjectName` | `XMP-dc:Title`, `QuickTime:Title` |
-| **Keywords / Hashtags** (`--write-tags`) | `XMP-dc:Subject`, `IPTC:Keywords` | `XMP-dc:Subject`, `QuickTime:Keywords` |
+| Semantic Field | JPEG (`.jpg`, `.jpeg`) | TIFF / PNG / HEIC / WebP | Video Containers (`.mp4`, `.mov`, `.m4v`) |
+| :--- | :--- | :--- | :--- |
+| **Caption / Story Narrative** | `XMP-dc:Description`, `IPTC:Caption-Abstract` (`UTF8`), `EXIF:ImageDescription`, `EXIF:XPComment` | `XMP-dc:Description` (plus `EXIF:ImageDescription` on `.tif`/`.tiff`, `PNG:Description` on `.png`) | `XMP-dc:Description`, `QuickTime:Description`, `QuickTime:Comment`, `ItemList:Description`, `ItemList:Comment` |
+| **Unit / Day Title** (`--write-title`) | `XMP-dc:Title`, `IPTC:ObjectName`, `EXIF:XPTitle`, `EXIF:XPSubject` | `XMP-dc:Title` (plus `PNG:Title` on `.png`) | `XMP-dc:Title`, `QuickTime:Title`, `ItemList:Title` |
+| **Keywords / Hashtags** (`--write-tags`) | `XMP-dc:Subject`, `IPTC:Keywords`, `EXIF:XPKeywords` | `XMP-dc:Subject` | `XMP-dc:Subject`, `QuickTime:Keywords` |
 
 Passing `--verify` reads back written XMP fields via ExifTool immediately after embedding to confirm lossless UTF-8 round-trip fidelity (preserving em-dashes, degree symbols, and accented characters).
 
 ### 4.3 Interactive Static HTML/WebP Journal (`cairn journal`)
 
 ```bash
-# Standalone EXIF-stripped WebP bundle ready for public static hosting (Cloudflare Pages, S3, GitHub Pages)
+# Standalone EXIF-stripped WebP photo/map bundle ready for public static hosting (videos copied as-is to media/video/)
 cairn journal --all --media-mode web
 
 # Zero-duplication local/NAS bundle linking full-resolution lightbox items directly to ../<date>/<unit>/
@@ -106,10 +106,10 @@ cairn journal --all --media-mode link-local --biometrics --energy --notes
 - **Synchronized `CairnMap` & Elevation Scrubber:** Hovering or scrubbing the elevation profile moves a live tracking marker along the 2D topographic route; clicking clustered photo badges or SVG camera FOV wedges highlights the corresponding Story Unit and opens the high-resolution lightbox.
 - **Search, Tag Chips & `GPS Status` Toggle:** Filter units live by keyword or `#hashtag` chip, and toggle `GPS Status` screenshots on or off with a dedicated filter chip (controlled on initial load via `journal.show_gps_status_default` or `--no-gps-status-default`).
 - **`web` vs. `link-local` Media Packaging:**
-  - `--media-mode web` (default): Transcodes resized WebP thumbnails (`media/thumbs/`) and high-DPI lightbox WebPs (`media/full/` and `media/maps/`) with raw camera EXIF metadata stripped for standalone static hosting.
+  - `--media-mode web` (default): Transcodes still photos and map cards to resized WebP thumbnails (`media/thumbs/`) and high-DPI lightbox WebPs (`media/full/` and `media/maps/`) with camera EXIF metadata stripped for standalone static hosting, while generating WebP poster thumbnails and copying `.mp4`/`.mov`/`.m4v` video clips unmodified into `media/video/` (strip QuickTime location/device atoms beforehand if publishing raw videos publicly).
   - `--media-mode link-local`: Generates fast WebP grid thumbnails under `media/thumbs/` while pointing lightbox plates and videos via relative paths directly to the tagged files in `../<YYYY-MM-DD>/DayXX_YY/`—ideal for instant NAS archival browsing without duplicating gigabytes of media.
 - **Privacy-by-Default Telemetry Gating:** Ambient weather & tent microclimate badges are included by default (`--weather`), whereas personal physiology (`--biometrics`), caloric/pack modeling (`--energy`), public diary notes (`--notes`), and `[private]` notes (`--private-notes`) are excluded unless explicitly opted in via CLI flags or `trips/<slug>/trip.yml`.
-- **Social Posting Helper (`?social=1`):** Appending `?social=1` to the journal URL (works on `https://` or local HTTP preview) activates per-unit social publishing controls: live `## Story` character count against `tagging.instagram_max_chars` (`2,200`), one-click **Copy Story + Tags** button, quick download links for unit media and `DayXX_YY_map.jpg`, and browser `localStorage` **"Posted"** checkboxes to track multi-part expedition sharing progress.
+- **Social Posting Helper (`?social=1`):** Appending `?social=1` to the journal URL (over `file://`, local HTTP preview, or `https://`) activates per-unit social publishing controls: live `## Story` character count against `tagging.instagram_max_chars` (`2,200`), dedicated **Copy ## Story** and **Copy + #Tags** clipboard buttons, per-unit browser `localStorage` **"Posted"** checkboxes, and a top-banner **Hide Posted Units** toggle to track multi-part expedition sharing progress.
 - **Graceful Partial-Draft Degradation:** You can run `cairn journal` at any stage of Phase 3 or Phase 4—missing `trip_summary.md`, `DayXX_summary.md`, or unit `DayXX_YY_descriptions.md` files gracefully fall back to clean route/telemetry cards so you can preview maps and photo groupings while writing.
 
 ---

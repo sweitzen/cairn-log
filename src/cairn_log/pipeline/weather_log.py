@@ -14,7 +14,7 @@ import argparse
 from pathlib import Path
 
 from cairn_log.config import CairnConfig, save_resolved_config
-from cairn_log.core.gpx_io import load_filtered_gpx_tracks
+from cairn_log.core.gpx_io import load_filtered_gpx_tracks, load_gpx_dir_resolved
 from cairn_log.core.weather import analyze_trip_weather, archive_weather_slice
 from cairn_log.renderers.charts import render_weather_chart
 from cairn_log.renderers.markdown_reports import format_weather_log_markdown
@@ -50,7 +50,7 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     )
     tracks = load_filtered_gpx_tracks(active_cfg, day_args=args.day, run_all=bool(args.all))
 
-    report = analyze_trip_weather(active_cfg, gpx_tracks=tracks)
+    report = analyze_trip_weather(active_cfg, gpx_tracks=tracks, prefer_sqlite=bool(args.archive_slice))
     if report is None:
         print("No weather telemetry found for this trip (run 'cairn ingest' or check trips/<slug>/weather/).")
         return 0
@@ -70,7 +70,9 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
         print(f"Wrote wide CSV      : {csv_path}")
 
     if args.archive_slice:
-        slice_path = archive_weather_slice(active_cfg, tracks=tracks)
+        all_tracks = load_gpx_dir_resolved(active_cfg.paths.gpx_dir, active_cfg)
+        slice_tracks = all_tracks if len(all_tracks) > len(tracks) else tracks
+        slice_path = archive_weather_slice(active_cfg, tracks=slice_tracks)
         if slice_path is not None:
             print(f"Archived trip slice : {slice_path}")
 

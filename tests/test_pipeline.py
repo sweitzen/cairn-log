@@ -652,7 +652,7 @@ class TestPipelineEndToEnd(unittest.TestCase):
 
             # F-22d: cairn clean-cache refuses to rmtree misconfigured workspace/root directories
             (trip_dir / "trip.yml").write_text('trip:\n  timezone: "UTC"\nmaps:\n  tile_cache_dir: "."\n', encoding="utf-8")
-            cc_bad_c, _, cc_bad_e = run_cli_quiet(["clean-cache", "--config", str(root / "config.yml"), "--all"])
+            cc_bad_c, _, cc_bad_e = run_cli_quiet(["clean-cache", "--config", str(root / "config.yml"), "--trip", trip_dir.name, "--all"])
             self.assertEqual(cc_bad_c, 2)
             self.assertIn("unsafe non-cache directory", cc_bad_e)
             self.assertTrue((root / "config.yml").is_file())

@@ -5,8 +5,9 @@
 #   1. Built-in schema defaults (cairn_log.config.schema)
 #   2. Repository defaults in this file (config.yml)
 #   3. Workstation / personal defaults in gitignored shared/user.yml
-#   4. Per-trip overrides in gitignored trips/<slug>/trip.yml
-#   5. Per-invocation CLI flags
+#   4. Portable archive lockfile in trips/<slug>/trip.lock.yml (when archived)
+#   5. Per-trip overrides in gitignored trips/<slug>/trip.yml
+#   6. Per-invocation CLI flags
 #
 # Keep personal hardware IDs, home timezones, and workstation paths in
 # shared/user.yml and trip-specific settings in trips/<slug>/trip.yml.

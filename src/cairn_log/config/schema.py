@@ -504,7 +504,7 @@ def build_shared_starter_templates() -> dict[str, str]:
     """Return canonical starter YAML templates for ``shared/*.yml`` aligned with ``examples/*.example.yml``."""
     return {
         "user.yml": (
-            "# Workstation & personal overrides (gitignored; sits between config.yml and trip.yml)\n"
+            "# Workstation & personal overrides (gitignored; sits between config.yml and trip.lock.yml / trip.yml)\n"
             "trip:\n"
             '  timezone: "UTC"\n'
             "  fallback_utc_offset_hours: 0.0\n\n"

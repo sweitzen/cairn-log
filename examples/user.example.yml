@@ -1,5 +1,5 @@
 # shared/user.yml — Workstation & personal defaults (Tier 2; gitignored)
-# Overrides git-tracked config.yml across all trips on this machine; overridden by trips/<slug>/trip.yml.
+# Overrides git-tracked config.yml across trips on this machine; portable settings are overridden by trips/<slug>/trip.lock.yml (when archived) and trips/<slug>/trip.yml.
 trip:
   timezone: "UTC"
   fallback_utc_offset_hours: 0.0

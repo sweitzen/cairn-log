@@ -5,7 +5,7 @@ All pipeline stages run through the unified `cairn` executable (`python cairn.py
 ## Normalized Flag Conventions
 
 - **Global Selection:** `--config <path>` and `--trip <slug-or-path>` work either before or after any subcommand (including nested `cairn energy scenario` and `cairn energy sweep`). For completeness, global flags are listed once under **Global Flags** and omitted from individual command tables below unless specific positional interplay applies.
-- **Trip Workspace Requirement:** Trip-scoped commands require an active trip under `trips/<slug>/` (auto-selected when a single trip workspace exists, or selected explicitly via `--trip`). Global commands (`init`, `status`, `ingest`, `clean-cache`) run with `require_trip=False`.
+- **Trip Workspace Requirement:** Trip-scoped commands require an active trip under `trips/<slug>/` (auto-selected when a single trip workspace exists, or selected explicitly via `--trip`). Global commands (`init`, `status`, `ingest`, `clean-cache`) run with `require_trip=False` and do not auto-bind a sole trip workspace unless `--trip` is explicitly supplied.
 - **Disposable Build Receipts:** Every trip-scoped stage writes a resolved configuration snapshot to `trips/<slug>/output/_resolved_config.yml`. Everything inside `trips/<slug>/output/` is strictly disposable and reproducible.
 - **Output Paths:** `--out` names a single output file; `--out-dir` names an output directory.
 - **Input Overrides:** `--photos-dir`, `--gpx-dir`, `--descriptions-dir`, `--fuel-log`, and `--source` use uniform names across stages.
@@ -50,7 +50,7 @@ Bootstraps a new expedition workspace under `trips/<slug>/` containing standard 
 **Scope:** Global (trip optional)
 **Synopsis:** `cairn status [options]`
 
-Read-only diagnostic command that inspects `shared/telemetry.sqlite` row counts, registered sensor devices, and ingested archive history alongside every discovered trip workspace (or a single trip when `--trip` is passed). For each trip, reports GPX day count and multi-source provenance, accessible external photo counts from `sources.yml`, archival slice vs. SQLite coverage (`weather`, `biometrics`, `energy`), `trip.lock.yml` status, and authored description progress. Never creates or mutates `shared/telemetry.sqlite` or `output/`.
+Read-only diagnostic command that inspects `shared/telemetry.sqlite` row counts, registered sensor devices, and ingested archive history alongside every discovered trip workspace (or a single trip when `--trip` is passed). For each trip, reports GPX day count and multi-source provenance, configured external photo source directory counts from `sources.yml`, archival slice vs. SQLite coverage (`weather`, `biometrics`, `energy`), `trip.lock.yml` status, and authored description progress. Never creates or mutates `shared/telemetry.sqlite` or `output/`.
 
 | Flag | Description |
 | :--- | :--- |
@@ -63,11 +63,11 @@ Read-only diagnostic command that inspects `shared/telemetry.sqlite` row counts,
 **Scope:** Global (trip optional)
 **Synopsis:** `cairn ingest [<path> ...] [options]`
 
-Parses raw hardware and cloud telemetry exports—Govee thermo-hygrometer `.zip`/`.csv` files, Google Fit Takeout `.zip` archives, Garmin `.fit` files or folders (requires optional `garmin-fit-sdk`), and FreeStyle LibreView glucose `.csv` exports—and upserts normalized UTC-millisecond rows into `shared/telemetry.sqlite`. Every input file is fingerprinted by SHA-256 in `ingest_log`, making repeated runs idempotent unless `--force` is passed. Floating-local CSVs (Govee, LibreView) are converted to exact UTC using automatic travel timezone windows extracted from Google Maps `Timeline.json`, `shared/timezone_windows.yml`, or repeatable `--tz-window` overrides.
+Parses raw hardware and cloud telemetry exports—Govee thermo-hygrometer `.zip`/`.csv` files, Google Fit Takeout `.zip` archives, Garmin `.fit` files or folders (requires optional `garmin-fit-sdk`), and FreeStyle LibreView glucose `.csv` exports—and upserts normalized UTC-millisecond rows into `shared/telemetry.sqlite`. Every input file is fingerprinted by SHA-256 in `ingest_log`, making repeated runs idempotent unless `--force` is passed. Floating-local CSVs (Govee, LibreView) are converted to exact UTC using automatic travel timezone windows extracted from Google Maps `Timeline.json`, `shared/timezone_windows.yml`, or repeatable `--tz-window` overrides. When `<path> ...` is omitted, scans `shared/` for files matching configured weather and biometrics filename globs.
 
 | Positional / Flag | Description |
 | :--- | :--- |
-| `<path> ...` | One or more sensor `.zip`, `.csv`, or `.fit` files (or directories scanned recursively) to import into `shared/telemetry.sqlite`. Optional when running `--delete-weather-device`. |
+| `<path> ...` | Zero or more sensor `.zip`, `.csv`, or `.fit` files (or directories scanned recursively) to import into `shared/telemetry.sqlite`. When omitted (without `--delete-weather-device`), scans `shared/` non-recursively for configured sensor filename globs. |
 | `--device` | Explicit device/source ID override for single-sensor CSV or FIT imports. |
 | `--tz-window` | Timezone window override (`START..END=IANA_TZ`) for naive-local sensor CSVs (repeatable). |
 | `--timeline` | Optional Google Maps `Timeline.json` path for automatic travel timezone window extraction. |
@@ -135,12 +135,10 @@ Read-only camera-to-GPX alignment diagnostic that interpolates every photo/video
 | Flag | Description |
 | :--- | :--- |
 | `--photos-dir` | Override photos directory or `sources.yml` path. |
-| `--day` | Include only specific day number(s) or `YYYY-MM-DD` date(s) (incompatible with `--all`). |
-| `--all` | Include all discovered GPX dates (overriding `trip.default_days`). |
 | `--gpx-dir` | Override GPX directory (default: `trips/<slug>/gpx/`). |
 | `--out` | Optional Markdown alignment report output file path. |
-| `--day` | Filter diagnostics to specific day number(s) or `YYYY-MM-DD` date(s) (repeatable). |
-| `--all` | Inspect all discovered trip dates. |
+| `--day` | Filter diagnostics to specific day number(s) or `YYYY-MM-DD` date(s) (repeatable; incompatible with `--all`). |
+| `--all` | Inspect all discovered GPX dates (overriding `trip.default_days`). |
 | `--outlier-ft` | Spatial distance threshold in feet between EXIF GPS and GPX-interpolated position for flagging outliers (default: `telemetry.outlier_threshold_ft`). |
 
 ---
@@ -154,6 +152,8 @@ Builds a formatted multi-tab `.xlsx` workbook (default: `trips/<slug>/output/gpx
 
 | Flag | Description |
 | :--- | :--- |
+| `--day` | Filter workbook export to specific day number(s) or `YYYY-MM-DD` date(s) (repeatable; incompatible with `--all`). |
+| `--all` | Include all discovered GPX dates in the workbook (overriding `trip.default_days`). |
 | `--gpx-dir` | Override GPX directory (default: `trips/<slug>/gpx/`). |
 | `--out` | Output `.xlsx` workbook file path (default: `output/gpx_tracks.xlsx`). |
 | `--waypoints` | Optional `waypoints.csv` file path override. |
@@ -189,7 +189,7 @@ Resolves single- or dual-sensor thermo-hygrometer data (reading `trips/<slug>/we
 | `--chart-out` | Output PNG weather chart path (default: `output/_weather_chart.png`). |
 | `--chart` | Enable 3-panel weather PNG chart rendering (Temp/Dew Point, RH, VPD). |
 | `--no-chart` | Disable 3-panel weather PNG chart rendering. |
-| `--archive-slice` | Snapshot tall UTC `weather_samples.csv` into `trips/<slug>/weather/` straight from `shared/telemetry.sqlite`. |
+| `--archive-slice` | Refresh tall UTC `weather_samples.csv` in `trips/<slug>/weather/` across all trip GPX dates straight from `shared/telemetry.sqlite` (default: disabled). |
 | `--no-archive-slice` | Skip snapshotting `trips/<slug>/weather/weather_samples.csv`. |
 
 ---
@@ -212,7 +212,7 @@ Resolves multi-source physiological streams (steps, heart rate, stress, Body Bat
 | `--chart-out` | Output PNG biometrics chart path (default: `output/_biometrics_chart.png`). |
 | `--chart` | Enable multi-panel biometrics PNG chart rendering (hourly steps, HR, and automatic CGM panel when glucose data exists). |
 | `--no-chart` | Disable multi-panel biometrics PNG chart rendering. |
-| `--archive-slice` | Snapshot tall UTC `biometrics_{steps,samples,sleep,activities}.csv` slices into `trips/<slug>/biometrics/` from `shared/telemetry.sqlite`. |
+| `--archive-slice` | Refresh tall UTC `biometrics_{steps,samples,sleep,activities}.csv` slices in `trips/<slug>/biometrics/` across all trip GPX dates straight from `shared/telemetry.sqlite` (default: disabled). |
 | `--no-archive-slice` | Skip snapshotting `trips/<slug>/biometrics/` CSV slices. |
 
 ---
@@ -237,7 +237,7 @@ Runs the 24-hour 5-state USARIEM Looney Load Carriage Decision Aid (LCDA) metabo
 | `--no-chart` | Disable 3-panel energy PNG chart rendering. |
 | `--tef` | Include Thermic Effect of Food (`energy.tef_fraction`, ~10% of intake kcal) in TDEE. |
 | `--no-tef` | Omit Thermic Effect of Food from TDEE. |
-| `--archive-slice` | Write durable resolved energy snapshot to `trips/<slug>/energy/resolved_energy.yml`. |
+| `--archive-slice` | Write or refresh durable `trips/<slug>/energy/resolved_energy.yml` across all trip GPX dates (enabled automatically on unlocked full-trip runs; disabled by default when `trip.lock.yml` exists or when `--day` / `trip.default_days` filters a subset of days). |
 | `--no-archive-slice` | Skip writing `trips/<slug>/energy/resolved_energy.yml`. |
 
 #### `cairn energy scenario`
@@ -401,9 +401,9 @@ Validates every `descriptions/DayXX_YY_descriptions.md` (and `DayXX_summary.md` 
 | `--no-copy-review` | Do not copy description Markdown files into `output/<date>/_review/`. |
 | `--tag-overview-maps` | Embed `DayXX_summary.md` narratives into `output/<date>/_maps/DayXX_overview_map.jpg` files. |
 | `--no-tag-overview-maps` | Skip embedding `DayXX_summary.md` narratives into overview map JPEGs. |
-| `--write-title` | Write `XMP-dc:Title` / `IPTC:ObjectName` / `QuickTime:Title` headers onto tagged files. |
+| `--write-title` | Write `XMP-dc:Title` / `IPTC:ObjectName` / `EXIF:XPTitle` / `PNG:Title` / `QuickTime:Title` / `ItemList:Title` headers onto tagged files. |
 | `--no-write-title` | Skip writing title headers onto tagged files. |
-| `--write-tags` | Write `XMP-dc:Subject` / `IPTC:Keywords` hashtag lists onto tagged files. |
+| `--write-tags` | Write `XMP-dc:Subject` / `IPTC:Keywords` / `EXIF:XPKeywords` / `QuickTime:Keywords` hashtag lists onto tagged files. |
 | `--no-write-tags` | Skip writing keyword/subject tag lists onto tagged files. |
 | `--verify` | Read back XMP fields via ExifTool after writing to verify UTF-8 round-trip fidelity. |
 | `--no-verify` | Skip post-write ExifTool XMP readback verification. |
@@ -458,7 +458,7 @@ Compiles a self-contained static HTML/CSS/ES6 expedition journal under `output/_
 | `--day` | Include only specific day number(s) or `YYYY-MM-DD` date(s) (repeatable). |
 | `--all` | Include all discovered trip days (default when `--day` is omitted). |
 | `--out-dir` | Override destination journal directory (default: `output/_journal`). |
-| `--media-mode` | Asset packaging mode: `web` (transcode resized, EXIF-stripped WebP thumbnails and lightbox images for standalone web publishing) or `link-local` (generate WebP thumbnails for grid scrolling while linking lightbox items via relative paths to `../<date>/<unit>/` originals for zero-duplication NAS browsing). |
+| `--media-mode` | Asset packaging mode: `web` (transcode still photos and map cards to resized, EXIF-stripped WebP thumbnails and lightbox images while generating WebP poster thumbnails and copying `.mp4`/`.mov`/`.m4v` clips verbatim into `media/video/` with existing QuickTime/XMP container metadata intact) or `link-local` (generate WebP thumbnails for grid scrolling while linking lightbox items via relative paths to `../<date>/<unit>/` originals for zero-duplication NAS browsing). |
 | `--basemap` | Default interactive `CairnMap` tile layer key (`Esri.Hybrid`, `USGS.USTopo`, `USGS.USImagery`, `OpenTopoMap`, `Offline.Grid`). |
 | `--base-url` | Canonical `https://...` site URL prefix injected into OpenGraph social preview metadata. |
 | `--weather` | Include ambient weather & tent microclimate rollups in the journal bundle (default: enabled). |
@@ -482,7 +482,7 @@ Compiles a self-contained static HTML/CSS/ES6 expedition journal under `output/_
 **Scope:** Global (trip optional)
 **Synopsis:** `cairn clean-cache [options]`
 
-Inspects or purges local HTTP caches stored under `.cache/` (`maps.tile_cache_dir` and `photo_gpx.cache_dir`) across slippy-map basemap PNG tiles, USGS 3DEP 10 m DEM grids, USGS GNIS landmark JSON responses, and OpenRouteService v2 routed leg geometries. Running with no category flags (or `--all`) targets all four cache buckets; pass `--dry-run` to report file counts and byte totals without deleting anything.
+Inspects or purges local HTTP caches stored under `.cache/` (`maps.tile_cache_dir` and `photo_gpx.cache_dir`) across slippy-map basemap PNG tiles, USGS 3DEP 10 m DEM grids, USGS GNIS landmark JSON responses, and OpenRouteService v2 routed leg geometries. Runs against repository cache settings without auto-binding a sole trip workspace unless `--trip` is passed explicitly. Running with no category flags (or `--all`) targets all four cache buckets; pass `--dry-run` to report file counts and byte totals without deleting anything.
 
 | Flag | Description |
 | :--- | :--- |

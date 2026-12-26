@@ -34,7 +34,7 @@ from cairn_log.pipeline import (
 )
 
 TRIP_OPTIONAL_COMMANDS: frozenset[str] = frozenset({"init", "status", "ingest", "clean-cache"})
-AUTO_TRIP_DISABLED_COMMANDS: frozenset[str] = frozenset({"init", "status", "ingest"})
+AUTO_TRIP_DISABLED_COMMANDS: frozenset[str] = frozenset({"init", "status", "ingest", "clean-cache"})
 
 
 class TrackingArgumentParser(argparse.ArgumentParser):
