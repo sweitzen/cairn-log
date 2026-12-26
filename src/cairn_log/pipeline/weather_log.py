@@ -11,12 +11,10 @@ archival slice.
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
 from pathlib import Path
 
 from cairn_log.config import CairnConfig, save_resolved_config
-from cairn_log.core.day_selectors import select_date_strings
-from cairn_log.core.gpx_io import load_gpx_dir_resolved
+from cairn_log.core.gpx_io import load_filtered_gpx_tracks
 from cairn_log.core.weather import analyze_trip_weather, archive_weather_slice
 from cairn_log.renderers.charts import render_weather_chart
 from cairn_log.renderers.markdown_reports import format_weather_log_markdown
@@ -47,19 +45,10 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
 
 def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Execute ``cairn weather`` analysis and output rendering."""
-    active_cfg = cfg
-    if args.gpx_dir is not None:
-        active_cfg = replace(active_cfg, paths=replace(active_cfg.paths, gpx_dir=Path(args.gpx_dir).resolve()))
-
-    if args.day and args.all:
-        select_date_strings([], args.day, True, active_cfg)
-
-    tracks = load_gpx_dir_resolved(active_cfg.paths.gpx_dir, active_cfg)
-    if tracks:
-        keep_dates = set(
-            select_date_strings(sorted({str(t["date_local"]) for t in tracks}), args.day, bool(args.all), active_cfg)
-        )
-        tracks = [t for t in tracks if str(t["date_local"]) in keep_dates]
+    active_cfg = cfg.with_paths(
+        gpx_dir=Path(args.gpx_dir).resolve() if args.gpx_dir is not None else None,
+    )
+    tracks = load_filtered_gpx_tracks(active_cfg, day_args=args.day, run_all=bool(args.all))
 
     report = analyze_trip_weather(active_cfg, gpx_tracks=tracks)
     if report is None:

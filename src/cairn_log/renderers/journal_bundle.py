@@ -43,6 +43,13 @@ class JournalBundleResult:
     media_count: int
 
 
+def _resolve_link_local_relpath(job: dict[str, Any], out_dir: Path, cfg: CairnConfig) -> str:
+    """Compute a POSIX relative path from ``out_dir`` to the unit copy or master media source."""
+    unit_copy = cfg.paths.output_dir / job["date_str"] / job["unit_id"] / job["filename"]
+    target_local = unit_copy if unit_copy.is_file() else Path(job["src"])
+    return Path(os.path.relpath(target_local.resolve(), out_dir.resolve())).as_posix()
+
+
 def _strip_markdown_plain(md: str) -> str:
     """Strip inline Markdown emphasis and code ticks for ``<meta name="description">``."""
     cleaned = re.sub(r"[*_`#]+", "", md or "")
@@ -236,11 +243,14 @@ def write_journal_bundle(
 
     # Operate on an isolated payload copy so link-local path rewriting never mutates caller state
     payload_out = copy.deepcopy(payload)
-    media_ref_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    media_ref_by_slot: dict[tuple[str, int], dict[str, Any]] = {}
+    media_ref_by_name: dict[tuple[str, str], dict[str, Any]] = {}
     for d in payload_out["days"]:
         for u in d["units"]:
-            for m in u["media"]:
-                media_ref_by_key[(u["unit_id"], m["filename"].lower())] = m
+            for pos_idx, m in enumerate(u["media"], start=1):
+                slot_num = int(m.get("slot") or pos_idx)
+                media_ref_by_slot[(u["unit_id"], slot_num)] = m
+                media_ref_by_name.setdefault((u["unit_id"], str(m["filename"]).lower()), m)
 
     for job in media_jobs:
         j_kind = job["kind"]
@@ -257,7 +267,12 @@ def write_journal_bundle(
 
         uid = job["unit_id"]
         fn = job["filename"]
-        m_dict = media_ref_by_key.get((uid, fn.lower()))
+        job_slot = job.get("slot")
+        m_dict = (
+            media_ref_by_slot.get((uid, int(job_slot)))
+            if job_slot is not None
+            else media_ref_by_name.get((uid, fn.lower()))
+        )
 
         if j_kind == "photo":
             if want_og_name and fn.lower() == want_og_name:
@@ -273,11 +288,8 @@ def write_journal_bundle(
                 cached += 1
 
             if jr.media_mode == "link-local":
-                unit_copy = cfg.paths.output_dir / job["date_str"] / uid / fn
-                target_local = unit_copy if unit_copy.is_file() else src_p
-                rel_str = Path(os.path.relpath(target_local.resolve(), out_dir.resolve())).as_posix()
                 if m_dict is not None:
-                    m_dict["full"] = rel_str
+                    m_dict["full"] = _resolve_link_local_relpath(job, out_dir, cfg)
             else:
                 full_dest = out_dir / job["full_rel"]
                 active_media_paths.add(full_dest.resolve())
@@ -295,11 +307,8 @@ def write_journal_bundle(
                 cached += 1
 
             if jr.media_mode == "link-local":
-                unit_copy = cfg.paths.output_dir / job["date_str"] / uid / fn
-                target_local = unit_copy if unit_copy.is_file() else src_p
-                rel_str = Path(os.path.relpath(target_local.resolve(), out_dir.resolve())).as_posix()
                 if m_dict is not None:
-                    m_dict["full"] = rel_str
+                    m_dict["full"] = _resolve_link_local_relpath(job, out_dir, cfg)
             else:
                 full_dest = out_dir / job["full_rel"]
                 active_media_paths.add(full_dest.resolve())

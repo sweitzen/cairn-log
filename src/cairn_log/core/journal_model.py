@@ -15,12 +15,13 @@ from pathlib import Path
 from typing import Any
 
 from cairn_log.config import CairnConfig
-from cairn_log.core.bearings import extract_camera_bearing_deg
+from cairn_log.core.bearings import resolve_item_bearings
 from cairn_log.core.biometrics import analyze_trip_biometrics
 from cairn_log.core.descriptions import load_descriptions_map
 from cairn_log.core.energy import analyze_trip_energy
 from cairn_log.core.field_notes import load_field_notes, resolve_day_field_notes
-from cairn_log.core.gpx_io import load_optional_waypoints, slice_gpx_points_for_unit
+from cairn_log.core.gpx_alignment import load_optional_waypoints
+from cairn_log.core.gpx_io import slice_gpx_points_for_unit
 from cairn_log.core.summaries import (
     find_trip_summary_file,
     load_day_summaries_map,
@@ -33,6 +34,7 @@ from cairn_log.core.trip_plan import (
     sync_day_plan_with_output,
 )
 from cairn_log.core.weather import analyze_trip_weather
+from cairn_log.domain.geo import format_elevation_range_ft
 from cairn_log.services.tiles import export_journal_basemaps_dict
 
 
@@ -83,7 +85,6 @@ def compile_journal_trip_data(
     if not targets:
         raise ValueError("No trip days matched selection for journal build.")
 
-    seen_day_tzs: list[str] = []
     desc_by_unit = load_descriptions_map(cfg.paths.descriptions_dir)
     day_sum_by_num = load_day_summaries_map(cfg.paths.descriptions_dir)
 
@@ -124,8 +125,6 @@ def compile_journal_trip_data(
         day_id = f"Day{day_num:02d}"
         date_str = dp["date_str"]
         day_tz_lbl = cfg.trip.tz_label_for(str(date_str))
-        if day_tz_lbl not in seen_day_tzs:
-            seen_day_tzs.append(day_tz_lbl)
         gpx = dp["gpx"]
         ds_obj = day_sum_by_num.get(day_num)
 
@@ -206,12 +205,12 @@ def compile_journal_trip_data(
                     all_lats.append(lat)
                     all_lons.append(lon)
 
-                b_deg, b_src = extract_camera_bearing_deg(
-                    src_media_path,
-                    caption=caption,
-                    kind=it["kind"],
+                b_samples = resolve_item_bearings(
+                    {**it, "path": src_media_path},
+                    caption,
                     parse_captions=cfg.maps.parse_caption_directions,
                 )
+                b_first = b_samples[0] if b_samples else None
 
                 fn_path = Path(fn)
                 ext_tok = fn_path.suffix.lower().lstrip(".")
@@ -223,6 +222,7 @@ def compile_journal_trip_data(
                     poster_rel = thumb_rel
                     media_jobs.append({
                         "kind": "video",
+                        "slot": pos,
                         "src": src_media_path,
                         "date_str": date_str,
                         "unit_id": uid,
@@ -235,6 +235,7 @@ def compile_journal_trip_data(
                     poster_rel = None
                     media_jobs.append({
                         "kind": "photo",
+                        "slot": pos,
                         "src": src_media_path,
                         "date_str": date_str,
                         "unit_id": uid,
@@ -244,6 +245,7 @@ def compile_journal_trip_data(
                     })
 
                 media_payload.append({
+                    "slot": pos,
                     "index": idx_num,
                     "filename": fn,
                     "kind": it["kind"],
@@ -254,8 +256,9 @@ def compile_journal_trip_data(
                     "lon": round(lon, 6) if lon is not None else None,
                     "ele_ft": round(float(it["ele_ft"]), 0) if it.get("ele_ft") is not None else None,
                     "cum_mi": round(float(it.get("cum_mi", 0.0)), 2),
-                    "bearing_deg": round(b_deg, 1) if b_deg is not None else None,
-                    "bearing_source": b_src,
+                    "bearing_deg": round(b_first.bearing_deg, 1) if b_first is not None else None,
+                    "bearing_sweep_deg": round(b_first.sweep_deg, 1) if b_first is not None else None,
+                    "bearing_source": b_first.source if b_first is not None else None,
                     "thumb": thumb_rel,
                     "full": full_rel,
                     "poster": poster_rel,
@@ -272,12 +275,7 @@ def compile_journal_trip_data(
                 else []
             )
             ms, me = float(u["mile_start"]), float(u["mile_end"])
-            e0, e1 = u.get("ele_start"), u.get("ele_end")
-            ele_lbl = (
-                f"{e0:,.0f} → {e1:,.0f} ft"
-                if (e0 is not None and e1 is not None and abs(e1 - e0) >= 15)
-                else (f"{e0:,.0f} ft" if e0 is not None else "")
-            )
+            ele_lbl = format_elevation_range_ft(u.get("ele_start"), u.get("ele_end"))
 
             units_payload.append({
                 "unit_id": uid,
@@ -355,7 +353,7 @@ def compile_journal_trip_data(
         else [36.06, -112.14]
     )
     all_tags = [{"tag": tg, "count": cnt} for tg, cnt in tag_counter.most_common()]
-    tz_lbl = "/".join(seen_day_tzs) if seen_day_tzs else cfg.trip.tz_label
+    tz_lbl = cfg.trip.tz_label_for_dates(dates_all)
 
     payload = {
         "trip_slug": cfg.trip_slug or "trip",

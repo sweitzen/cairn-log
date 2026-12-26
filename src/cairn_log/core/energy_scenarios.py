@@ -14,17 +14,15 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
-import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from cairn_log.config import CairnConfig
-from cairn_log.core.biometrics import analyze_trip_biometrics
+from cairn_log.core.biometrics import TripBiometricsReport, analyze_trip_biometrics
 from cairn_log.core.energy import TripEnergyReport, analyze_trip_energy
-from cairn_log.core.gpx_io import load_gpx_dir_resolved
-from cairn_log.core.pack_state import coerce_fuel_bool, load_fuel_log_model, resolve_energy_snapshot_path
-from cairn_log.core.day_selectors import select_date_strings
-from cairn_log.domain.yaml_io import load_yaml_file
+from cairn_log.core.gpx_io import load_filtered_gpx_tracks
+from cairn_log.core.pack_state import FuelLogModel, coerce_fuel_bool, load_fuel_log_model, resolve_energy_snapshot_path
+from cairn_log.domain.yaml_io import coerce_yaml_finite_float, load_yaml_mapping
 
 SWEEP_PARAM_ALIASES: dict[str, str] = {
     "base_weight_lb": "base_weight_lb",
@@ -88,8 +86,8 @@ def parse_sweep_spec(spec: str) -> tuple[str, list[float]]:
     val_str = raw_vals.strip()
     values: list[float] = []
     if ":" in val_str:
-        parts = [float(p.strip()) for p in val_str.split(":")]
-        if len(parts) != 3 or not all(math.isfinite(p) for p in parts) or parts[2] <= 0.0 or parts[1] < parts[0]:
+        parts = [coerce_yaml_finite_float(p.strip(), f"sweep {key}") for p in val_str.split(":")]
+        if len(parts) != 3 or parts[2] <= 0.0 or parts[1] < parts[0]:
             raise ValueError(f"Invalid sweep range {val_str!r}; expected 'start:stop:step' with step > 0.")
         start, stop, step = parts
         if ((stop - start) / step) > 200.0 + 1e-9:
@@ -99,9 +97,7 @@ def parse_sweep_spec(spec: str) -> tuple[str, list[float]]:
             values.append(round(cur, 4))
             cur += step
     else:
-        raw_list = [float(tok.strip()) for tok in val_str.split(",") if tok.strip()]
-        if not all(math.isfinite(v) for v in raw_list):
-            raise ValueError(f"Non-finite value in sweep specification {spec!r}.")
+        raw_list = [coerce_yaml_finite_float(tok.strip(), f"sweep {key}") for tok in val_str.split(",") if tok.strip()]
         values = [round(v, 4) for v in raw_list]
 
     unique_sorted = sorted(set(values))
@@ -157,16 +153,13 @@ def _load_base_fuel_dict(
     """Load base ``fuel_log.yml`` mapping, falling back to ``resolved_energy.yml`` on standalone NAS archives."""
     target_path = fuel_log_path or cfg.paths.fuel_log
     if target_path.is_file():
-        raw_base = load_yaml_file(target_path)
-        if not isinstance(raw_base, dict):
-            raise ValueError(f"Fuel log {target_path} must be a YAML mapping.")
-        return raw_base, target_path
+        return load_yaml_mapping(target_path, label="Fuel log"), target_path
 
     if fuel_log_path is None:
         snap_path = resolve_energy_snapshot_path(cfg)
         if snap_path is not None:
-            loaded_snap = load_yaml_file(snap_path)
-            if isinstance(loaded_snap, dict) and isinstance(loaded_snap.get("fuel_log"), dict):
+            loaded_snap = load_yaml_mapping(snap_path, label="Energy snapshot")
+            if isinstance(loaded_snap.get("fuel_log"), dict):
                 return copy.deepcopy(loaded_snap["fuel_log"]), snap_path
 
     raise FileNotFoundError(f"Fuel log not found at {target_path}.")
@@ -209,32 +202,43 @@ def apply_scenario_overlay(base_fuel: dict[str, Any], overlay: dict[str, Any]) -
             else:
                 out["pack"][k] = v
     if overlay.get("pack_weight_lb") is not None:
-        out.setdefault("pack", {})["base_weight_lb"] = float(overlay["pack_weight_lb"])
+        out.setdefault("pack", {})["base_weight_lb"] = coerce_yaml_finite_float(overlay["pack_weight_lb"], "scenario.pack_weight_lb")
     if overlay.get("base_weight_lb") is not None:
-        out.setdefault("pack", {})["base_weight_lb"] = float(overlay["base_weight_lb"])
+        out.setdefault("pack", {})["base_weight_lb"] = coerce_yaml_finite_float(overlay["base_weight_lb"], "scenario.base_weight_lb")
     if overlay.get("pack_delta_lb") is not None:
-        cur_bw = float(out.get("pack", {}).get("base_weight_lb", 15.0))
-        out.setdefault("pack", {})["base_weight_lb"] = max(0.0, cur_bw + float(overlay["pack_delta_lb"]))
+        cur_bw = coerce_yaml_finite_float(out.get("pack", {}).get("base_weight_lb", 15.0), "pack.base_weight_lb")
+        delta_bw = coerce_yaml_finite_float(overlay["pack_delta_lb"], "scenario.pack_delta_lb")
+        out.setdefault("pack", {})["base_weight_lb"] = max(0.0, cur_bw + delta_bw)
     if overlay.get("food_container_lb") is not None:
-        out.setdefault("pack", {})["food_container_lb"] = float(overlay["food_container_lb"])
+        out.setdefault("pack", {})["food_container_lb"] = coerce_yaml_finite_float(
+            overlay["food_container_lb"], "scenario.food_container_lb"
+        )
     if overlay.get("water_carry_l") is not None:
-        out.setdefault("pack", {})["initial_water_l"] = float(overlay["water_carry_l"])
+        out.setdefault("pack", {})["initial_water_l"] = coerce_yaml_finite_float(overlay["water_carry_l"], "scenario.water_carry_l")
     if overlay.get("initial_water_l") is not None:
-        out.setdefault("pack", {})["initial_water_l"] = float(overlay["initial_water_l"])
+        out.setdefault("pack", {})["initial_water_l"] = coerce_yaml_finite_float(
+            overlay["initial_water_l"], "scenario.initial_water_l"
+        )
 
-    global_tf_override = float(overlay["terrain_factor"]) if overlay.get("terrain_factor") is not None else None
+    global_tf_override = (
+        coerce_yaml_finite_float(overlay["terrain_factor"], "scenario.terrain_factor")
+        if overlay.get("terrain_factor") is not None
+        else None
+    )
     if global_tf_override is not None:
         out.setdefault("pack", {})["default_terrain_factor"] = global_tf_override
 
     if overlay.get("body_weight_lb") is not None:
-        out.setdefault("athlete", {})["body_weight_lb"] = float(overlay["body_weight_lb"])
+        out.setdefault("athlete", {})["body_weight_lb"] = coerce_yaml_finite_float(
+            overlay["body_weight_lb"], "scenario.body_weight_lb"
+        )
     rules = dict(overlay["intake_rules"]) if isinstance(overlay.get("intake_rules"), dict) else {}
     if overlay.get("intake_scale") is not None:
-        rules["scale_qty"] = float(overlay["intake_scale"])
+        rules["scale_qty"] = coerce_yaml_finite_float(overlay["intake_scale"], "scenario.intake_scale")
     keep_items = {str(x).strip() for x in (rules.get("keep_items") or []) if str(x).strip()}
     drop_items = {str(x).strip() for x in (rules.get("drop_items") or []) if str(x).strip()}
     keep_off_pack = coerce_fuel_bool(rules.get("keep_off_pack"), True)
-    scale_qty = float(rules.get("scale_qty", 1.0))
+    scale_qty = coerce_yaml_finite_float(rules.get("scale_qty", 1.0), "scenario.intake_rules.scale_qty")
     has_scale = abs(scale_qty - 1.0) > 1e-6
 
     drop_ev_kinds = {str(k).strip().lower() for k in (overlay.get("drop_pack_events") or []) if str(k).strip()}
@@ -262,11 +266,11 @@ def apply_scenario_overlay(base_fuel: dict[str, Any], overlay: dict[str, Any]) -
                     continue
                 cloned = dict(ent)
                 if has_scale:
-                    cloned["qty"] = float(cloned.get("qty", 1.0)) * scale_qty
+                    cloned["qty"] = coerce_yaml_finite_float(cloned.get("qty", 1.0), "intake.qty") * scale_qty
                     if it_name:
                         for macro_k in SCALABLE_ITEM_OVERRIDE_KEYS:
                             if cloned.get(macro_k) is not None:
-                                cloned[macro_k] = float(cloned[macro_k]) * scale_qty
+                                cloned[macro_k] = coerce_yaml_finite_float(cloned[macro_k], f"intake.{macro_k}") * scale_qty
                 filtered_in.append(cloned)
             d_spec["intake"] = filtered_in
 
@@ -314,13 +318,55 @@ def apply_scenario_overlay(base_fuel: dict[str, Any], overlay: dict[str, Any]) -
     return out
 
 
-def _load_filtered_tracks(cfg: CairnConfig) -> list[dict[str, Any]]:
-    """Load resolved GPX tracks filtered by ``cfg.trip.default_days`` when configured."""
-    tracks = load_gpx_dir_resolved(cfg.paths.gpx_dir, cfg)
-    if tracks and cfg.trip.default_days:
-        keep_dates = set(select_date_strings(sorted({str(t["date_local"]) for t in tracks}), None, False, cfg))
-        tracks = [t for t in tracks if str(t["date_local"]) in keep_dates]
-    return tracks
+def _load_filtered_tracks(
+    cfg: CairnConfig,
+    day_args: Sequence[str] | None = None,
+    run_all: bool = False,
+) -> list[dict[str, Any]]:
+    """Load resolved GPX tracks filtered by ``day_args``, ``run_all``, or ``cfg.trip.default_days``."""
+    return load_filtered_gpx_tracks(cfg, day_args=day_args, run_all=run_all)
+
+
+def _prepare_baseline_evaluation(
+    cfg: CairnConfig,
+    fuel_log_path: Path | None,
+    include_tef: bool | None,
+    *,
+    day_args: Sequence[str] | None = None,
+    run_all: bool = False,
+) -> tuple[dict[str, Any], Path, list[dict[str, Any]], TripBiometricsReport | None, FuelLogModel, TripEnergyReport]:
+    """Load base fuel YAML, day-filtered GPX tracks, biometrics, and baseline ``TripEnergyReport``."""
+    raw_base, target_path = _load_base_fuel_dict(cfg, fuel_log_path)
+    tracks = _load_filtered_tracks(cfg, day_args=day_args, run_all=run_all)
+    bio = analyze_trip_biometrics(cfg, gpx_tracks=tracks)
+    base_model = load_fuel_log_model(cfg, fuel_log_override=raw_base, fuel_log_path=target_path)
+    if base_model is None:
+        raise ValueError(f"Could not build fuel model from {target_path}.")
+    base_rep = analyze_trip_energy(
+        cfg, gpx_tracks=tracks, bio_report=bio, fuel_model_override=base_model, include_tef=include_tef
+    )
+    if base_rep is None:
+        raise ValueError("No GPX tracks available to evaluate energy scenarios.")
+    return raw_base, target_path, tracks, bio, base_model, base_rep
+
+
+def _make_scenario_result(
+    key: str,
+    label: str,
+    report: TripEnergyReport,
+    baseline: TripEnergyReport,
+) -> ScenarioRunResult:
+    """Build a ``ScenarioRunResult`` computing deltas relative to ``baseline``."""
+    return ScenarioRunResult(
+        key=key,
+        label=label,
+        report=report,
+        delta_tdee_kcal=round(report.total_tdee_kcal - baseline.total_tdee_kcal, 1),
+        delta_trail_active_kcal=round(report.total_trail_active_kcal - baseline.total_trail_active_kcal, 1),
+        delta_intake_kcal=round(report.total_intake_kcal - baseline.total_intake_kcal, 1),
+        delta_net_balance_kcal=round(report.total_net_balance_kcal - baseline.total_net_balance_kcal, 1),
+        delta_pack_start_lb=round(report.pack_start_lb - baseline.pack_start_lb, 2),
+    )
 
 
 def run_scenario_comparison(
@@ -332,34 +378,14 @@ def run_scenario_comparison(
     adhoc_label: str = "What-If Scenario",
     fuel_log_path: Path | None = None,
     include_tef: bool | None = None,
+    day_args: Sequence[str] | None = None,
+    run_all: bool = False,
 ) -> list[ScenarioRunResult]:
     """Evaluate baseline plus named and/or ad-hoc counterfactual fueling scenarios."""
-    raw_base, target_path = _load_base_fuel_dict(cfg, fuel_log_path)
-
-    tracks = _load_filtered_tracks(cfg)
-    bio = analyze_trip_biometrics(cfg, gpx_tracks=tracks)
-
-    base_model = load_fuel_log_model(cfg, fuel_log_override=raw_base, fuel_log_path=target_path)
-    if base_model is None:
-        raise ValueError(f"Could not build fuel model from {target_path}.")
-    base_rep = analyze_trip_energy(
-        cfg, gpx_tracks=tracks, bio_report=bio, fuel_model_override=base_model, include_tef=include_tef
+    raw_base, target_path, tracks, bio, _, base_rep = _prepare_baseline_evaluation(
+        cfg, fuel_log_path, include_tef, day_args=day_args, run_all=run_all
     )
-    if base_rep is None:
-        raise ValueError("No GPX tracks available to evaluate energy scenarios.")
-
-    results: list[ScenarioRunResult] = [
-        ScenarioRunResult(
-            key="baseline",
-            label="Baseline (Actual)",
-            report=base_rep,
-            delta_tdee_kcal=0.0,
-            delta_trail_active_kcal=0.0,
-            delta_intake_kcal=0.0,
-            delta_net_balance_kcal=0.0,
-            delta_pack_start_lb=0.0,
-        )
-    ]
+    results: list[ScenarioRunResult] = [_make_scenario_result("baseline", "Baseline (Actual)", base_rep, base_rep)]
 
     scenarios_map = raw_base.get("scenarios") if isinstance(raw_base.get("scenarios"), dict) else {}
     names_to_run: list[str] = []
@@ -383,20 +409,8 @@ def run_scenario_comparison(
         s_rep = analyze_trip_energy(
             cfg, gpx_tracks=tracks, bio_report=bio, fuel_model_override=s_model, include_tef=include_tef
         )
-        if s_rep is None:
-            continue
-        results.append(
-            ScenarioRunResult(
-                key=s_name,
-                label=lbl,
-                report=s_rep,
-                delta_tdee_kcal=round(s_rep.total_tdee_kcal - base_rep.total_tdee_kcal, 1),
-                delta_trail_active_kcal=round(s_rep.total_trail_active_kcal - base_rep.total_trail_active_kcal, 1),
-                delta_intake_kcal=round(s_rep.total_intake_kcal - base_rep.total_intake_kcal, 1),
-                delta_net_balance_kcal=round(s_rep.total_net_balance_kcal - base_rep.total_net_balance_kcal, 1),
-                delta_pack_start_lb=round(s_rep.pack_start_lb - base_rep.pack_start_lb, 2),
-            )
-        )
+        if s_rep is not None:
+            results.append(_make_scenario_result(s_name, lbl, s_rep, base_rep))
 
     if adhoc_overlay and not names_to_run:
         mutated = apply_scenario_overlay(raw_base, adhoc_overlay)
@@ -406,27 +420,12 @@ def run_scenario_comparison(
                 cfg, gpx_tracks=tracks, bio_report=bio, fuel_model_override=s_model, include_tef=include_tef
             )
             if s_rep is not None:
-                results.append(
-                    ScenarioRunResult(
-                        key="what_if",
-                        label=adhoc_label,
-                        report=s_rep,
-                        delta_tdee_kcal=round(s_rep.total_tdee_kcal - base_rep.total_tdee_kcal, 1),
-                        delta_trail_active_kcal=round(
-                            s_rep.total_trail_active_kcal - base_rep.total_trail_active_kcal, 1
-                        ),
-                        delta_intake_kcal=round(s_rep.total_intake_kcal - base_rep.total_intake_kcal, 1),
-                        delta_net_balance_kcal=round(
-                            s_rep.total_net_balance_kcal - base_rep.total_net_balance_kcal, 1
-                        ),
-                        delta_pack_start_lb=round(s_rep.pack_start_lb - base_rep.pack_start_lb, 2),
-                    )
-                )
+                results.append(_make_scenario_result("what_if", adhoc_label, s_rep, base_rep))
 
     return results
 
 
-def _baseline_value_for_param(param_key: str, base_model: Any) -> float:
+def _baseline_value_for_param(param_key: str, base_model: FuelLogModel) -> float:
     """Return the baseline scalar corresponding to ``param_key`` on ``base_model``."""
     if param_key == "base_weight_lb":
         return float(base_model.base_weight_lb)
@@ -451,23 +450,15 @@ def run_parameter_sweep(
     *,
     fuel_log_path: Path | None = None,
     include_tef: bool | None = None,
+    day_args: Sequence[str] | None = None,
+    run_all: bool = False,
 ) -> ParameterSweepReport:
     """Evaluate a 1-D parameter sensitivity curve across ``sweep_spec``."""
     param_key, values = parse_sweep_spec(sweep_spec)
     pretty_name, unit = SWEEP_PARAM_SPECS[param_key]
-    raw_base, target_path = _load_base_fuel_dict(cfg, fuel_log_path)
-
-    tracks = _load_filtered_tracks(cfg)
-    bio = analyze_trip_biometrics(cfg, gpx_tracks=tracks)
-
-    base_model = load_fuel_log_model(cfg, fuel_log_override=raw_base, fuel_log_path=target_path)
-    if base_model is None:
-        raise ValueError("Unable to load baseline fuel model.")
-    base_rep = analyze_trip_energy(
-        cfg, gpx_tracks=tracks, bio_report=bio, fuel_model_override=base_model, include_tef=include_tef
+    raw_base, target_path, tracks, bio, base_model, base_rep = _prepare_baseline_evaluation(
+        cfg, fuel_log_path, include_tef, day_args=day_args, run_all=run_all
     )
-    if base_rep is None:
-        raise ValueError("No GPX tracks found for parameter sweep.")
 
     base_val = _baseline_value_for_param(param_key, base_model)
     points: list[SweepPointResult] = []

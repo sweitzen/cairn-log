@@ -318,10 +318,26 @@
     return [(phi2 * 180.0) / Math.PI, (lam2 * 180.0) / Math.PI];
   }
 
-  /** Construct a 44-degree camera field-of-view wedge polygon centered on `bearingDeg`. */
-  function buildWedgePolygon(lat, lng, bearingDeg, radiusMeters) {
-    let halfAngle = 22.0;
-    let steps = 6;
+  /** Build a unique per-unit media lookup token disambiguating duplicate basenames across cameras. */
+  function mediaItemToken(m) {
+    if (!m) return "";
+    if (m.slot != null) return "slot:" + m.slot;
+    if (m.index != null && m.filename) return String(m.index) + ":" + m.filename;
+    return String(m.filename || m.index || "");
+  }
+
+  /** Construct a camera field-of-view wedge (or 360-degree halo) polygon centered on `bearingDeg`. */
+  function buildWedgePolygon(lat, lng, bearingDeg, sweepDeg, radiusMeters) {
+    let effSweep = Number.isFinite(sweepDeg) && sweepDeg > 0 ? Math.min(360.0, Math.max(24.0, sweepDeg)) : 44.0;
+    if (effSweep >= 359.0) {
+      let ring = [];
+      for (let k = 0; k <= 24; k++) {
+        ring.push(destinationLatLng(lat, lng, (360.0 * k) / 24, radiusMeters));
+      }
+      return ring;
+    }
+    let halfAngle = effSweep / 2.0;
+    let steps = Math.max(6, Math.min(24, Math.ceil(effSweep / 12.0)));
     let pts = [[lat, lng]];
     for (let i = 0; i <= steps; i++) {
       let ang = bearingDeg - halfAngle + (2 * halfAngle * i) / steps;
@@ -465,11 +481,17 @@
               bounds.extend([m.lat, m.lon]);
               if (isFocusedUnit) focusBounds.extend([m.lat, m.lon]);
 
-              let key = u.unit_id + "/" + (m.filename || m.index);
+              let key = u.unit_id + "/" + mediaItemToken(m);
               if (Number.isFinite(m.bearing_deg)) {
                 let baseOp = isFocusedUnit ? 0.72 : 0.35;
                 let baseFillOp = isFocusedUnit ? 0.24 : 0.10;
-                let wedgePts = buildWedgePolygon(m.lat, m.lon, m.bearing_deg, isFocusedUnit ? 140 : 95);
+                let wedgePts = buildWedgePolygon(
+                  m.lat,
+                  m.lon,
+                  m.bearing_deg,
+                  m.bearing_sweep_deg,
+                  isFocusedUnit ? 140 : 95
+                );
                 let wedge = CairnMap.polygon(wedgePts, {
                   color: "#FACC15",
                   weight: 1.2,
@@ -1309,10 +1331,10 @@
           (m.caption ? "<div class='tile-caption-overlay'>" + escapeHtml(m.caption) + "</div>" : "");
 
         tile.addEventListener("mouseenter", function () {
-          highlightMediaOnMap(unit.unit_id, m.filename || m.index, true);
+          highlightMediaOnMap(unit.unit_id, mediaItemToken(m), true);
         });
         tile.addEventListener("mouseleave", function () {
-          highlightMediaOnMap(unit.unit_id, m.filename || m.index, false);
+          highlightMediaOnMap(unit.unit_id, mediaItemToken(m), false);
         });
         tile.addEventListener("click", function () {
           openLightboxForUnitItem(unit, m);
@@ -1457,6 +1479,7 @@
         if (m.bearing_deg != null) telBits.push("Bearing " + Math.round(m.bearing_deg) + "°");
         list.push({
           unit_id: u.unit_id,
+          slot: m.slot,
           index: m.index,
           total: (u.media || []).length,
           filename: m.filename,
@@ -1471,10 +1494,9 @@
       });
     });
 
+    let wantToken = mediaItemToken(mediaItem);
     let foundIdx = list.findIndex(function (x) {
-      if (x.unit_id !== unit.unit_id) return false;
-      if (mediaItem.filename && x.filename) return x.filename === mediaItem.filename;
-      return x.index === mediaItem.index;
+      return x.unit_id === unit.unit_id && mediaItemToken(x) === wantToken;
     });
     if (foundIdx === -1) return;
     state.lightboxItems = list;
@@ -1548,7 +1570,7 @@
         setActiveUnit(item.unit_id, false);
       }
       map.setView([item.lat, item.lon], 17.5);
-      highlightMediaOnMap(item.unit_id, item.filename || item.index, true);
+      highlightMediaOnMap(item.unit_id, mediaItemToken(item), true);
     }
   });
 

@@ -17,6 +17,8 @@ import re
 from typing import Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from cairn_log.domain.geo import extract_date_str, extract_year_month_str
+
 MINUTE_MS = 60_000
 HOUR_MS = 3_600_000
 DAY_MS = 86_400_000
@@ -26,8 +28,6 @@ TIME_WINDOW_RE = re.compile(
     r"^\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*(?:-|–|to)\s*(\d{1,2}:\d{2}(?::\d{2})?)\s*$",
     re.IGNORECASE,
 )
-YEAR_MONTH_DAY_RE = re.compile(r"(20\d{2})[-_]?(0[1-9]|1[0-2])[-_]?([0-2]\d|3[01])")
-YEAR_MONTH_RE = re.compile(r"(20\d{2})[-_](0[1-9]|1[0-2])")
 
 
 @dataclass(frozen=True)
@@ -41,21 +41,25 @@ class TravelTzWindow:
     snappable: bool = False
 
 
+def is_utc_timezone_name(tz_name: str | None) -> bool:
+    """Return ``True`` when ``tz_name`` denotes fixed UTC rather than a floating local zone."""
+    cleaned = (tz_name or "UTC").strip().upper()
+    return cleaned in ("UTC", "Z", "ETC/UTC", "UTC+00:00", "UTC-00:00", "UTC+0", "UTC-0")
+
+
 def _coerce_reference_dt(tz: tzinfo, ref_dt: datetime | str | None) -> datetime:
     """Resolve an optional ``datetime``, ISO date, or trip slug token into an aware probe ``datetime``."""
     if isinstance(ref_dt, datetime):
         return ref_dt.replace(tzinfo=tz) if ref_dt.tzinfo is None else ref_dt.astimezone(tz)
     if isinstance(ref_dt, str) and ref_dt.strip():
         text = ref_dt.strip()
-        m_ymd = YEAR_MONTH_DAY_RE.search(text)
-        if m_ymd:
-            try:
-                return datetime(int(m_ymd.group(1)), int(m_ymd.group(2)), int(m_ymd.group(3)), 12, 0, tzinfo=tz)
-            except ValueError:
-                pass
-        m_ym = YEAR_MONTH_RE.search(text)
-        if m_ym:
-            return datetime(int(m_ym.group(1)), int(m_ym.group(2)), 15, 12, 0, tzinfo=tz)
+        ymd = extract_date_str(text)
+        if ymd is not None:
+            yr, mo, dy = (int(part) for part in ymd.split("-"))
+            return datetime(yr, mo, dy, 12, 0, tzinfo=tz)
+        ym = extract_year_month_str(text)
+        if ym is not None:
+            return datetime(ym[0], ym[1], 15, 12, 0, tzinfo=tz)
     return datetime(2026, 1, 15, 12, 0, tzinfo=timezone.utc).astimezone(tz)
 
 
@@ -71,6 +75,14 @@ def format_utc_offset(tz: tzinfo, ref_dt: datetime | str | None = None) -> str:
     return f"UTC{sign}{hrs:02d}:{mins:02d}"
 
 
+def fixed_offset_tz_from_minutes(offset_min: int) -> tuple[tzinfo, str]:
+    """Construct a fixed-offset ``(tzinfo, 'UTC±HH:MM')`` pair from signed UTC offset minutes."""
+    if offset_min == 0:
+        return timezone.utc, "UTC"
+    lbl = format_utc_offset(timezone(timedelta(minutes=offset_min)))
+    return timezone(timedelta(minutes=offset_min), name=lbl), lbl
+
+
 def format_tz_label(
     tz_name: str | None,
     tz_obj: tzinfo,
@@ -81,13 +93,25 @@ def format_tz_label(
     """Return a date-aware human-readable timezone abbreviation (e.g. ``MDT`` vs. ``MST``) or UTC offset."""
     if explicit_label and explicit_label.strip():
         return explicit_label.strip()
-    if (tz_name or "UTC").strip().upper() in ("UTC", "Z", "ETC/UTC"):
+    if is_utc_timezone_name(tz_name):
         return "UTC"
     probe = _coerce_reference_dt(tz_obj, ref_dt)
     sample_name = probe.tzname()
     if sample_name and not sample_name.startswith(("UTC", "+", "-")):
         return sample_name
     return format_utc_offset(tz_obj, probe)
+
+
+def event_tz_label(dt_local: datetime, fallback_label: str) -> str:
+    """Return ``dt_local``'s specific DST abbreviation when ``fallback_label`` spans multiple zones."""
+    if "/" not in fallback_label:
+        return fallback_label
+    sample = dt_local.tzname()
+    if sample and not sample.startswith(("UTC", "+", "-")):
+        return sample
+    if dt_local.tzinfo is not None:
+        return format_utc_offset(dt_local.tzinfo, dt_local)
+    return fallback_label
 
 
 def _parse_fixed_utc_offset(text: str) -> tzinfo | None:
@@ -132,7 +156,7 @@ def localize_monotonic(naive: datetime, local_tz: tzinfo) -> datetime:
 def resolve_timezone(tz_name: str | None, fallback_offset_hours: float = 0.0) -> tzinfo:
     """Resolve an IANA timezone name or ``'UTC±HH:MM'`` token, falling back to fixed UTC offset."""
     cleaned = (tz_name or "UTC").strip()
-    if not cleaned or cleaned.upper() in ("UTC", "Z", "ETC/UTC"):
+    if not cleaned or is_utc_timezone_name(cleaned):
         return timezone.utc
 
     if UTC_OFFSET_RE.match(cleaned):
@@ -238,6 +262,61 @@ def parse_window_bound(raw: str, is_end: bool = False) -> datetime:
         ) from exc
 
 
+def _host_has_iana_tzdata() -> bool:
+    """Return ``True`` when the Python runtime can load standard IANA ``zoneinfo`` entries."""
+    try:
+        ZoneInfo("America/New_York")
+        return True
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        return False
+
+
+def make_travel_tz_window(
+    start_raw: str,
+    end_raw: str,
+    tz_name: str,
+    *,
+    fallback_offset_hours: float | None = None,
+    snappable: bool = False,
+) -> TravelTzWindow:
+    """Validate bounds and IANA/UTC timezone tokens and construct a ``TravelTzWindow``."""
+    clean_tz = tz_name.strip()
+    if not clean_tz:
+        raise ValueError("Missing timezone name in travel timezone window.")
+    if is_utc_timezone_name(clean_tz):
+        tz_obj: tzinfo = timezone.utc
+    elif UTC_OFFSET_RE.match(clean_tz):
+        fixed_tz = _parse_fixed_utc_offset(clean_tz)
+        if fixed_tz is None:
+            raise ValueError(f"Out-of-range UTC offset {clean_tz!r} in travel timezone window.")
+        tz_obj = fixed_tz
+    else:
+        try:
+            tz_obj = ZoneInfo(clean_tz)
+        except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
+            if (
+                fallback_offset_hours is not None
+                and not _host_has_iana_tzdata()
+                and math.isfinite(fallback_offset_hours)
+                and -24.0 < fallback_offset_hours < 24.0
+            ):
+                fb = float(fallback_offset_hours)
+                tz_obj = timezone.utc if fb == 0.0 else timezone(timedelta(hours=fb))
+            else:
+                raise ValueError(f"Unknown IANA timezone {clean_tz!r} in travel timezone window.") from exc
+    start_naive = parse_window_bound(start_raw, is_end=False)
+    end_naive = parse_window_bound(end_raw, is_end=True)
+    if end_naive < start_naive:
+        raise ValueError(f"Timezone window end ({end_raw!r}) precedes start ({start_raw!r}).")
+    return TravelTzWindow(
+        start_naive=start_naive,
+        end_naive=end_naive,
+        tz=tz_obj,
+        tz_name=clean_tz,
+        snappable=snappable,
+    )
+
+
 def parse_tz_window_spec(spec: str) -> TravelTzWindow:
     """Parse ``'START..END=TIMEZONE'`` CLI/config spec into a ``TravelTzWindow``."""
     if "=" not in spec or ".." not in spec:
@@ -246,33 +325,7 @@ def parse_tz_window_spec(spec: str) -> TravelTzWindow:
         )
     span_part, tz_part = spec.rsplit("=", 1)
     start_raw, end_raw = span_part.split("..", 1)
-    tz_name = tz_part.strip()
-    if not tz_name:
-        raise ValueError(f"Missing timezone name in window spec {spec!r}.")
-    # Strictly validate IANA or UTC±HH:MM without silently falling back to UTC on typos
-    if tz_name.upper() in ("UTC", "Z", "ETC/UTC"):
-        tz_obj: tzinfo = timezone.utc
-    elif UTC_OFFSET_RE.match(tz_name):
-        fixed_tz = _parse_fixed_utc_offset(tz_name)
-        if fixed_tz is None:
-            raise ValueError(f"Out-of-range UTC offset {tz_name!r} in window spec {spec!r}.")
-        tz_obj = fixed_tz
-    else:
-        try:
-            tz_obj = ZoneInfo(tz_name)
-        except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
-            raise ValueError(f"Unknown IANA timezone {tz_name!r} in window spec {spec!r}.") from exc
-    start_naive = parse_window_bound(start_raw, is_end=False)
-    end_naive = parse_window_bound(end_raw, is_end=True)
-    if end_naive < start_naive:
-        raise ValueError(f"Timezone window end precedes start in {spec!r}.")
-    return TravelTzWindow(
-        start_naive=start_naive,
-        end_naive=end_naive,
-        tz=tz_obj,
-        tz_name=tz_name,
-        snappable=False,
-    )
+    return make_travel_tz_window(start_raw, end_raw, tz_part, snappable=False)
 
 
 def tz_for_naive(

@@ -18,7 +18,7 @@ from typing import Any
 
 from cairn_log.config import CairnConfig
 from cairn_log.domain.geo import extract_date_str
-from cairn_log.domain.yaml_io import coerce_yaml_bool, load_yaml_file
+from cairn_log.domain.yaml_io import coerce_yaml_bool, load_yaml_mapping
 
 
 DEFAULT_EXCLUDE_DIRS: tuple[str, ...] = ("Edited", "RAW", "Rejects", "Trash")
@@ -123,9 +123,7 @@ def resolve_photo_sources(photos_path: Path) -> SourcePlan:
             raise FileNotFoundError(f"Photo source path is not a directory or YAML manifest: {target}")
         return SourcePlan(manifest_path=None, directories=(target.resolve(),), recursive=True, date_range=None)
 
-    raw = load_yaml_file(manifest_file)
-    if not isinstance(raw, dict):
-        raise ValueError(f"Photo manifest {manifest_file} must be a YAML mapping.")
+    raw = load_yaml_mapping(manifest_file, label="Photo manifest")
 
     raw_dirs = raw.get("directories")
     if not isinstance(raw_dirs, list) or not raw_dirs:
@@ -207,7 +205,7 @@ def scan_media_files(
     plan = resolve_photo_sources(photos_path)
     want_exts = frozenset(e.lower() for e in (extensions if extensions is not None else cfg.media.all_media_exts))
 
-    all_Specs = flatten_exclude_specs(cfg.media.exclude_files)
+    all_specs = flatten_exclude_specs(cfg.media.exclude_files)
     matched_patterns: set[str] = set()
     kept: list[DiscoveredMediaFile] = []
     excluded: list[Path] = []
@@ -251,7 +249,7 @@ def scan_media_files(
 
     unmatched: list[str] = []
     seen_unmatched: set[str] = set()
-    for _, pat in all_Specs:
+    for _, pat in all_specs:
         if pat.lower() not in matched_patterns and pat not in seen_unmatched:
             unmatched.append(pat)
             seen_unmatched.add(pat)

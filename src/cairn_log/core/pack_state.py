@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import tzinfo
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from cairn_log.config import CairnConfig
 from cairn_log.domain.constants import (
@@ -25,12 +25,13 @@ from cairn_log.domain.constants import (
     TRIP_LOCK_FILENAME,
 )
 from cairn_log.domain.geo import G_PER_LB, KG_PER_LB, LB_PER_L_WATER
+from cairn_log.domain.telemetry_models import dt_to_utc_ms
 from cairn_log.domain.time_windows import local_day_bounds_utc, parse_local_hhmm
 from cairn_log.domain.yaml_io import (
     coerce_yaml_bool,
     coerce_yaml_finite_float,
     coerce_yaml_int,
-    load_yaml_file,
+    load_yaml_mapping,
 )
 
 
@@ -207,20 +208,20 @@ def _parse_catalog_items(raw_items: dict[str, Any]) -> dict[str, FoodItemSpec]:
         if not isinstance(spec, dict):
             continue
         k_str = str(key).strip()
-        gross = float(spec.get("gross_g", spec.get("net_g", 0.0)))
-        net = float(spec.get("net_g", gross))
+        gross = coerce_yaml_finite_float(spec.get("gross_g", spec.get("net_g", 0.0)), f"catalog.{k_str}.gross_g")
+        net = coerce_yaml_finite_float(spec.get("net_g", gross), f"catalog.{k_str}.net_g")
         out[k_str] = FoodItemSpec(
             key=k_str,
             label=str(spec.get("label") or k_str),
             gross_g=gross,
             net_g=min(gross, net),
-            kcal=float(spec.get("kcal", 0.0)),
-            carbs_g=float(spec.get("carbs_g", 0.0)),
-            fat_g=float(spec.get("fat_g", 0.0)),
-            protein_g=float(spec.get("protein_g", 0.0)),
-            sodium_mg=float(spec.get("sodium_mg", 0.0)),
-            caffeine_mg=float(spec.get("caffeine_mg", 0.0)),
-            water_mix_ml=float(spec.get("water_mix_ml", 0.0)),
+            kcal=coerce_yaml_finite_float(spec.get("kcal", 0.0), f"catalog.{k_str}.kcal"),
+            carbs_g=coerce_yaml_finite_float(spec.get("carbs_g", 0.0), f"catalog.{k_str}.carbs_g"),
+            fat_g=coerce_yaml_finite_float(spec.get("fat_g", 0.0), f"catalog.{k_str}.fat_g"),
+            protein_g=coerce_yaml_finite_float(spec.get("protein_g", 0.0), f"catalog.{k_str}.protein_g"),
+            sodium_mg=coerce_yaml_finite_float(spec.get("sodium_mg", 0.0), f"catalog.{k_str}.sodium_mg"),
+            caffeine_mg=coerce_yaml_finite_float(spec.get("caffeine_mg", 0.0), f"catalog.{k_str}.caffeine_mg"),
+            water_mix_ml=coerce_yaml_finite_float(spec.get("water_mix_ml", 0.0), f"catalog.{k_str}.water_mix_ml"),
         )
     return out
 
@@ -255,24 +256,28 @@ def _build_intake_event(
     carried = coerce_fuel_bool(entry.get("carried"), phase != "pre_hike")
     t_hhmm = str(entry["time"]).strip() if entry.get("time") else None
 
+    macro_keys = ("kcal", "carbs_g", "fat_g", "protein_g", "sodium_mg", "caffeine_mg", "water_mix_ml")
     if item_k:
         if item_k not in catalog:
             raise KeyError(f"Unknown food catalog item {item_k!r} on {date_s} in {source_name}.")
         sp = catalog[item_k]
         label = str(entry.get("label") or sp.label)
-        e_gross = float(entry["gross_g"]) if entry.get("gross_g") is not None else (sp.gross_g * qty)
-        e_net = float(entry["net_g"]) if entry.get("net_g") is not None else (sp.net_g * qty)
+        raw_g, raw_n = entry.get("gross_g"), entry.get("net_g")
+        e_gross = coerce_yaml_finite_float(raw_g, f"intake.{date_s}.gross_g") if raw_g is not None else (sp.gross_g * qty)
+        e_net = coerce_yaml_finite_float(raw_n, f"intake.{date_s}.net_g") if raw_n is not None else (sp.net_g * qty)
         macros = {
-            fld_k: float(entry[fld_k]) if entry.get(fld_k) is not None else (getattr(sp, fld_k) * qty)
-            for fld_k in ("kcal", "carbs_g", "fat_g", "protein_g", "sodium_mg", "caffeine_mg", "water_mix_ml")
+            fld_k: coerce_yaml_finite_float(entry[fld_k], f"intake.{date_s}.{fld_k}")
+            if entry.get(fld_k) is not None
+            else (getattr(sp, fld_k) * qty)
+            for fld_k in macro_keys
         }
     else:
         label = str(entry.get("label") or "Custom Fuel")
-        e_gross = float(entry.get("gross_g", entry.get("net_g", 0.0))) * qty
-        e_net = float(entry.get("net_g", entry.get("gross_g", 0.0))) * qty
+        e_gross = coerce_yaml_finite_float(entry.get("gross_g", entry.get("net_g", 0.0)), f"intake.{date_s}.gross_g") * qty
+        e_net = coerce_yaml_finite_float(entry.get("net_g", entry.get("gross_g", 0.0)), f"intake.{date_s}.net_g") * qty
         macros = {
-            fld_k: float(entry.get(fld_k, 0.0)) * qty
-            for fld_k in ("kcal", "carbs_g", "fat_g", "protein_g", "sodium_mg", "caffeine_mg", "water_mix_ml")
+            fld_k: coerce_yaml_finite_float(entry.get(fld_k, 0.0), f"intake.{date_s}.{fld_k}") * qty
+            for fld_k in macro_keys
         }
 
     return IntakeEvent(
@@ -299,22 +304,14 @@ def load_fuel_log_model(
     """Load and layer shared athlete/catalog YAML (or locked NAS snapshot) with per-trip ``fuel_log.yml``."""
     target_path = fuel_log_path or cfg.paths.fuel_log
     snap_path = resolve_energy_snapshot_path(cfg)
-    snap_raw: dict[str, Any] | None = None
-    if snap_path is not None:
-        loaded_snap = load_yaml_file(snap_path)
-        if isinstance(loaded_snap, dict):
-            snap_raw = loaded_snap
-
+    snap_raw = load_yaml_mapping(snap_path, label="Energy snapshot") if snap_path is not None else None
     is_locked_archive = cfg.trip_root is not None and (cfg.trip_root / TRIP_LOCK_FILENAME).is_file()
 
     if fuel_log_override is not None:
         raw_fuel = fuel_log_override
         scope = "scenario"
     elif target_path.is_file():
-        loaded = load_yaml_file(target_path)
-        if not isinstance(loaded, dict):
-            return None
-        raw_fuel = loaded
+        raw_fuel = load_yaml_mapping(target_path, label="Fuel log")
         scope = "snapshot" if (is_locked_archive and not prefer_shared and snap_raw is not None) else "fuel_log"
     elif snap_raw is not None and isinstance(snap_raw.get("fuel_log"), dict):
         raw_fuel = snap_raw["fuel_log"]
@@ -329,9 +326,7 @@ def load_fuel_log_model(
     if prefer_snapshot and snap_raw is not None and isinstance(snap_raw.get("athlete"), dict):
         ath_dict.update(snap_raw["athlete"])
     if (not prefer_snapshot or not ath_dict) and cfg.paths.shared_athlete_profile.is_file():
-        raw_ath = load_yaml_file(cfg.paths.shared_athlete_profile)
-        if isinstance(raw_ath, dict):
-            ath_dict.update(raw_ath)
+        ath_dict.update(load_yaml_mapping(cfg.paths.shared_athlete_profile, label="Athlete profile"))
     if not ath_dict and snap_raw is not None and isinstance(snap_raw.get("athlete"), dict):
         ath_dict.update(snap_raw["athlete"])
     if isinstance(raw_fuel.get("athlete"), dict):
@@ -342,10 +337,9 @@ def load_fuel_log_model(
     if prefer_snapshot and snap_raw is not None and isinstance(snap_raw.get("food_catalog"), dict):
         catalog.update(_parse_catalog_items(snap_raw["food_catalog"]))
     if (not prefer_snapshot or not catalog) and cfg.paths.shared_food_catalog.is_file():
-        raw_cat = load_yaml_file(cfg.paths.shared_food_catalog)
-        if isinstance(raw_cat, dict):
-            items_block = raw_cat.get("items") if isinstance(raw_cat.get("items"), dict) else raw_cat
-            catalog.update(_parse_catalog_items(items_block))
+        raw_cat = load_yaml_mapping(cfg.paths.shared_food_catalog, label="Food catalog")
+        items_block = raw_cat.get("items") if isinstance(raw_cat.get("items"), dict) else raw_cat
+        catalog.update(_parse_catalog_items(items_block))
     if not catalog and snap_raw is not None and isinstance(snap_raw.get("food_catalog"), dict):
         catalog.update(_parse_catalog_items(snap_raw["food_catalog"]))
     for local_key in ("food_catalog", "items"):
@@ -355,7 +349,9 @@ def load_fuel_log_model(
             catalog.update(_parse_catalog_items(items_sub))
 
     pack_raw = raw_fuel.get("pack") if isinstance(raw_fuel.get("pack"), dict) else {}
-    def_tf = float(pack_raw.get("default_terrain_factor", cfg.energy.default_terrain_factor))
+    def_tf = coerce_yaml_finite_float(
+        pack_raw.get("default_terrain_factor", cfg.energy.default_terrain_factor), "pack.default_terrain_factor"
+    )
     init_fg = pack_raw.get("initial_food_gross_lb")
 
     days_out: dict[str, DayFuelPlan] = {}
@@ -364,7 +360,7 @@ def load_fuel_log_model(
         if not isinstance(d_spec, dict):
             continue
         date_s = str(d_key).strip()
-        day_tf = float(d_spec.get("terrain_factor", def_tf))
+        day_tf = coerce_yaml_finite_float(d_spec.get("terrain_factor", def_tf), f"days.{date_s}.terrain_factor")
         intakes = [
             _build_intake_event(date_s, entry, catalog, target_path.name)
             for entry in (d_spec.get("intake") or [])
@@ -375,14 +371,15 @@ def load_fuel_log_model(
         for w_ent in d_spec.get("water") or []:
             if not isinstance(w_ent, dict) or not w_ent.get("time"):
                 continue
+            rem_v, ref_v, add_v = w_ent.get("remaining_l"), w_ent.get("refill_to_l"), w_ent.get("add_l")
             waters.append(
                 WaterEvent(
                     date_str=date_s,
                     time_hhmm=str(w_ent["time"]).strip(),
                     location=str(w_ent.get("location") or "Water Stop"),
-                    remaining_l=float(w_ent["remaining_l"]) if w_ent.get("remaining_l") is not None else None,
-                    refill_to_l=float(w_ent["refill_to_l"]) if w_ent.get("refill_to_l") is not None else None,
-                    add_l=float(w_ent["add_l"]) if w_ent.get("add_l") is not None else None,
+                    remaining_l=coerce_yaml_finite_float(rem_v, f"water.{date_s}.remaining_l") if rem_v is not None else None,
+                    refill_to_l=coerce_yaml_finite_float(ref_v, f"water.{date_s}.refill_to_l") if ref_v is not None else None,
+                    add_l=coerce_yaml_finite_float(add_v, f"water.{date_s}.add_l") if add_v is not None else None,
                     trash_drop=coerce_fuel_bool(w_ent.get("trash_drop"), False),
                 )
             )
@@ -396,7 +393,7 @@ def load_fuel_log_model(
                     date_str=date_s,
                     time_hhmm=str(p_ent["time"]).strip(),
                     kind=str(p_ent.get("kind") or "gear_drop").strip().lower(),
-                    delta_lb=float(p_ent.get("delta_lb", 0.0)),
+                    delta_lb=coerce_yaml_finite_float(p_ent.get("delta_lb", 0.0), f"pack_events.{date_s}.delta_lb"),
                     note=str(p_ent.get("note") or ""),
                 )
             )
@@ -413,18 +410,52 @@ def load_fuel_log_model(
         source_path=target_path,
         source_scope=scope,
         athlete=athlete,
-        base_weight_lb=float(pack_raw.get("base_weight_lb", 15.0)),
-        food_container_lb=float(pack_raw.get("food_container_lb", 0.0)),
-        initial_water_l=float(pack_raw.get("initial_water_l", 2.0)),
-        max_water_capacity_l=float(pack_raw.get("max_water_capacity_l", 8.0)),
+        base_weight_lb=coerce_yaml_finite_float(pack_raw.get("base_weight_lb", 15.0), "pack.base_weight_lb"),
+        food_container_lb=coerce_yaml_finite_float(pack_raw.get("food_container_lb", 0.0), "pack.food_container_lb"),
+        initial_water_l=coerce_yaml_finite_float(pack_raw.get("initial_water_l", 2.0), "pack.initial_water_l"),
+        max_water_capacity_l=coerce_yaml_finite_float(pack_raw.get("max_water_capacity_l", 8.0), "pack.max_water_capacity_l"),
         default_terrain_factor=def_tf,
         rest_pack_off=coerce_fuel_bool(pack_raw.get("rest_pack_off"), True),
-        initial_food_gross_lb=float(init_fg) if init_fg is not None else None,
-        drink_l_per_hr_trail=float(pack_raw.get("drink_l_per_hr_trail", 0.45)),
+        initial_food_gross_lb=(
+            coerce_yaml_finite_float(init_fg, "pack.initial_food_gross_lb") if init_fg is not None else None
+        ),
+        drink_l_per_hr_trail=coerce_yaml_finite_float(
+            pack_raw.get("drink_l_per_hr_trail", 0.45), "pack.drink_l_per_hr_trail"
+        ),
         catalog=catalog,
         days=days_out,
         raw_dict=raw_fuel,
     )
+
+
+def resolve_day_intake_events_ms(
+    intake: Sequence[IntakeEvent],
+    date_str: str,
+    local_tz: tzinfo,
+    d_s_ms: int,
+    d_e_ms: int,
+    trk_s_ms: int,
+    trk_e_ms: int,
+) -> list[tuple[int, IntakeEvent]]:
+    """Assign clamped UTC-millisecond timestamps within ``[d_s_ms, d_e_ms - 1000]`` to ``intake`` events."""
+    trail_unspec = [ev for ev in intake if ev.time_hhmm is None and ev.phase not in ("pre_hike", "camp")]
+    n_trail = len(trail_unspec)
+    t_idx = 0
+    upper_ms = max(d_s_ms, d_e_ms - 1000)
+    out: list[tuple[int, IntakeEvent]] = []
+    for ev in intake:
+        if ev.time_hhmm:
+            ev_ms = dt_to_utc_ms(parse_local_hhmm(date_str, ev.time_hhmm, local_tz))
+        elif ev.phase == "pre_hike":
+            ev_ms = trk_s_ms - 1_800_000
+        elif ev.phase == "camp":
+            ev_ms = trk_e_ms + 3_600_000
+        else:
+            t_idx += 1
+            frac = t_idx / float(n_trail + 1)
+            ev_ms = int(round(trk_s_ms + frac * max(60_000, trk_e_ms - trk_s_ms)))
+        out.append((max(d_s_ms, min(upper_ms, ev_ms)), ev))
+    return out
 
 
 class PackStateTimeline:
@@ -456,6 +487,7 @@ class PackStateTimeline:
         for d_str in dates:
             trk = tracks_by_date.get(d_str)
             d_s_utc, d_e_utc = local_day_bounds_utc(d_str, self.local_tz)
+            d_s_ms, d_e_ms = dt_to_utc_ms(d_s_utc), dt_to_utc_ms(d_e_utc)
             day_s_ts = d_s_utc.timestamp()
             pts = (trk.get("points") or []) if trk else []
             trk_s_ts = float(pts[0]["ts"]) if pts else (day_s_ts + 8 * 3600.0)
@@ -466,29 +498,23 @@ class PackStateTimeline:
             if plan is None:
                 continue
 
-            carried_trail = [e for e in plan.intake if e.carried and e.time_hhmm is None and e.phase == "trail"]
-            n_ct = len(carried_trail)
-            ct_idx = 0
-
-            for ev in plan.intake:
+            placed_intake = resolve_day_intake_events_ms(
+                plan.intake,
+                d_str,
+                self.local_tz,
+                d_s_ms,
+                d_e_ms,
+                int(round(trk_s_ts * 1000.0)),
+                int(round(trk_e_ts * 1000.0)),
+            )
+            for ev_ms, ev in placed_intake:
                 if not ev.carried:
                     continue
                 gross_lb = ev.gross_g / G_PER_LB
                 net_lb = ev.net_g / G_PER_LB
                 trash_lb = max(0.0, gross_lb - net_lb)
                 total_logged_gross_lb += gross_lb
-
-                if ev.time_hhmm:
-                    ev_ts = parse_local_hhmm(d_str, ev.time_hhmm, self.local_tz).timestamp()
-                elif ev.phase == "pre_hike":
-                    ev_ts = trk_s_ts - 900.0
-                elif ev.phase == "camp":
-                    ev_ts = trk_e_ts + 3600.0
-                else:
-                    ct_idx += 1
-                    frac = ct_idx / float(n_ct + 1)
-                    ev_ts = trk_s_ts + frac * max(60.0, trk_e_ts - trk_s_ts)
-
+                ev_ts = ev_ms / 1000.0
                 events.append((ev_ts, "eat", net_lb, trash_lb))
                 if ev.water_mix_ml > 0.0:
                     water_obs.append((ev_ts, None, None, -ev.water_mix_ml / 1000.0))

@@ -23,7 +23,7 @@ import math
 from pathlib import Path
 
 from cairn_log.domain.telemetry_models import BioSampleRow, DeviceRecord, dt_to_utc_ms
-from cairn_log.domain.time_windows import TravelTzWindow
+from cairn_log.domain.time_windows import TravelTzWindow, tz_for_naive
 
 MMOL_L_TO_MG_DL = 18.0182
 
@@ -187,14 +187,6 @@ def _snap_timeline_windows(
     return snapped
 
 
-def _tz_for_naive(dt_naive: datetime, home_tz: tzinfo, windows: list[TravelTzWindow]) -> tzinfo:
-    """Return active ``tzinfo`` for ``dt_naive`` across travel windows or ``home_tz``."""
-    for win in windows:
-        if win.start_naive <= dt_naive <= win.end_naive:
-            return win.tz
-    return home_tz
-
-
 def _solve_two_track_pairs(
     pairs: list[tuple[tuple[datetime, float], tuple[datetime, float]]],
     last_early_val: float | None,
@@ -307,7 +299,7 @@ def _deinterleave_serial_historic(
         kind, first_pt, second_pt = tokens[t_idx]
         if kind == "single" or second_pt is None:
             dt_cur, val_cur, in_fold_cur = first_pt
-            tz_cur = _tz_for_naive(dt_cur, home_tz, windows)
+            tz_cur = tz_for_naive(dt_cur, home_tz, windows)
             ts_ms = dt_to_utc_ms(dt_cur.replace(tzinfo=tz_cur, fold=1 if in_fold_cur else 0))
             resolved.append((ts_ms, val_cur))
             last_early_val = val_cur
@@ -330,8 +322,8 @@ def _deinterleave_serial_historic(
         dt_end = last_p2[0] if last_p2 is not None else dt_start
 
         probe_before = dt_start - timedelta(minutes=15)
-        tz_before = _tz_for_naive(probe_before, home_tz, windows)
-        tz_during = _tz_for_naive(dt_end, home_tz, windows)
+        tz_before = tz_for_naive(probe_before, home_tz, windows)
+        tz_during = tz_for_naive(dt_end, home_tz, windows)
         off_fold0 = dt_start.replace(tzinfo=tz_before, fold=0).utcoffset() or timedelta(0)
         off_fold1 = dt_start.replace(tzinfo=tz_before, fold=1).utcoffset() or timedelta(0)
         off_during = dt_start.replace(tzinfo=tz_during, fold=0).utcoffset() or timedelta(0)
@@ -344,7 +336,7 @@ def _deinterleave_serial_historic(
                     if pt_item is None:
                         continue
                     dc, vc, fc = pt_item
-                    tz_c = _tz_for_naive(dc, home_tz, windows)
+                    tz_c = tz_for_naive(dc, home_tz, windows)
                     resolved.append((dt_to_utc_ms(dc.replace(tzinfo=tz_c, fold=1 if fc else 0)), vc))
                     last_early_val = vc
             t_idx = run_end + 1
@@ -409,7 +401,7 @@ def _resolve_point_row_ts_ms(
                 near_l = min(sp.late_pts, key=lambda p: abs((p[0] - pr.dt_naive).total_seconds()))[1]
                 tz_pick = sp.late_tz if abs(pr.value_mg_dl - near_l) < abs(pr.value_mg_dl - near_e) else sp.early_tz
                 return dt_to_utc_ms(pr.dt_naive.replace(tzinfo=tz_pick))
-    tz_cur = _tz_for_naive(pr.dt_naive, home_tz, windows)
+    tz_cur = tz_for_naive(pr.dt_naive, home_tz, windows)
     return dt_to_utc_ms(pr.dt_naive.replace(tzinfo=tz_cur, fold=1 if pr.in_seq_fold else 0))
 
 

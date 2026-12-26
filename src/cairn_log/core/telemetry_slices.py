@@ -24,8 +24,19 @@ from cairn_log.domain.telemetry_models import (
     iso_to_utc_ms,
     utc_ms_to_iso,
 )
+from cairn_log.domain.yaml_io import coerce_opt_finite_float
 
 WEATHER_SLICE_FILENAME = "weather_samples.csv"
+BIO_STEPS_SLICE_FILENAME = "biometrics_steps.csv"
+BIO_SAMPLES_SLICE_FILENAME = "biometrics_samples.csv"
+BIO_SLEEP_SLICE_FILENAME = "biometrics_sleep.csv"
+BIO_ACTIVITIES_SLICE_FILENAME = "biometrics_activities.csv"
+BIO_SLICE_FILENAMES: tuple[str, ...] = (
+    BIO_STEPS_SLICE_FILENAME,
+    BIO_SAMPLES_SLICE_FILENAME,
+    BIO_SLEEP_SLICE_FILENAME,
+    BIO_ACTIVITIES_SLICE_FILENAME,
+)
 
 
 def _csv_col(row: dict[str, Any], *candidates: str) -> str:
@@ -38,15 +49,15 @@ def _csv_col(row: dict[str, Any], *candidates: str) -> str:
 
 
 def _opt_float(row: dict[str, Any], *candidates: str) -> float | None:
-    """Parse an optional floating-point column value from ``row``."""
+    """Parse an optional finite floating-point column value from ``row``."""
     raw = _csv_col(row, *candidates)
-    return float(raw) if raw else None
+    return coerce_opt_finite_float(raw) if raw else None
 
 
 def _opt_int(row: dict[str, Any], *candidates: str) -> int | None:
-    """Parse an optional integer column value from ``row``."""
-    raw = _csv_col(row, *candidates)
-    return int(round(float(raw))) if raw else None
+    """Parse an optional finite integer column value from ``row``."""
+    fval = _opt_float(row, *candidates)
+    return int(round(fval)) if fval is not None else None
 
 
 def load_weather_slice_csv(
@@ -100,10 +111,10 @@ def load_biometrics_slices_dir(
     end_ms: int | None = None,
 ) -> tuple[list[BioStepRow], list[BioSampleRow], list[BioSleepRow], list[BioActivityRow]] | None:
     """Read tall UTC CSV slices from ``trips/<slug>/biometrics/`` filtered to ``[start_ms, end_ms]``."""
-    steps_csv = bdir / "biometrics_steps.csv"
-    samples_csv = bdir / "biometrics_samples.csv"
-    sleep_csv = bdir / "biometrics_sleep.csv"
-    acts_csv = bdir / "biometrics_activities.csv"
+    steps_csv = bdir / BIO_STEPS_SLICE_FILENAME
+    samples_csv = bdir / BIO_SAMPLES_SLICE_FILENAME
+    sleep_csv = bdir / BIO_SLEEP_SLICE_FILENAME
+    acts_csv = bdir / BIO_ACTIVITIES_SLICE_FILENAME
     if not any(p.is_file() for p in (steps_csv, samples_csv, sleep_csv, acts_csv)):
         return None
 
@@ -234,7 +245,7 @@ def write_biometrics_slices_dir(
     bdir.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
 
-    p_st = bdir / "biometrics_steps.csv"
+    p_st = bdir / BIO_STEPS_SLICE_FILENAME
     if steps:
         with p_st.open("w", encoding="utf-8", newline="") as f:
             w = csv.writer(f)
@@ -245,7 +256,7 @@ def write_biometrics_slices_dir(
     elif p_st.is_file():
         p_st.unlink()
 
-    p_sm = bdir / "biometrics_samples.csv"
+    p_sm = bdir / BIO_SAMPLES_SLICE_FILENAME
     if samples:
         with p_sm.open("w", encoding="utf-8", newline="") as f:
             w = csv.writer(f)
@@ -256,7 +267,7 @@ def write_biometrics_slices_dir(
     elif p_sm.is_file():
         p_sm.unlink()
 
-    p_sl = bdir / "biometrics_sleep.csv"
+    p_sl = bdir / BIO_SLEEP_SLICE_FILENAME
     if sleep:
         with p_sl.open("w", encoding="utf-8", newline="") as f:
             w = csv.writer(f)
@@ -267,7 +278,7 @@ def write_biometrics_slices_dir(
     elif p_sl.is_file():
         p_sl.unlink()
 
-    p_ac = bdir / "biometrics_activities.csv"
+    p_ac = bdir / BIO_ACTIVITIES_SLICE_FILENAME
     if activities:
         with p_ac.open("w", encoding="utf-8", newline="") as f:
             w = csv.writer(f)

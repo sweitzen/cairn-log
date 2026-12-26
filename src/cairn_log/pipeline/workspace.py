@@ -22,15 +22,17 @@ from cairn_log.config import (
     discover_trips_in_dir,
     load_config,
 )
+from cairn_log.config.schema import build_shared_starter_templates
 from cairn_log.core.descriptions import discover_description_files
 from cairn_log.core.gpx_io import format_gpx_provenance, load_gpx_dir_resolved
 from cairn_log.core.pack_state import resolve_energy_snapshot_path
 from cairn_log.core.photo_sources import resolve_photo_sources
 from cairn_log.core.summaries import discover_day_summary_files, find_trip_summary_file
-from cairn_log.core.telemetry_db import read_telemetry_db_stats, utc_ms_to_iso
-from cairn_log.core.telemetry_slices import WEATHER_SLICE_FILENAME
-from cairn_log.domain.constants import ISO_DATE_RE
+from cairn_log.core.telemetry_db import read_telemetry_db_stats
+from cairn_log.core.telemetry_slices import BIO_SLICE_FILENAMES, WEATHER_SLICE_FILENAME
+from cairn_log.domain.constants import DEM_CACHE_SUBDIR, GNIS_CACHE_SUBDIR, ISO_DATE_RE, TRIP_LOCK_FILENAME
 from cairn_log.domain.geo import extract_date_str
+from cairn_log.domain.telemetry_models import utc_ms_to_iso
 
 SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -66,65 +68,7 @@ def _bootstrap_shared_templates(shared_dir: Path) -> list[Path]:
     """Create starter gitignored ``shared/*.yml`` configuration files when absent."""
     shared_dir.mkdir(parents=True, exist_ok=True)
     created: list[Path] = []
-
-    templates: dict[str, str] = {
-        "user.yml": (
-            "# Workstation & personal overrides (gitignored; sits between config.yml and trip.yml)\n"
-            "trip:\n"
-            "  timezone: \"UTC\"\n"
-            "  fallback_utc_offset_hours: 0.0\n"
-            "paths:\n"
-            "  exiftool_path: null\n"
-            "weather:\n"
-            "  export_timezone: \"UTC\"\n"
-            "  fallback_utc_offset_hours: 0.0\n"
-            "biometrics:\n"
-            "  libreview:\n"
-            "    home_timezone: \"UTC\"\n"
-            "    fallback_utc_offset_hours: 0.0\n"
-        ),
-        "athlete_profile.yml": (
-            "# Personal athlete baseline for metabolic modeling (gitignored)\n"
-            "body_weight_lb: 170.0\n"
-            "height_in: 70.0\n"
-            "age: 35\n"
-            "sex: \"male\"\n"
-            "rmr_kcal_day: null\n"
-            "vo2_max: null\n"
-        ),
-        "food_catalog.yml": (
-            "# Reusable backcountry ration catalog (gitignored)\n"
-            "items:\n"
-            "  trail_meal_pouch:\n"
-            "    label: \"Freeze-Dried Trail Meal Pouch\"\n"
-            "    gross_g: 163.0\n"
-            "    net_g: 145.0\n"
-            "    kcal: 650\n"
-            "    carbs_g: 82.0\n"
-            "    fat_g: 22.0\n"
-            "    protein_g: 28.0\n"
-            "    sodium_mg: 580.0\n"
-            "    caffeine_mg: 0.0\n"
-            "    water_mix_ml: 350.0\n"
-            "  energy_bar:\n"
-            "    label: \"Oat & Nut Energy Bar\"\n"
-            "    gross_g: 71.0\n"
-            "    net_g: 68.0\n"
-            "    kcal: 260\n"
-            "    carbs_g: 42.0\n"
-            "    fat_g: 8.0\n"
-            "    protein_g: 10.0\n"
-            "    sodium_mg: 190.0\n"
-            "    caffeine_mg: 0.0\n"
-            "    water_mix_ml: 0.0\n"
-        ),
-        "timezone_windows.yml": (
-            "# Travel timezone windows for naive-local sensor exports such as LibreView CGM (gitignored)\n"
-            "timezone_windows: []\n"
-        ),
-    }
-
-    for filename, body in templates.items():
+    for filename, body in build_shared_starter_templates().items():
         dest = shared_dir / filename
         if not dest.exists():
             dest.write_text(body, encoding="utf-8")
@@ -287,7 +231,7 @@ def _print_trip_status(t_cfg: CairnConfig) -> None:
     else:
         wx_tier = "none"
 
-    bio_has_slice = any(t_cfg.paths.biometrics_dir.glob("biometrics_*.csv"))
+    bio_has_slice = any((t_cfg.paths.biometrics_dir / fname).is_file() for fname in BIO_SLICE_FILENAMES)
     if not t_cfg.biometrics.enabled:
         bio_tier = "disabled"
     elif bio_has_slice:
@@ -305,7 +249,7 @@ def _print_trip_status(t_cfg: CairnConfig) -> None:
     else:
         en_status = "present" if en_snap else "none"
 
-    lock_file = (t_cfg.trip_root / "trip.lock.yml") if t_cfg.trip_root else None
+    lock_file = (t_cfg.trip_root / TRIP_LOCK_FILENAME) if t_cfg.trip_root else None
     lock_status = "present" if (lock_file and lock_file.is_file()) else "none"
 
     desc_files = discover_description_files(t_cfg.paths.descriptions_dir)
@@ -408,8 +352,8 @@ def run_clean_cache(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Delete selected shared/local tile, DEM, GNIS, and ORS caches."""
     select_all = bool(args.all or not (args.tiles or args.dem or args.gnis or args.ors))
     tile_root = cfg.maps.tile_cache_dir
-    dem_dir = tile_root / "3dep_dem"
-    gnis_dir = tile_root / "gnis"
+    dem_dir = tile_root / DEM_CACHE_SUBDIR
+    gnis_dir = tile_root / GNIS_CACHE_SUBDIR
     ors_dir = cfg.photo_gpx.cache_dir
 
     if args.tiles or select_all:

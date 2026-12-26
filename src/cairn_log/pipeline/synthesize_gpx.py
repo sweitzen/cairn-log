@@ -18,7 +18,7 @@ from typing import Any
 from cairn_log.adapters.google_timeline import TimelineDayData, load_google_timeline
 from cairn_log.config import CairnConfig, save_resolved_config
 from cairn_log.core.day_selectors import select_date_strings
-from cairn_log.core.gpx_io import classify_gpx_source_tag, load_gpx_file
+from cairn_log.core.gpx_io import classify_gpx_source_tag, is_annotated_gpx_filename, load_gpx_file
 from cairn_log.core.photo_sources import in_date_range
 from cairn_log.core.route_synth import (
     cluster_day_anchors_to_stops,
@@ -65,9 +65,9 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
 
 def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Execute ``cairn synth`` across selected trip dates."""
-    active_cfg = cfg
-    if args.photos_dir is not None:
-        active_cfg = replace(active_cfg, paths=replace(active_cfg.paths, photos_dir=Path(args.photos_dir).resolve()))
+    active_cfg = cfg.with_paths(
+        photos_dir=Path(args.photos_dir).resolve() if args.photos_dir is not None else None,
+    )
 
     pg_updates: dict[str, Any] = {}
     if args.mode is not None:
@@ -84,8 +84,7 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
 
     recorded_dates: set[str] = set()
     for existing_gpx in sorted(out_dir.glob("*.gpx")):
-        low_n = existing_gpx.name.lower()
-        if low_n.endswith("_annotated.gpx") or low_n == "trip_annotated.gpx":
+        if is_annotated_gpx_filename(existing_gpx.name):
             continue
         tag = classify_gpx_source_tag(existing_gpx)
         if tag not in ("photo_routed", "photo_breadcrumb"):

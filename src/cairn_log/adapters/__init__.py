@@ -28,10 +28,12 @@ from cairn_log.adapters.google_timeline import (
     TimelineLoadResult,
     TimelinePoint,
     TimelineVisit,
+    extract_timeline_offset_points,
     load_google_timeline,
 )
 from cairn_log.adapters.govee import (
     GoveeParseResult,
+    infer_govee_device_id,
     is_govee_csv_file,
     is_govee_zip_file,
     parse_govee_csv_file,
@@ -53,6 +55,8 @@ __all__ = [
     "TimelineLoadResult",
     "TimelinePoint",
     "TimelineVisit",
+    "extract_timeline_offset_points",
+    "infer_govee_device_id",
     "is_garmin_fit_file",
     "is_google_fit_takeout_zip",
     "is_govee_csv_file",

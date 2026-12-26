@@ -15,14 +15,13 @@ Single shared camera-bearing resolver used by both static topographic map cards
 from __future__ import annotations
 
 from dataclasses import dataclass
-import math
 from pathlib import Path
 import re
 from typing import Any
 
 from PIL import ExifTags, Image
 
-from cairn_log.core.media_io import ensure_heif_registered
+from cairn_log.core.media_io import ensure_heif_registered, rational_to_float
 
 COMPASS_16_DEG: dict[str, float] = {
     "n": 0.0,
@@ -148,17 +147,8 @@ def extract_exif_bearing(photo_path: Path) -> BearingSample | None:
             gps_ifd = exif.get_ifd(ExifTags.IFD.GPSInfo)
             if not gps_ifd:
                 return None
-            raw_dir = gps_ifd.get(17)
-            if raw_dir is None or isinstance(raw_dir, bool):
-                return None
-            if isinstance(raw_dir, tuple) and len(raw_dir) == 2:
-                den = float(raw_dir[1])
-                if den == 0.0 or not math.isfinite(den):
-                    return None
-                deg = float(raw_dir[0]) / den
-            else:
-                deg = float(raw_dir)
-            if not math.isfinite(deg):
+            deg = rational_to_float(gps_ifd.get(17))
+            if deg is None:
                 return None
             return BearingSample(bearing_deg=deg % 360.0, sweep_deg=36.0, source="exif")
     except (OSError, ValueError, TypeError, ZeroDivisionError, OverflowError, AttributeError, Image.DecompressionBombError):
@@ -230,12 +220,11 @@ def extract_camera_bearing_deg(
     parse_captions: bool = True,
 ) -> tuple[float | None, str | None]:
     """Return ``(bearing_deg, 'exif' | 'caption')`` or ``(None, None)`` for journal media items."""
-    if kind == "photo":
-        exif_b = extract_exif_bearing(media_path)
-        if exif_b is not None:
-            return exif_b.bearing_deg, "exif"
-    if parse_captions and caption:
-        cap_b = parse_caption_bearings(caption)
-        if cap_b:
-            return cap_b[0].bearing_deg, "caption"
+    samples = resolve_item_bearings(
+        {"kind": kind, "path": media_path},
+        caption,
+        parse_captions=parse_captions,
+    )
+    if samples:
+        return samples[0].bearing_deg, samples[0].source
     return None, None

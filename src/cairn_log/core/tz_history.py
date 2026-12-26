@@ -11,7 +11,7 @@ travel from seasonal home DST transitions) and merges them with
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Sequence
 
@@ -19,21 +19,11 @@ from cairn_log.adapters.google_timeline import extract_timeline_offset_points
 from cairn_log.config import CairnConfig
 from cairn_log.domain.time_windows import (
     TravelTzWindow,
+    fixed_offset_tz_from_minutes,
+    make_travel_tz_window,
     parse_tz_window_spec,
-    parse_window_bound,
-    resolve_timezone,
 )
-from cairn_log.domain.yaml_io import coerce_yaml_finite_float, load_yaml_file
-
-
-def _offset_min_label(offset_min: int) -> tuple[tzinfo, str]:
-    """Build a fixed-offset ``(tzinfo, 'UTC±HH:MM')`` pair from signed UTC offset minutes."""
-    if offset_min == 0:
-        return timezone.utc, "UTC"
-    sign = "+" if offset_min >= 0 else "-"
-    hrs, mins = divmod(abs(offset_min), 60)
-    lbl = f"UTC{sign}{hrs:02d}:{mins:02d}"
-    return timezone(timedelta(minutes=offset_min), name=lbl), lbl
+from cairn_log.domain.yaml_io import coerce_yaml_finite_float, load_yaml_mapping
 
 
 def extract_timeline_tz_windows(
@@ -58,7 +48,7 @@ def extract_timeline_tz_windows(
         """Emit an open away-from-home offset span without overlapping adjacent naive wall clocks."""
         nonlocal active_off, active_start_utc, active_end_utc, active_prev_tz
         if active_off is not None and active_start_utc is not None and active_end_utc is not None:
-            dest_tz, dest_lbl = _offset_min_label(active_off)
+            dest_tz, dest_lbl = fixed_offset_tz_from_minutes(active_off)
             s_dest = active_start_utc.astimezone(dest_tz).replace(tzinfo=None)
             e_dest = active_end_utc.astimezone(dest_tz).replace(tzinfo=None)
             s_naive = s_dest
@@ -97,7 +87,7 @@ def extract_timeline_tz_windows(
                 _flush_active(home_tz)
             last_seen_tz = home_tz
         else:
-            seg_tz, _ = _offset_min_label(seg_off)
+            seg_tz, _ = fixed_offset_tz_from_minutes(seg_off)
             if active_off is None:
                 active_off = seg_off
                 active_start_utc = dt_u
@@ -106,7 +96,7 @@ def extract_timeline_tz_windows(
             elif active_off == seg_off:
                 active_end_utc = dt_u
             else:
-                prev_dest_tz, _ = _offset_min_label(active_off)
+                prev_dest_tz, _ = fixed_offset_tz_from_minutes(active_off)
                 active_end_utc = dt_u
                 _flush_active(seg_tz)
                 active_off = seg_off
@@ -123,12 +113,10 @@ def load_shared_timezone_windows(yaml_path: Path | None) -> list[TravelTzWindow]
     """Load manual historical ``timezone_windows:`` entries from ``shared/timezone_windows.yml``."""
     if yaml_path is None or not yaml_path.is_file():
         return []
-    raw = load_yaml_file(yaml_path)
-    if not isinstance(raw, dict):
-        return []
+    raw = load_yaml_mapping(yaml_path)
     items = raw.get("timezone_windows") if "timezone_windows" in raw else (raw.get("windows") or [])
     if not isinstance(items, list):
-        return []
+        raise ValueError(f"'timezone_windows' in {yaml_path} must be a list.")
 
     windows: list[TravelTzWindow] = []
     for entry in items:
@@ -141,16 +129,19 @@ def load_shared_timezone_windows(yaml_path: Path | None) -> list[TravelTzWindow]
             fb_off = (
                 coerce_yaml_finite_float(entry["fallback_offset_hours"], "timezone_windows.fallback_offset_hours")
                 if entry.get("fallback_offset_hours") is not None
-                else 0.0
+                else None
             )
-            if s_raw and e_raw and tz_raw:
-                tz_obj = resolve_timezone(tz_raw, fb_off)
+            if s_raw or e_raw or tz_raw:
+                if not (s_raw and e_raw and tz_raw):
+                    raise ValueError(
+                        f"Incomplete timezone_windows entry in {yaml_path}; expected 'start', 'end', and 'timezone'."
+                    )
                 windows.append(
-                    TravelTzWindow(
-                        start_naive=parse_window_bound(s_raw, is_end=False),
-                        end_naive=parse_window_bound(e_raw, is_end=True),
-                        tz=tz_obj,
-                        tz_name=tz_raw,
+                    make_travel_tz_window(
+                        s_raw,
+                        e_raw,
+                        tz_raw,
+                        fallback_offset_hours=fb_off,
                         snappable=False,
                     )
                 )

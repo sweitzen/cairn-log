@@ -27,7 +27,13 @@ from cairn_log.core.gpx_io import load_gpx_dir_resolved
 from cairn_log.core.telemetry_db import TelemetryDB
 from cairn_log.core.telemetry_slices import WEATHER_SLICE_FILENAME, load_weather_slice_csv, write_weather_slice_rows
 from cairn_log.domain.telemetry_models import WeatherRow, dt_to_utc_ms, utc_ms_to_dt
-from cairn_log.domain.time_windows import HOUR_MS, iter_utc_hour_bins, local_day_bounds_utc, parse_local_hhmm
+from cairn_log.domain.time_windows import (
+    HOUR_MS,
+    event_tz_label,
+    iter_utc_hour_bins,
+    local_day_bounds_utc,
+    parse_local_hhmm,
+)
 
 
 @dataclass(frozen=True)
@@ -521,7 +527,7 @@ def analyze_trip_weather(
         return None
 
     return TripWeatherReport(
-        trip_slug=cfg.trip_slug, tz_label=cfg.trip.tz_label_for(dates[0]),
+        trip_slug=cfg.trip_slug, tz_label=cfg.trip.tz_label_for_dates(dates),
         sources=sources, is_dual_sensor=is_dual, primary_id=primary_id, secondary_id=secondary_id,
         calibration=cal, days=day_summaries, nights=nights,
         hourly_rows=hourly_rows, ambient_by_minute_ms=ambient_by_min,
@@ -547,9 +553,10 @@ def slice_unit_weather_metrics(report: TripWeatherReport | None, date_str: str, 
         if night.date_morning == date_str and night.post_dawn_low_f is not None and night.post_dawn_low_local is not None:
             pd_ms = dt_to_utc_ms(night.post_dawn_low_local)
             if (s_ms - HOUR_MS) <= pd_ms <= (e_ms + HOUR_MS):
+                pd_tz = event_tz_label(night.post_dawn_low_local, report.tz_label)
                 post_dawn_note = (
                     f"Post-dawn shaded camp chill {night.post_dawn_low_f:.1f}°F at "
-                    f"{night.post_dawn_low_local:%H:%M} {report.tz_label}"
+                    f"{night.post_dawn_low_local:%H:%M} {pd_tz}"
                 )
                 break
 

@@ -25,6 +25,7 @@ G_PER_LB = 453.59237
 LB_PER_L_WATER = 1.0 / KG_PER_LB
 
 DATE_TOKEN_RE = re.compile(r"(20\d{2})[-_]?([01]\d)[-_]?([0-3]\d)")
+YEAR_MONTH_TOKEN_RE = re.compile(r"(20\d{2})[-_](0[1-9]|1[0-2])")
 
 
 def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -86,6 +87,37 @@ def extract_date_str(name: str) -> str | None:
     return None
 
 
+def extract_year_month_str(name: str) -> tuple[int, int] | None:
+    """Extract a valid ``(year, month)`` pair from a date or ``YYYY-MM`` / ``YYYY_MM`` slug token."""
+    found_ymd = extract_date_str(name)
+    if found_ymd is not None:
+        parts = found_ymd.split("-")
+        return int(parts[0]), int(parts[1])
+    match = YEAR_MONTH_TOKEN_RE.search(name)
+    if match:
+        return int(match.group(1)), int(match.group(2))
+    return None
+
+
+def format_elevation_range_ft(
+    ele_start_ft: float | None,
+    ele_end_ft: float | None,
+    *,
+    min_delta_ft: float = 15.0,
+) -> str:
+    """Format an elevation span in feet, showing ``'start → end ft'`` when ``|end - start| >= min_delta_ft``."""
+    if ele_start_ft is not None and ele_end_ft is not None:
+        if abs(ele_end_ft - ele_start_ft) >= min_delta_ft:
+            return f"{ele_start_ft:,.0f} → {ele_end_ft:,.0f} ft"
+        return f"{ele_start_ft:,.0f} ft"
+    if ele_start_ft is not None:
+        return f"{ele_start_ft:,.0f} ft"
+    if ele_end_ft is not None:
+        return f"{ele_end_ft:,.0f} ft"
+    return ""
+
+
+
 def lonlat_to_mercator(lon: float, lat: float) -> tuple[float, float]:
     """Project WGS84 ``(lon, lat)`` degrees to EPSG:3857 Web Mercator meters ``(x, y)``."""
     clamped_lat = max(-MAX_MERCATOR_LAT, min(MAX_MERCATOR_LAT, lat))
@@ -99,6 +131,34 @@ def mercator_to_lonlat(x: float, y: float) -> tuple[float, float]:
     lon = math.degrees(x / MERCATOR_R_M)
     lat = math.degrees(2.0 * math.atan(math.exp(y / MERCATOR_R_M)) - math.pi / 2.0)
     return lon, lat
+
+
+def mercator_to_px(
+    mx: float,
+    my: float,
+    bounds: tuple[float, float, float, float],
+    width_px: int,
+    height_px: int,
+) -> tuple[float, float]:
+    """Project EPSG:3857 meters ``(mx, my)`` onto viewport pixel coordinates ``(px, py)``."""
+    xmin, xmax, ymin, ymax = bounds
+    span_x = max(1e-6, xmax - xmin)
+    span_y = max(1e-6, ymax - ymin)
+    return (mx - xmin) / span_x * width_px, (ymax - my) / span_y * height_px
+
+
+def px_to_mercator(
+    px: float,
+    py: float,
+    bounds: tuple[float, float, float, float],
+    width_px: int,
+    height_px: int,
+) -> tuple[float, float]:
+    """Unproject viewport pixel coordinates ``(px, py)`` back to EPSG:3857 meters ``(mx, my)``."""
+    xmin, xmax, ymin, ymax = bounds
+    span_x = max(1e-6, xmax - xmin)
+    span_y = max(1e-6, ymax - ymin)
+    return xmin + (px / max(1, width_px)) * span_x, ymax - (py / max(1, height_px)) * span_y
 
 
 def compute_framed_mercator_bounds(

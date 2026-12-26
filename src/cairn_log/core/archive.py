@@ -20,6 +20,13 @@ from cairn_log.config import CairnConfig, save_trip_lock
 from cairn_log.core.biometrics import analyze_trip_biometrics, archive_biometrics_slice
 from cairn_log.core.energy import analyze_trip_energy, save_resolved_energy_snapshot
 from cairn_log.core.gpx_io import load_gpx_dir_resolved
+from cairn_log.core.telemetry_slices import (
+    BIO_ACTIVITIES_SLICE_FILENAME,
+    BIO_SAMPLES_SLICE_FILENAME,
+    BIO_SLEEP_SLICE_FILENAME,
+    BIO_STEPS_SLICE_FILENAME,
+    WEATHER_SLICE_FILENAME,
+)
 from cairn_log.core.weather import archive_weather_slice
 from cairn_log.domain.constants import RESOLVED_ENERGY_FILENAME, TRIP_LOCK_FILENAME
 
@@ -54,8 +61,8 @@ def archive_trip_workspace(
 
     if include_weather and cfg.weather.enabled and tracks:
         if dry_run:
-            if cfg.paths.shared_telemetry_db.is_file() or (cfg.paths.weather_dir / "weather_samples.csv").is_file():
-                out.weather_slice = cfg.paths.weather_dir / "weather_samples.csv"
+            if cfg.paths.shared_telemetry_db.is_file() or (cfg.paths.weather_dir / WEATHER_SLICE_FILENAME).is_file():
+                out.weather_slice = cfg.paths.weather_dir / WEATHER_SLICE_FILENAME
         else:
             out.weather_slice = archive_weather_slice(cfg, tracks=tracks)
 
@@ -67,13 +74,13 @@ def archive_trip_workspace(
     if include_biometrics and bio_rep is not None:
         if dry_run:
             if bio_rep.resolved_steps:
-                out.biometrics_slices.append(cfg.paths.biometrics_dir / "biometrics_steps.csv")
+                out.biometrics_slices.append(cfg.paths.biometrics_dir / BIO_STEPS_SLICE_FILENAME)
             if bio_rep.resolved_samples:
-                out.biometrics_slices.append(cfg.paths.biometrics_dir / "biometrics_samples.csv")
+                out.biometrics_slices.append(cfg.paths.biometrics_dir / BIO_SAMPLES_SLICE_FILENAME)
             if bio_rep.resolved_sleep:
-                out.biometrics_slices.append(cfg.paths.biometrics_dir / "biometrics_sleep.csv")
+                out.biometrics_slices.append(cfg.paths.biometrics_dir / BIO_SLEEP_SLICE_FILENAME)
             if bio_rep.activities:
-                out.biometrics_slices.append(cfg.paths.biometrics_dir / "biometrics_activities.csv")
+                out.biometrics_slices.append(cfg.paths.biometrics_dir / BIO_ACTIVITIES_SLICE_FILENAME)
         else:
             out.biometrics_slices = archive_biometrics_slice(cfg, report=bio_rep)
 

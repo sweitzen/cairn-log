@@ -25,7 +25,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "build_exiftool_record": ("cairn_log.services.exiftool", "build_exiftool_record"),
     "classify_leg_profile": ("cairn_log.services.ors_routing", "classify_leg_profile"),
     "coords_in_us_3dep_bounds": ("cairn_log.domain.geo", "coords_in_us_3dep_bounds"),
-    "enrich_track_elevations": ("cairn_log.services.ors_routing", "enrich_track_elevations"),
+    "enrich_track_elevations": ("cairn_log.services.elevation", "enrich_track_elevations"),
     "export_journal_basemaps_dict": ("cairn_log.services.tiles", "export_journal_basemaps_dict"),
     "fetch_basemap_image": ("cairn_log.services.tiles", "fetch_basemap_image"),
     "fetch_cached_dem_grid": ("cairn_log.services.dem", "fetch_cached_dem_grid"),

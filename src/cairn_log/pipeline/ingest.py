@@ -10,7 +10,6 @@ and LibreView CGM ``.csv`` files into ``shared/telemetry.sqlite``.
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
 from pathlib import Path
 
 from cairn_log.config import CairnConfig
@@ -68,10 +67,9 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
 
 def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Execute ``cairn ingest`` against ``shared/telemetry.sqlite``."""
-    active_cfg = cfg
-    if args.timeline is not None:
-        t_path = Path(args.timeline).resolve()
-        active_cfg = replace(cfg, paths=replace(cfg.paths, timeline_json=t_path))
+    active_cfg = cfg.with_paths(
+        timeline_json=Path(args.timeline).resolve() if args.timeline is not None else None,
+    )
 
     if args.delete_weather_device:
         dev_id = str(args.delete_weather_device).strip().lower()

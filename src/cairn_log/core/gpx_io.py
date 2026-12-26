@@ -16,16 +16,15 @@ from __future__ import annotations
 
 import bisect
 from collections import defaultdict
-import csv
 from datetime import datetime, timezone
 import math
 from pathlib import Path
-import statistics
 import re
-from typing import Any
+from typing import Any, Sequence
 
 from cairn_log.config import CairnConfig
-from cairn_log.domain.geo import FT_PER_M, extract_date_str, haversine_ft, haversine_m, m_to_ft, m_to_mi
+from cairn_log.core.day_selectors import select_date_strings
+from cairn_log.domain.geo import FT_PER_M, extract_date_str, haversine_m, m_to_ft, m_to_mi
 
 ACRONYM_TOKENS: frozenset[str] = frozenset({
     "TH", "NP", "NM", "SP", "NF", "BLM", "NWR", "NHS", "NRA", "US", "AZ", "UT", "CO", "CA",
@@ -97,6 +96,12 @@ def classify_gpx_source_tag(path: Path, gpx_obj: Any = None) -> str:
             return "photo_breadcrumb"
         return "photo_routed"
     return "custom"
+
+
+def is_annotated_gpx_filename(filename: str) -> bool:
+    """Return ``True`` when ``filename`` is a derived ``*_annotated.gpx`` or ``trip_annotated.gpx`` export."""
+    low = filename.strip().lower()
+    return low.endswith("_annotated.gpx") or low == "trip_annotated.gpx"
 
 
 def is_breadcrumb_gpx(gpx_dict: dict[str, Any]) -> bool:
@@ -381,7 +386,7 @@ def load_gpx_dir_resolved(gpx_dir: Path, cfg: CairnConfig) -> list[dict[str, Any
 
     by_date: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for gf in sorted(gpx_dir.glob("*.gpx")):
-        if gf.name.lower().endswith("_annotated.gpx") or gf.name.lower() == "trip_annotated.gpx":
+        if is_annotated_gpx_filename(gf.name):
             continue
         try:
             parsed = load_gpx_file(gf, cfg)
@@ -559,111 +564,47 @@ def slice_gpx_points_for_unit(gpx_dict: dict[str, Any], unit: dict[str, Any]) ->
     return sliced
 
 
-def load_optional_waypoints(waypoints_csv: Path | None) -> list[dict[str, Any]]:
-    """Load named landmarks from an optional ``waypoints.csv`` file (``name,lat,lon[,ele_ft]``)."""
-    if waypoints_csv is None or not waypoints_csv.is_file():
-        return []
-    out: list[dict[str, Any]] = []
-    try:
-        with waypoints_csv.open("r", encoding="utf-8-sig", newline="") as handle:
-            reader = csv.DictReader(handle)
-            for row in reader:
-                norm = {str(k).strip().lower(): str(v).strip() for k, v in row.items() if k is not None and v is not None}
-                name = norm.get("name") or norm.get("title") or norm.get("label") or ""
-                lat_s = norm.get("lat") or norm.get("latitude") or ""
-                lon_s = norm.get("lon") or norm.get("lng") or norm.get("longitude") or ""
-                if not (name and lat_s and lon_s):
-                    continue
-                try:
-                    lat_v, lon_v = float(lat_s), float(lon_s)
-                    ele_s = norm.get("ele_ft") or norm.get("elevation_ft") or ""
-                    ele_ft = float(ele_s) if ele_s else None
-                except ValueError:
-                    continue
-                if not (math.isfinite(lat_v) and math.isfinite(lon_v) and -90.0 <= lat_v <= 90.0 and -180.0 <= lon_v <= 180.0):
-                    continue
-                if ele_ft is not None and not math.isfinite(ele_ft):
-                    continue
-                out.append({"name": name, "lat": lat_v, "lon": lon_v, "ele_ft": ele_ft, "source": waypoints_csv.name})
-    except OSError:
-        return []
-    return out
 
-
-def estimate_best_clock_offset_sec(
-    geotagged_items: list[dict[str, Any]],
-    gpx: dict[str, Any],
-) -> tuple[int, float]:
-    """Grid-search camera clock offsets in ``[-600, +600]`` seconds minimizing median spatial error."""
-    if not geotagged_items:
-        return 0, 0.0
-
-    def _median_err_ft(offset_s: int) -> float:
-        """Compute median photo-to-GPX spatial error (ft) at ``offset_s`` seconds."""
-        return statistics.median(
-            haversine_ft(float(it["exif_lat"]), float(it["exif_lon"]), pos["gpx_lat"], pos["gpx_lon"])
-            for it in geotagged_items
-            for pos in (interpolate_gpx(gpx, float(it["ts"]) + offset_s),)
-        )
-
-    best_offset = 0
-    best_med = _median_err_ft(0)
-    for cand in range(-600, 601, 15):
-        if cand == 0:
-            continue
-        med = _median_err_ft(cand)
-        if med + 1e-6 < best_med or (abs(med - best_med) <= 1e-6 and abs(cand) < abs(best_offset)):
-            best_med = med
-            best_offset = cand
-    return best_offset, best_med
-
-
-def evaluate_photo_gpx_alignment(
-    target_dates: list[str],
-    gpx_by_date: dict[str, dict[str, Any]],
-    items_by_date: dict[str, list[dict[str, Any]]],
+def load_filtered_gpx_tracks(
+    cfg: CairnConfig,
     *,
-    outlier_ft: float,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Compute per-day photo-to-GPX spatial error summaries, clock-skew hints, and outlier records."""
-    day_rows: list[dict[str, Any]] = []
-    outliers: list[dict[str, Any]] = []
+    day_args: Sequence[str] | None = None,
+    run_all: bool = False,
+    require_tracks: bool = False,
+) -> list[dict[str, Any]]:
+    """Load resolved daily GPX tracks from ``cfg.paths.gpx_dir`` filtered by ``--day`` / ``--all`` / ``default_days``."""
+    if day_args and run_all:
+        select_date_strings([], day_args, True, cfg)
+    tracks = load_gpx_dir_resolved(cfg.paths.gpx_dir, cfg)
+    if not tracks:
+        if require_tracks:
+            raise FileNotFoundError(f"No GPX files found in {cfg.paths.gpx_dir}")
+        return []
+    keep_dates = set(
+        select_date_strings(sorted({str(t["date_local"]) for t in tracks}), day_args, run_all, cfg)
+    )
+    return [t for t in tracks if str(t["date_local"]) in keep_dates]
 
-    for d_str in target_dates:
-        gpx = gpx_by_date.get(d_str)
-        day_items = items_by_date.get(d_str, [])
-        geo_items = [it for it in day_items if it.get("exif_lat") is not None and it.get("exif_lon") is not None]
-        if gpx is None:
-            day_rows.append({
-                "date_str": d_str, "gpx_filename": None,
-                "media_count": len(day_items), "geotagged_count": len(geo_items),
-                "median_err_ft": None, "max_err_ft": None, "outlier_count": None,
-                "best_offset_sec": 0, "best_median_ft": 0.0,
-            })
-            continue
 
-        errs: list[float] = []
-        day_outliers = 0
-        for it in geo_items:
-            interp = interpolate_gpx(gpx, float(it["ts"]))
-            err = haversine_ft(float(it["exif_lat"]), float(it["exif_lon"]), interp["gpx_lat"], interp["gpx_lon"])
-            errs.append(err)
-            if err > outlier_ft:
-                day_outliers += 1
-                outliers.append({
-                    "date_str": d_str, "filename": str(it["filename"]),
-                    "time_local": it["time_local"], "error_ft": err,
-                    "phase": str(interp["phase"]), "nearest_gap_sec": float(interp["nearest_gap_sec"]),
-                })
+_ALIGNMENT_EXPORTS: frozenset[str] = frozenset({
+    "estimate_best_clock_offset_sec",
+    "evaluate_photo_gpx_alignment",
+    "load_optional_waypoints",
+})
 
-        best_off, best_med = estimate_best_clock_offset_sec(geo_items, gpx)
-        day_rows.append({
-            "date_str": d_str, "gpx_filename": str(gpx["filename"]),
-            "media_count": len(day_items), "geotagged_count": len(geo_items),
-            "median_err_ft": statistics.median(errs) if errs else None,
-            "max_err_ft": max(errs) if errs else None,
-            "outlier_count": day_outliers,
-            "best_offset_sec": best_off, "best_median_ft": best_med,
-        })
 
-    return day_rows, outliers
+def __getattr__(name: str) -> Any:
+    """Lazily delegate waypoint and alignment helpers to ``cairn_log.core.gpx_alignment``."""
+    if name in _ALIGNMENT_EXPORTS:
+        from cairn_log.core import gpx_alignment
+
+        return getattr(gpx_alignment, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+__all__ = [
+    "classify_gpx_source_tag", "ensure_kinematic_points", "estimate_best_clock_offset_sec",
+    "evaluate_photo_gpx_alignment", "format_gpx_provenance", "interpolate_gpx",
+    "is_annotated_gpx_filename", "is_breadcrumb_gpx", "load_filtered_gpx_tracks",
+    "load_gpx_dir_resolved", "load_gpx_file", "load_optional_waypoints",
+    "pretty_route_title", "slice_gpx_points_for_unit",
+]

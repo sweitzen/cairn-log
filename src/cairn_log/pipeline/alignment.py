@@ -10,12 +10,12 @@ and ``renderers.markdown_reports``.
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
 from pathlib import Path
 
 from cairn_log.config import CairnConfig, save_resolved_config
 from cairn_log.core.day_selectors import select_date_strings
-from cairn_log.core.gpx_io import evaluate_photo_gpx_alignment, load_gpx_dir_resolved
+from cairn_log.core.gpx_alignment import evaluate_photo_gpx_alignment
+from cairn_log.core.gpx_io import load_gpx_dir_resolved
 from cairn_log.core.photo_sources import find_filename_collisions
 from cairn_log.core.trip_plan import scan_localized_media
 from cairn_log.renderers.markdown_reports import format_alignment_report_markdown
@@ -33,11 +33,10 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
 
 def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Execute ``cairn check`` photo-to-GPX alignment diagnostics."""
-    active_cfg = cfg
-    if args.photos_dir is not None:
-        active_cfg = replace(active_cfg, paths=replace(active_cfg.paths, photos_dir=Path(args.photos_dir).resolve()))
-    if args.gpx_dir is not None:
-        active_cfg = replace(active_cfg, paths=replace(active_cfg.paths, gpx_dir=Path(args.gpx_dir).resolve()))
+    active_cfg = cfg.with_paths(
+        photos_dir=Path(args.photos_dir).resolve() if args.photos_dir is not None else None,
+        gpx_dir=Path(args.gpx_dir).resolve() if args.gpx_dir is not None else None,
+    )
 
     outlier_ft = float(args.outlier_ft) if args.outlier_ft is not None else active_cfg.telemetry.outlier_threshold_ft
     tracks = load_gpx_dir_resolved(active_cfg.paths.gpx_dir, active_cfg)

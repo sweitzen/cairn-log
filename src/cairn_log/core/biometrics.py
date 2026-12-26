@@ -472,7 +472,7 @@ def analyze_trip_biometrics(
 
     return TripBiometricsReport(
         trip_slug=cfg.trip_slug,
-        tz_label=cfg.trip.tz_label_for(dates[0]),
+        tz_label=cfg.trip.tz_label_for_dates(dates),
         store=BiometricsStoreInfo(scope=scope, sources=tuple(sources_seen), metrics=metrics_seen),
         total_trip_steps=sum(d.total_steps for d in day_summaries),
         total_trail_steps=sum(d.trail_steps for d in day_summaries),

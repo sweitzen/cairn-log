@@ -20,7 +20,9 @@ from cairn_log.domain.geo import (
     angular_diff_deg,
     boxes_overlap,
     lonlat_to_mercator,
+    mercator_to_px,
     point_to_box_dist_px,
+    px_to_mercator,
     segments_intersect,
 )
 
@@ -88,15 +90,10 @@ def cluster_pins_screen_space(
     cluster_px: int,
 ) -> list[PinCluster]:
     """Group colocated media items whose rendered centers fall within ``cluster_px`` pixels."""
-    xmin, xmax, ymin, ymax = bounds
-    span_x = max(1e-6, xmax - xmin)
-    span_y = max(1e-6, ymax - ymin)
-
     clusters: list[PinCluster] = []
     for it in plottable_items:
         mx, my = lonlat_to_mercator(it["pin_lon"], it["pin_lat"])
-        px = (mx - xmin) / span_x * map_w_px
-        py = (ymax - my) / span_y * map_h_px
+        px, py = mercator_to_px(mx, my, bounds, map_w_px, map_h_px)
 
         target: PinCluster | None = None
         if cluster_px > 0 and clusters:
@@ -196,10 +193,6 @@ def place_unit_pin_badges(
     track_pts_px: list[tuple[float, float]],
 ) -> list[tuple[float, float, bool, bool]]:
     """Compute displaced, collision-free badge placements ``(badge_mx, badge_my, displaced, on_endpoint)``."""
-    xmin, xmax, ymin, ymax = bounds
-    span_x = max(1e-6, xmax - xmin)
-    span_y = max(1e-6, ymax - ymin)
-
     endpoint_boxes: list[tuple[float, float, float, float]] = []
     if start_px is not None:
         endpoint_boxes.append((start_px[0] - 13.0, start_px[1] - 13.0, start_px[0] + 13.0, start_px[1] + 13.0))
@@ -287,8 +280,7 @@ def place_unit_pin_badges(
                         best_px = (cx, cy)
 
         displaced = math.hypot(best_px[0] - cl.px, best_px[1] - cl.py) > 2.0
-        bx = xmin + (best_px[0] / panel_w_px) * span_x
-        by = ymax - (best_px[1] / panel_h_px) * span_y
+        bx, by = px_to_mercator(best_px[0], best_px[1], bounds, panel_w_px, panel_h_px)
         placed_badge_boxes.append((best_px[0] - hw, best_px[1] - hh, best_px[0] + hw, best_px[1] + hh))
         if displaced:
             placed_leaders.append(((cl.px, cl.py), best_px))

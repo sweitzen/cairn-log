@@ -97,9 +97,9 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
 
 def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Execute ``cairn maps`` map card rendering and optional annotated GPX export."""
-    active_cfg = cfg
-    if args.out_dir is not None:
-        active_cfg = replace(active_cfg, paths=replace(active_cfg.paths, output_dir=Path(args.out_dir).resolve()))
+    active_cfg = cfg.with_paths(
+        output_dir=Path(args.out_dir).resolve() if args.out_dir is not None else None,
+    )
 
     mp_updates: dict[str, Any] = {}
     if args.basemap is not None:

@@ -47,7 +47,7 @@ FILENAME_DT_RE = re.compile(
 QT_EPOCH_OFFSET_SEC = 2_082_844_800  # Seconds between 1904-01-01 and 1970-01-01
 
 
-def _rational_to_float(val: Any) -> float | None:
+def rational_to_float(val: Any) -> float | None:
     """Convert a Pillow EXIF IFDRational, ``(num, den)`` tuple, or number to a finite ``float``."""
     if val is None or isinstance(val, bool):
         return None
@@ -68,9 +68,9 @@ def _dms_to_deg(dms: Any, ref: str | None, *, max_abs: float = 180.0) -> float |
     """Convert an EXIF ``(deg, min, sec)`` tuple and hemisphere reference to bounded decimal degrees."""
     if not isinstance(dms, (tuple, list)) or len(dms) < 3:
         return None
-    deg = _rational_to_float(dms[0])
-    mins = _rational_to_float(dms[1])
-    secs = _rational_to_float(dms[2])
+    deg = rational_to_float(dms[0])
+    mins = rational_to_float(dms[1])
+    secs = rational_to_float(dms[2])
     if deg is None or mins is None or secs is None:
         return None
     if deg < 0.0 or mins < 0.0 or secs < 0.0 or mins >= 60.0 or secs >= 60.0001:
@@ -255,12 +255,12 @@ def extract_media_item(
                             and not (abs(lat_v) < 1e-6 and abs(lon_v) < 1e-6)
                         ):
                             exif_lat, exif_lon = lat_v, lon_v
-                        alt_m = _rational_to_float(gps_ifd.get(6))
+                        alt_m = rational_to_float(gps_ifd.get(6))
                         if alt_m is not None:
                             if gps_ifd.get(5) in (1, b"\x01"):
                                 alt_m = -abs(alt_m)
                             exif_ele_ft = m_to_ft(alt_m)
-                        dir_deg = _rational_to_float(gps_ifd.get(17))
+                        dir_deg = rational_to_float(gps_ifd.get(17))
                         if dir_deg is not None:
                             exif_bearing_deg = dir_deg % 360.0
         except (OSError, ValueError, TypeError, ZeroDivisionError, OverflowError, AttributeError, struct.error, Image.DecompressionBombError):

@@ -21,7 +21,7 @@ import urllib.request
 
 from PIL import Image
 
-from cairn_log.domain.constants import USER_AGENT
+from cairn_log.domain.constants import DEM_CACHE_SUBDIR, USER_AGENT
 from cairn_log.domain.geo import (
     FT_PER_M,
     coords_in_us_3dep_bounds,
@@ -79,7 +79,7 @@ def fetch_cached_dem_grid(
 
     cache_key = f"3dep_v1|{xmin:.1f},{ymin:.1f},{xmax:.1f},{ymax:.1f}|{req_w}x{req_h}"
     digest = hashlib.sha1(cache_key.encode("utf-8")).hexdigest()[:20]
-    tif_path = cache_dir / "3dep_dem" / f"{digest}.tif"
+    tif_path = cache_dir / DEM_CACHE_SUBDIR / f"{digest}.tif"
 
     raw_bytes: bytes | None = None
     if tif_path.is_file():

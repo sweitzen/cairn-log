@@ -11,14 +11,13 @@ Energy tabs) and uploading to Google Sheets only when ``--upload`` or
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
 from pathlib import Path
 
 from cairn_log.config import CairnConfig, save_resolved_config
 from cairn_log.core.biometrics import analyze_trip_biometrics
 from cairn_log.core.energy import analyze_trip_energy
-from cairn_log.core.gpx_io import load_gpx_dir_resolved, load_optional_waypoints
-from cairn_log.core.day_selectors import select_date_strings
+from cairn_log.core.gpx_alignment import load_optional_waypoints
+from cairn_log.core.gpx_io import load_filtered_gpx_tracks
 from cairn_log.core.weather import analyze_trip_weather
 from cairn_log.renderers.excel_workbook import build_trip_excel_workbook
 from cairn_log.services.google_drive import upload_workbook_to_google_sheet
@@ -71,23 +70,17 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
 
 def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Execute ``cairn excel`` local workbook build and optional Google Drive upload."""
-    active_cfg = cfg
-    if args.gpx_dir is not None:
-        active_cfg = replace(active_cfg, paths=replace(active_cfg.paths, gpx_dir=Path(args.gpx_dir).resolve()))
+    active_cfg = cfg.with_paths(
+        gpx_dir=Path(args.gpx_dir).resolve() if args.gpx_dir is not None else None,
+    )
 
     default_xlsx = active_cfg.paths.output_dir / active_cfg.excel_upload.output_filename
     out_xlsx = Path(args.out).resolve() if args.out else default_xlsx
 
     if not args.upload_only:
-        if args.day and args.all:
-            select_date_strings([], args.day, True, active_cfg)
-        tracks = load_gpx_dir_resolved(active_cfg.paths.gpx_dir, active_cfg)
-        if not tracks:
-            raise FileNotFoundError(f"No GPX files found in {active_cfg.paths.gpx_dir}")
-        keep_dates = set(
-            select_date_strings(sorted({str(t["date_local"]) for t in tracks}), args.day, bool(args.all), active_cfg)
+        tracks = load_filtered_gpx_tracks(
+            active_cfg, day_args=args.day, run_all=bool(args.all), require_tracks=True
         )
-        tracks = [t for t in tracks if str(t["date_local"]) in keep_dates]
 
         wp_path = Path(args.waypoints).resolve() if args.waypoints else active_cfg.paths.waypoints_csv
         waypoints = (

@@ -13,7 +13,7 @@ import math
 from typing import Any
 
 from cairn_log.config import CairnConfig
-from cairn_log.domain.geo import boxes_overlap, point_to_box_dist_px
+from cairn_log.domain.geo import boxes_overlap, mercator_to_px, point_to_box_dist_px, px_to_mercator
 from cairn_log.renderers.map_decorations import build_hud_avoid_boxes_px
 
 
@@ -149,9 +149,6 @@ def draw_dynamic_contour_labels(
     if not mp.contour_labels or mp.contour_max_labels <= 0 or not contour_polylines:
         return
 
-    xmin, xmax, ymin, ymax = bounds
-    span_x = max(1e-6, xmax - xmin)
-    span_y = max(1e-6, ymax - ymin)
     max_lbls = min(mp.contour_max_labels, 8 if is_overview else mp.contour_max_labels)
     fg_color = "#E0F2FE" if mp.contour_color.lower() == "original" else mp.contour_color
 
@@ -174,10 +171,7 @@ def draw_dynamic_contour_labels(
         if seen_levels_count.get(level_ft, 0) >= 2:
             continue
 
-        px_pts = [
-            ((mx - xmin) / span_x * panel_w_px, (ymax - my) / span_y * panel_h_px)
-            for mx, my in merc_pts
-        ]
+        px_pts = [mercator_to_px(mx, my, bounds, panel_w_px, panel_h_px) for mx, my in merc_pts]
         mid_i = len(px_pts) // 2
         candidates_i = [mid_i, len(px_pts) // 3, (2 * len(px_pts)) // 3]
 
@@ -205,8 +199,7 @@ def draw_dynamic_contour_labels(
             elif ang_deg < -90.0:
                 ang_deg += 180.0
 
-            mx_c = xmin + (cx / panel_w_px) * span_x
-            my_c = ymax - (cy / panel_h_px) * span_y
+            mx_c, my_c = px_to_mercator(cx, cy, bounds, panel_w_px, panel_h_px)
             ax.text(
                 mx_c,
                 my_c,

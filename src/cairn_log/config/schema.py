@@ -9,10 +9,10 @@ serialization are derived directly via ``dataclasses.fields`` introspection.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import datetime, tzinfo
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from cairn_log.domain.constants import (
     DEFAULT_IMAGE_EXTS,
@@ -44,6 +44,15 @@ class TripConfig:
         """Return a DST-aware timezone abbreviation or UTC offset at ``ref_dt`` (or ``reference_date``)."""
         probe = ref_dt if ref_dt is not None else self.reference_date
         return format_tz_label(self.timezone, self.tz, explicit_label=self.timezone_label, ref_dt=probe)
+
+    def tz_label_for_dates(self, dates: Sequence[str]) -> str:
+        """Return ``'/'``-joined distinct DST-aware timezone labels across ``dates`` (e.g. ``'MDT/MST'``)."""
+        seen: list[str] = []
+        for d_str in dates:
+            lbl = self.tz_label_for(str(d_str))
+            if lbl and lbl not in seen:
+                seen.append(lbl)
+        return "/".join(seen) if seen else self.tz_label
 
     @property
     def tz_label(self) -> str:
@@ -440,6 +449,13 @@ class CairnConfig:
     trip_slug: str | None = field(default=None, metadata={"internal": True})
     trip_config_path: Path | None = field(default=None, metadata={"internal": True})
 
+    def with_paths(self, **path_overrides: Any) -> CairnConfig:
+        """Return a copy of ``self`` with non-``None`` ``PathsConfig`` fields overridden."""
+        active = {k: v for k, v in path_overrides.items() if v is not None}
+        if not active:
+            return self
+        return replace(self, paths=replace(self.paths, **active))
+
 
 def serialize_dataclass_to_dict(
     obj: Any,
@@ -482,3 +498,84 @@ def _serialize_value(val: Any, *, portable_only: bool, trip_root: Path | None) -
 
 
 DEFAULT_CONFIG: dict[str, Any] = serialize_dataclass_to_dict(CairnConfig())
+
+
+def build_shared_starter_templates() -> dict[str, str]:
+    """Return canonical starter YAML templates for ``shared/*.yml`` aligned with ``examples/*.example.yml``."""
+    return {
+        "user.yml": (
+            "# Workstation & personal overrides (gitignored; sits between config.yml and trip.yml)\n"
+            "trip:\n"
+            '  timezone: "UTC"\n'
+            "  fallback_utc_offset_hours: 0.0\n\n"
+            "paths:\n"
+            "  exiftool_path: null\n"
+            '  credentials_path: "credentials/credentials.json"\n'
+            '  token_path: "credentials/token.json"\n'
+            '  ors_api_key_path: "credentials/ors_api_key.txt"\n\n'
+            "weather:\n"
+            '  export_timezone: "UTC"\n'
+            "  fallback_utc_offset_hours: 0.0\n\n"
+            "biometrics:\n"
+            "  source_priority:\n"
+            '    - "garmin_watch"\n'
+            '    - "health_connect"\n'
+            '    - "fitbit"\n'
+            '    - "ifit"\n'
+            '    - "omron_connect"\n'
+            '    - "libreview_cgm"\n'
+            "  libreview:\n"
+            '    home_timezone: "UTC"\n'
+            "    fallback_utc_offset_hours: 0.0\n"
+        ),
+        "athlete_profile.yml": (
+            "# Personal athlete baseline for metabolic modeling (gitignored)\n"
+            "body_weight_lb: 170.0\n"
+            "height_in: 70.0\n"
+            "age: 35\n"
+            'sex: "male"\n'
+            "rmr_kcal_day: null\n"
+            "vo2_max: null\n"
+        ),
+        "food_catalog.yml": (
+            "# Reusable backcountry ration catalog (gitignored)\n"
+            "items:\n"
+            "  trail_meal_pouch:\n"
+            '    label: "Freeze-Dried Trail Meal Pouch"\n'
+            "    gross_g: 163.0\n"
+            "    net_g: 145.0\n"
+            "    kcal: 650\n"
+            "    carbs_g: 82.0\n"
+            "    fat_g: 22.0\n"
+            "    protein_g: 28.0\n"
+            "    sodium_mg: 580.0\n"
+            "    caffeine_mg: 0.0\n"
+            "    water_mix_ml: 350.0\n\n"
+            "  energy_bar:\n"
+            '    label: "Oat & Nut Energy Bar"\n'
+            "    gross_g: 71.0\n"
+            "    net_g: 68.0\n"
+            "    kcal: 260\n"
+            "    carbs_g: 42.0\n"
+            "    fat_g: 8.0\n"
+            "    protein_g: 10.0\n"
+            "    sodium_mg: 190.0\n"
+            "    caffeine_mg: 0.0\n"
+            "    water_mix_ml: 0.0\n\n"
+            "  electrolyte_mix:\n"
+            '    label: "Electrolyte Carb Drink Mix"\n'
+            "    gross_g: 34.0\n"
+            "    net_g: 32.0\n"
+            "    kcal: 120\n"
+            "    carbs_g: 30.0\n"
+            "    fat_g: 0.0\n"
+            "    protein_g: 0.0\n"
+            "    sodium_mg: 380.0\n"
+            "    caffeine_mg: 35.0\n"
+            "    water_mix_ml: 500.0\n"
+        ),
+        "timezone_windows.yml": (
+            "# Travel timezone windows for naive-local sensor exports such as LibreView CGM (gitignored)\n"
+            "timezone_windows: []\n"
+        ),
+    }

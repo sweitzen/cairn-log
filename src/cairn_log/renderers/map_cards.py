@@ -20,7 +20,9 @@ from cairn_log.config import CairnConfig
 from cairn_log.core.gpx_io import is_breadcrumb_gpx, slice_gpx_points_for_unit
 from cairn_log.domain.geo import (
     compute_framed_mercator_bounds,
+    format_elevation_range_ft,
     lonlat_to_mercator,
+    mercator_to_px,
 )
 from cairn_log.renderers.map_clustering import (
     cluster_pins_screen_space,
@@ -304,15 +306,14 @@ def render_day_overview_map(
         ax_map.scatter([tx[-1]], [ty[-1]], s=90, facecolor=END_PIN_HEX, edgecolor="#FFFFFF", linewidth=1.8, zorder=19)
 
         ov_avoid = [
-            (
-                (ax0 - xmin) / span_x * ctx.panel_w_px - 18.0,
-                (ymax - ay0) / span_y * ctx.panel_h_px - 18.0,
-                (ax0 - xmin) / span_x * ctx.panel_w_px + 18.0,
-                (ymax - ay0) / span_y * ctx.panel_h_px + 18.0,
-            )
+            (apx - 18.0, apy - 18.0, apx + 18.0, apy + 18.0)
             for ax0, ay0 in label_anchors
+            for apx, apy in (mercator_to_px(ax0, ay0, ctx.bounds, ctx.panel_w_px, ctx.panel_h_px),)
         ]
-        ov_trk_px = [((mx0 - xmin) / span_x * ctx.panel_w_px, (ymax - my0) / span_y * ctx.panel_h_px) for mx0, my0 in zip(tx, ty)]
+        ov_trk_px = [
+            mercator_to_px(mx0, my0, ctx.bounds, ctx.panel_w_px, ctx.panel_h_px)
+            for mx0, my0 in zip(tx, ty)
+        ]
         _finalize_map_axes_and_overlays(
             ctx,
             waypoints,
@@ -401,7 +402,7 @@ def render_unit_map(
     )
     try:
         xmin, xmax, ymin, ymax = ctx.bounds
-        span_x, span_y = xmax - xmin, ymax - ymin
+        span_x = xmax - xmin
         ax_map = ctx.ax_map
         is_breadcrumb = is_breadcrumb_gpx(gpx)
 
@@ -411,7 +412,7 @@ def render_unit_map(
             ax_map.plot(tx, ty, color="#0F172A", linewidth=4.4, alpha=0.68, solid_capstyle="round", zorder=3)
             ax_map.plot(tx, ty, color=mp.track_context_color, linewidth=1.9, alpha=0.78, linestyle="--", zorder=4)
             context_pts_px = [
-                ((mx0 - xmin) / span_x * ctx.panel_w_px, (ymax - my0) / span_y * ctx.panel_h_px)
+                mercator_to_px(mx0, my0, ctx.bounds, ctx.panel_w_px, ctx.panel_h_px)
                 for mx0, my0 in zip(tx, ty)
                 if xmin <= mx0 <= xmax and ymin <= my0 <= ymax
             ]
@@ -427,9 +428,12 @@ def render_unit_map(
             ax_map.plot(ux, uy, color=mp.track_highlight_color, linewidth=3.8, alpha=0.98, linestyle=ls_u, zorder=7)
             ax_map.scatter([ux[0]], [uy[0]], s=96, facecolor=START_PIN_HEX, edgecolor="#FFFFFF", linewidth=1.8, zorder=19)
             ax_map.scatter([ux[-1]], [uy[-1]], s=96, facecolor=END_PIN_HEX, edgecolor="#FFFFFF", linewidth=1.8, zorder=19)
-            start_px = ((ux[0] - xmin) / span_x * ctx.panel_w_px, (ymax - uy[0]) / span_y * ctx.panel_h_px)
-            end_px = ((ux[-1] - xmin) / span_x * ctx.panel_w_px, (ymax - uy[-1]) / span_y * ctx.panel_h_px)
-            track_pts_px = [((mx0 - xmin) / span_x * ctx.panel_w_px, (ymax - my0) / span_y * ctx.panel_h_px) for mx0, my0 in zip(ux, uy)]
+            start_px = mercator_to_px(ux[0], uy[0], ctx.bounds, ctx.panel_w_px, ctx.panel_h_px)
+            end_px = mercator_to_px(ux[-1], uy[-1], ctx.bounds, ctx.panel_w_px, ctx.panel_h_px)
+            track_pts_px = [
+                mercator_to_px(mx0, my0, ctx.bounds, ctx.panel_w_px, ctx.panel_h_px)
+                for mx0, my0 in zip(ux, uy)
+            ]
         elif unit["is_stationary"] and not unit["is_offsite"]:
             lat, lon, _ = unit["start_coords"]
             if lat is not None and lon is not None:
@@ -479,7 +483,7 @@ def render_unit_map(
             unit_avoid.append((end_px[0] - 15.0, end_px[1] - 15.0, end_px[0] + 15.0, end_px[1] + 15.0))
         for cl, (bx, by, _, _) in zip(clusters, placements):
             unit_avoid.append((cl.px - 12.0, cl.py - 12.0, cl.px + 12.0, cl.py + 12.0))
-            bpx, bpy = (bx - xmin) / span_x * ctx.panel_w_px, (ymax - by) / span_y * ctx.panel_h_px
+            bpx, bpy = mercator_to_px(bx, by, ctx.bounds, ctx.panel_w_px, ctx.panel_h_px)
             hw_i, hh_i = estimate_badge_half_size_px(cl.label, len(cl.indices) == 1 and len(cl.label) <= 2)
             unit_avoid.append((bpx - hw_i - 4.0, bpy - hh_i - 4.0, bpx + hw_i + 4.0, bpy + hh_i + 4.0))
 
@@ -501,9 +505,12 @@ def render_unit_map(
         mile_str = f"Off-site (~{unit['max_offsite_mi']:.1f} mi from track)" if unit["is_offsite"] else (
             f"{unit['mile_start']:.2f}–{unit['mile_end']:.2f} mi" if unit["mile_span"] >= 0.01 else f"{unit['mile_start']:.2f} mi ({unit['phase_str']})"
         )
-        ele_str = ""
-        if unit.get("ele_start") is not None and unit.get("ele_end") is not None:
-            ele_str = f"  |  {unit['ele_start']:,.0f} → {unit['ele_end']:,.0f} ft" if abs(unit["ele_end"] - unit["ele_start"]) >= 15 else f"  |  {unit['ele_start']:,.0f} ft"
+        ele_rng = (
+            format_elevation_range_ft(unit.get("ele_start"), unit.get("ele_end"))
+            if (unit.get("ele_start") is not None and unit.get("ele_end") is not None)
+            else ""
+        )
+        ele_str = f"  |  {ele_rng}" if ele_rng else ""
 
         ctx.fig.text(0.04, 0.968, title_txt, color=TEXT_PRIMARY_HEX, fontsize=14.0, fontweight="bold", ha="left", va="top")
         ctx.fig.text(0.04, 0.924, f"{day_plan['date_str']}  |  {unit['time_start']:%H:%M}–{unit['time_end']:%H:%M} {tz_lbl} ({unit['duration_str']})  |  {unit['kept_count']} items  |  Mile {mile_str}{ele_str}", color=TEXT_MUTED_HEX, fontsize=9.2, ha="left", va="top")

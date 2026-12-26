@@ -74,9 +74,16 @@ JOURNAL_BASEMAP_ALIASES: dict[str, str] = {
     "offline": "Offline.Grid",
 }
 
-# Story-unit and day identifier patterns (e.g., "Day01_02", "Day01", "2026-11-22")
+# Canonical OpenRouteService & Timeline routing profile tokens
+ORS_PROFILE_HIKE = "foot-hiking"
+ORS_PROFILE_DRIVE = "driving-car"
+TIMELINE_PROFILE_FLY = "flying"
+ROUTE_PROFILE_BREADCRUMB = "breadcrumb"
+
+# Story-unit, overview-map, and day identifier patterns (e.g., "Day01_02", "Day01", "2026-11-22")
 UNIT_FOLDER_RE = re.compile(r"^Day(\d+)_(\d+)$", re.IGNORECASE)
 DAY_ID_RE = re.compile(r"^Day(\d+)$", re.IGNORECASE)
+OVERVIEW_MAP_RE = re.compile(r"^Day(\d+)_overview_map\.jpg$", re.IGNORECASE)
 ISO_DATE_RE = re.compile(r"^20\d{2}-\d{2}-\d{2}$")
 ISO_DATE_DIR_RE = re.compile(r"^(20\d{2}-\d{2}-\d{2})$")
 
@@ -96,6 +103,8 @@ TRIP_LOCK_FILENAME = "trip.lock.yml"
 RESOLVED_CONFIG_FILENAME = "_resolved_config.yml"
 RESOLVED_ENERGY_FILENAME = "resolved_energy.yml"
 RESOLVED_ENERGY_RELPATH = "energy/resolved_energy.yml"
+DEM_CACHE_SUBDIR = "3dep_dem"
+GNIS_CACHE_SUBDIR = "gnis"
 
 
 def normalize_static_basemap(name: str) -> str:

@@ -22,7 +22,7 @@ from typing import Sequence
 import zipfile
 
 from cairn_log.domain.telemetry_models import DeviceRecord, WeatherRow, dt_to_utc_ms
-from cairn_log.domain.time_windows import TravelTzWindow
+from cairn_log.domain.time_windows import TravelTzWindow, tz_for_naive
 
 SENSOR_STEM_RE = re.compile(r"thermo[_-]?hygro[_-]?([a-z0-9]+)", re.IGNORECASE)
 RawGoveeTuple = tuple[datetime, bool, float, float]
@@ -109,18 +109,6 @@ def _parse_govee_timestamp(raw_ts: str) -> tuple[datetime, bool] | None:
         return None
 
 
-def _tz_for_naive(
-    dt_naive: datetime,
-    default_tz: tzinfo,
-    windows: Sequence[TravelTzWindow],
-) -> tzinfo:
-    """Return the active ``tzinfo`` for ``dt_naive`` across travel windows or ``default_tz``."""
-    for win in windows:
-        if win.start_naive <= dt_naive <= win.end_naive:
-            return win.tz
-    return default_tz
-
-
 def _read_raw_csv_tuples(text_stream: io.TextIOBase) -> tuple[list[RawGoveeTuple], int]:
     """Read validated ``(dt_obj, is_aware, temp_f, rh_pct)`` tuples normalized to oldest-first order."""
     reader = csv.reader(text_stream)
@@ -192,7 +180,7 @@ def _localize_govee_tuples(
         if is_aware:
             ts_ms = dt_to_utc_ms(dt_obj)
         else:
-            tz_use = _tz_for_naive(dt_obj, export_tz, windows)
+            tz_use = tz_for_naive(dt_obj, export_tz, windows)
             off0 = dt_obj.replace(tzinfo=tz_use, fold=0).utcoffset() or timedelta(0)
             off1 = dt_obj.replace(tzinfo=tz_use, fold=1).utcoffset() or timedelta(0)
             is_ambig = off1 < off0

@@ -20,14 +20,29 @@ from cairn_log.adapters.google_timeline import TimelineDayData
 from cairn_log.config import CairnConfig
 from cairn_log.domain.geo import haversine_ft, haversine_m, m_to_mi
 from cairn_log.domain.telemetry_models import BioActivityRecordRow, TimelineActivity, utc_ms_to_dt
+from cairn_log.services.elevation import (
+    TrackPointRec,
+    enrich_track_elevations as svc_enrich_track_elevations,
+)
 from cairn_log.services.ors_routing import (
     PhotoStop,
     RoutedLeg,
-    TrackPointRec,
-    enrich_track_elevations as ors_enrich_track_elevations,
     resolve_ors_api_key,
     route_stops_ors,
 )
+
+
+def clamp_monotonic_utc(
+    dt_utc: datetime,
+    prev_utc: datetime | None,
+    *,
+    step_ms: int = 10,
+) -> datetime:
+    """Ensure ``dt_utc`` strictly advances past ``prev_utc`` by at least ``step_ms`` milliseconds."""
+    norm = dt_utc.astimezone(timezone.utc) if dt_utc.tzinfo is not None else dt_utc.replace(tzinfo=timezone.utc)
+    if prev_utc is not None and norm <= prev_utc:
+        return prev_utc + timedelta(milliseconds=step_ms)
+    return norm
 
 
 def resolve_ors_key_for_config(cli_key: str | None, cfg: CairnConfig) -> str | None:
@@ -156,7 +171,7 @@ def enrich_track_elevations(
     offline: bool = False,
 ) -> str:
     """Enrich ``pts`` elevations across USGS 3DEP, ORS Elevation, and EXIF linear fill."""
-    return ors_enrich_track_elevations(
+    return svc_enrich_track_elevations(
         pts,
         api_key=api_key,
         offline=offline,
@@ -289,7 +304,7 @@ def write_synthesized_gpx(
         )
     gpx.tracks.append(trk)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(gpx.to_xml(), encoding="utf-8")
+    out_path.write_text(gpx.to_xml(version="1.1"), encoding="utf-8")
     return out_path
 
 
@@ -336,9 +351,7 @@ def export_garmin_track_to_gpx(
     for grp in ordered_groups:
         seg = gpxpy.gpx.GPXTrackSegment()
         for rec in grp:
-            dt_u = utc_ms_to_dt(rec.ts_ms)
-            if prev_dt is not None and dt_u <= prev_dt:
-                dt_u = prev_dt + timedelta(milliseconds=10)
+            dt_u = clamp_monotonic_utc(utc_ms_to_dt(rec.ts_ms), prev_dt)
             prev_dt = dt_u
             seg.points.append(
                 gpxpy.gpx.GPXTrackPoint(
@@ -358,6 +371,7 @@ __all__ = [
     "PhotoStop",
     "RoutedLeg",
     "TrackPointRec",
+    "clamp_monotonic_utc",
     "cluster_day_anchors_to_stops",
     "enrich_track_elevations",
     "export_garmin_track_to_gpx",

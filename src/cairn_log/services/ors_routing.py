@@ -1,12 +1,11 @@
 """
-cairn-log :: OpenRouteService v2 Routing & 3-Tier Elevation Client
-==================================================================
+cairn-log :: OpenRouteService v2 Routing & Leg Profile Client (`ors_routing.py`)
+================================================================================
 
 Handles rate-limited HTTPS routing against HeiGIT OpenRouteService v2
-(``foot-hiking`` and ``driving-car``) with SHA-1 disk leg caching, detour
-guards, automatic hike-to-drive retry, and 3-tier trackpoint elevation
-enrichment (USGS 3DEP 10 m DEM -> ORS Elevation Service -> EXIF linear fill)
-without depending on ``cairn_log.config``.
+(``foot-hiking`` and ``driving-car``) with SHA-1 disk leg caching, Timeline
+activity profile classification, detour guards, and automatic hike-to-drive
+retry without depending on ``cairn_log.config`` or ``Pillow``.
 """
 
 from __future__ import annotations
@@ -23,18 +22,17 @@ from typing import Any
 import urllib.error
 import urllib.request
 
-from cairn_log.domain.constants import USER_AGENT
-from cairn_log.domain.geo import (
-    compute_framed_mercator_bounds,
-    coords_in_us_3dep_bounds,
-    haversine_m,
-    m_to_mi,
+from cairn_log.domain.constants import (
+    ORS_PROFILE_DRIVE,
+    ORS_PROFILE_HIKE,
+    ROUTE_PROFILE_BREADCRUMB,
+    TIMELINE_PROFILE_FLY,
+    USER_AGENT,
 )
+from cairn_log.domain.geo import haversine_m, m_to_mi
 from cairn_log.domain.telemetry_models import TimelineActivity
-from cairn_log.services.dem import bilinear_sample_dem_m, fetch_cached_dem_grid
 
 ORS_DIRECTIONS_BASE = "https://api.heigit.org/openrouteservice/v2/directions"
-ORS_ELEVATION_LINE_URL = "https://api.heigit.org/openelevationservice/v0/line"
 ORS_MAX_BATCH_WAYPOINTS = 45
 ORS_MIN_REQUEST_INTERVAL_SEC = 1.6
 
@@ -164,25 +162,25 @@ def classify_leg_profile(
     implied_mph = straight_mi / (dt_sec / 3600.0)
 
     if profile == "hike":
-        return "foot-hiking", straight_mi, implied_mph
+        return ORS_PROFILE_HIKE, straight_mi, implied_mph
     if profile == "drive":
-        return "driving-car", straight_mi, implied_mph
+        return ORS_PROFILE_DRIVE, straight_mi, implied_mph
 
     if use_timeline_profiles and timeline_activities:
         tl_hint = infer_leg_profile_from_timeline(stop_a.t_depart_utc, stop_b.t_arrive_utc, timeline_activities)
-        if tl_hint == "flying" and straight_mi >= 10.0:
-            return "breadcrumb", straight_mi, implied_mph
-        if tl_hint == "driving-car" and straight_mi >= 0.15:
-            return "driving-car", straight_mi, implied_mph
-        if tl_hint == "foot-hiking" and implied_mph < 12.0 and straight_mi < 15.0:
-            return "foot-hiking", straight_mi, implied_mph
+        if tl_hint == TIMELINE_PROFILE_FLY and straight_mi >= 10.0:
+            return ROUTE_PROFILE_BREADCRUMB, straight_mi, implied_mph
+        if tl_hint == ORS_PROFILE_DRIVE and straight_mi >= 0.15:
+            return ORS_PROFILE_DRIVE, straight_mi, implied_mph
+        if tl_hint == ORS_PROFILE_HIKE and implied_mph < 12.0 and straight_mi < 15.0:
+            return ORS_PROFILE_HIKE, straight_mi, implied_mph
 
     if implied_mph >= drive_speed_threshold_mph or straight_mi >= drive_dist_threshold_mi:
-        return "driving-car", straight_mi, implied_mph
-    return "foot-hiking", straight_mi, implied_mph
+        return ORS_PROFILE_DRIVE, straight_mi, implied_mph
+    return ORS_PROFILE_HIKE, straight_mi, implied_mph
 
 
-def _ors_post_json(
+def ors_post_json(
     url: str,
     payload: dict[str, Any],
     api_key: str,
@@ -345,7 +343,7 @@ def _make_breadcrumb_leg(stop_a: PhotoStop, stop_b: PhotoStop, reason: str | Non
     """Create a direct two-point breadcrumb chord between ``stop_a`` and ``stop_b``."""
     return RoutedLeg(
         coords=[(stop_a.lat, stop_a.lon, stop_a.ele_exif_m), (stop_b.lat, stop_b.lon, stop_b.ele_exif_m)],
-        profile="breadcrumb",
+        profile=ROUTE_PROFILE_BREADCRUMB,
         routed=False,
         distance_m=haversine_m(stop_a.lat, stop_a.lon, stop_b.lat, stop_b.lon),
         fallback_reason=reason,
@@ -367,7 +365,7 @@ def _request_ors_batch(
         "instructions": True,
         "radiuses": [snap_radius_m] * len(stops_slice),
     }
-    resp = _ors_post_json(
+    resp = ors_post_json(
         f"{ORS_DIRECTIONS_BASE}/{profile}/geojson", payload, api_key, rate_limiter=rate_limiter
     )
     return _parse_ors_geojson_legs(resp, expected_legs=len(stops_slice) - 1, profile=profile) if resp else None
@@ -407,9 +405,9 @@ def route_stops_ors(
             use_timeline_profiles=use_timeline_profiles,
             timeline_activities=timeline_activities,
         )
-        snap_r = snap_radius_drive_m if prof == "driving-car" else snap_radius_hike_m
+        snap_r = snap_radius_drive_m if prof == ORS_PROFILE_DRIVE else snap_radius_hike_m
         leg_specs.append((prof, straight_mi, implied_mph, snap_r))
-        if prof == "breadcrumb":
+        if prof == ROUTE_PROFILE_BREADCRUMB:
             results[i] = _make_breadcrumb_leg(stops[i], stops[i + 1], reason="Timeline air/non-road leg")
             continue
         cpath = _leg_cache_path(cache_dir, prof, stops[i], stops[i + 1], snap_r)
@@ -460,12 +458,12 @@ def route_stops_ors(
             return (m_to_mi(candidate.distance_m) / straight_mi) > max_detour_ratio
 
         failed = (leg is None) or _is_wild_detour(leg)
-        if failed and profile == "auto" and prof == "foot-hiking" and implied_mph >= 4.0:
-            drv_cpath = _leg_cache_path(cache_dir, "driving-car", stops[i], stops[i + 1], snap_radius_drive_m)
-            retry = _load_cached_ors_leg(drv_cpath, "driving-car")
+        if failed and profile == "auto" and prof == ORS_PROFILE_HIKE and implied_mph >= 4.0:
+            drv_cpath = _leg_cache_path(cache_dir, ORS_PROFILE_DRIVE, stops[i], stops[i + 1], snap_radius_drive_m)
+            retry = _load_cached_ors_leg(drv_cpath, ORS_PROFILE_DRIVE)
             if retry is None and not offline and api_key:
                 single = _request_ors_batch(
-                    [stops[i], stops[i + 1]], "driving-car", snap_radius_drive_m, api_key, rate_limiter=rate_limiter
+                    [stops[i], stops[i + 1]], ORS_PROFILE_DRIVE, snap_radius_drive_m, api_key, rate_limiter=rate_limiter
                 )
                 if single and len(single) == 1:
                     retry = single[0]
@@ -491,173 +489,10 @@ def route_stops_ors(
     return final_legs
 
 
-def _enrich_elevations_3dep(pts: list[TrackPointRec], dem_cache_dir: Path, offline: bool) -> int:
-    """Populate ``ele_m`` from cached chunked USGS 3DEP 10 m DEM rasters."""
-    us_pts = [p for p in pts if coords_in_us_3dep_bounds([(p.lat, p.lon)])]
-    if not us_pts:
-        return 0
-    chunks: list[list[TrackPointRec]] = []
-    cur: list[TrackPointRec] = []
-    min_lat = max_lat = min_lon = max_lon = 0.0
-    for pt in us_pts:
-        if not cur:
-            cur = [pt]
-            min_lat = max_lat = pt.lat
-            min_lon = max_lon = pt.lon
-            continue
-        c_min_lat, c_max_lat = min(min_lat, pt.lat), max(max_lat, pt.lat)
-        c_min_lon, c_max_lon = min(min_lon, pt.lon), max(max_lon, pt.lon)
-        if m_to_mi(haversine_m(c_min_lat, c_min_lon, c_max_lat, c_max_lon)) > 12.0:
-            chunks.append(cur)
-            cur = [pt]
-            min_lat = max_lat = pt.lat
-            min_lon = max_lon = pt.lon
-        else:
-            cur.append(pt)
-            min_lat, max_lat, min_lon, max_lon = c_min_lat, c_max_lat, c_min_lon, c_max_lon
-    if cur:
-        chunks.append(cur)
+def __getattr__(name: str) -> Any:
+    """Lazily delegate ``enrich_track_elevations`` to ``cairn_log.services.elevation`` without eager PIL imports."""
+    if name == "enrich_track_elevations":
+        from cairn_log.services.elevation import enrich_track_elevations
 
-    filled = 0
-    for chunk in chunks:
-        bounds = compute_framed_mercator_bounds([(p.lon, p.lat) for p in chunk], 1.5, 0.12, 0.35)
-        dem_ft = fetch_cached_dem_grid(bounds, 420, 280, dem_cache_dir, offline=offline, max_dim=420)
-        if dem_ft is None:
-            continue
-        for pt in chunk:
-            val_m = bilinear_sample_dem_m(dem_ft, bounds, pt.lat, pt.lon)
-            if val_m is not None:
-                pt.ele_m = val_m
-                filled += 1
-    return filled
-
-
-def _enrich_elevations_ors(
-    pts: list[TrackPointRec],
-    ors_cache_dir: Path,
-    api_key: str | None,
-    offline: bool,
-    *,
-    rate_limiter: OrsRateLimiter | None = None,
-) -> int:
-    """Populate missing ``ele_m`` values via HeiGIT ``openelevationservice/v0/line``."""
-    missing = [i for i, p in enumerate(pts) if p.ele_m is None]
-    if not missing:
-        return 0
-    filled = 0
-    cache_root = ors_cache_dir / "elevation"
-    for start in range(0, len(missing), 200):
-        batch_idx = missing[start : start + 200]
-        coords = [[round(pts[i].lon, 6), round(pts[i].lat, 6)] for i in batch_idx]
-        coords_req = [coords[0], coords[0]] if len(coords) == 1 else coords
-        digest = hashlib.sha1(json.dumps(coords_req).encode("utf-8")).hexdigest()[:18]
-        cpath = cache_root / f"{digest}.json"
-        eles: list[float] | None = None
-        if cpath.is_file():
-            try:
-                loaded = json.loads(cpath.read_text(encoding="utf-8"))
-                if isinstance(loaded, list):
-                    eles = [float(v) for v in loaded]
-            except (OSError, ValueError, TypeError):
-                eles = None
-        if eles is None and not offline and api_key:
-            resp = _ors_post_json(
-                ORS_ELEVATION_LINE_URL,
-                {"format_in": "polyline", "format_out": "polyline", "geometry": coords_req},
-                api_key,
-                rate_limiter=rate_limiter,
-            )
-            raw_geom = (resp or {}).get("geometry")
-            if isinstance(raw_geom, list) and len(raw_geom) >= len(batch_idx):
-                parsed = [float(c[2]) for c in raw_geom[: len(batch_idx)] if len(c) >= 3 and c[2] is not None]
-                if len(parsed) == len(batch_idx):
-                    eles = parsed
-                    try:
-                        cpath.parent.mkdir(parents=True, exist_ok=True)
-                        cpath.write_text(json.dumps(eles), encoding="utf-8")
-                    except OSError:
-                        pass
-        if eles and len(eles) == len(batch_idx):
-            for i, ele_m in zip(batch_idx, eles):
-                pts[i].ele_m = ele_m
-                filled += 1
-    return filled
-
-
-def _fill_linear_missing_elevations(pts: list[TrackPointRec]) -> None:
-    """Linearly interpolate remaining ``None`` elevations by cumulative distance."""
-    valid = [i for i, p in enumerate(pts) if p.ele_m is not None]
-    if not valid or len(valid) == len(pts):
-        return
-    for i in range(0, valid[0]):
-        pts[i].ele_m = pts[valid[0]].ele_m
-    for i in range(valid[-1] + 1, len(pts)):
-        pts[i].ele_m = pts[valid[-1]].ele_m
-    for a_pos in range(len(valid) - 1):
-        i0, i1 = valid[a_pos], valid[a_pos + 1]
-        if i1 - i0 <= 1:
-            continue
-        e0, e1 = pts[i0].ele_m, pts[i1].ele_m
-        if e0 is None or e1 is None:
-            continue
-        cum = [0.0]
-        for k in range(i0, i1):
-            cum.append(cum[-1] + haversine_m(pts[k].lat, pts[k].lon, pts[k + 1].lat, pts[k + 1].lon))
-        total_d = cum[-1]
-        for k in range(i0 + 1, i1):
-            frac = (cum[k - i0] / total_d) if total_d > 0.0 else ((k - i0) / (i1 - i0))
-            pts[k].ele_m = e0 + frac * (e1 - e0)
-
-
-def enrich_track_elevations(
-    pts: list[TrackPointRec],
-    options: Any = None,
-    api_key: str | None = None,
-    *,
-    offline: bool = False,
-    elevation_source: str | None = None,
-    dem_cache_dir: Path | None = None,
-    ors_cache_dir: Path | None = None,
-    routed_mode: bool = False,
-    rate_limiter: OrsRateLimiter | None = None,
-) -> str:
-    """Apply 3-tier elevation enrichment (``auto``, ``3dep``, ``ors``, ``exif``, ``none``)."""
-    pg_opt = getattr(options, "photo_gpx", None) if options is not None else None
-    mp_opt = getattr(options, "maps", None) if options is not None else None
-    mode = elevation_source or (str(getattr(pg_opt, "elevation_source", "auto")) if pg_opt is not None else "auto")
-    eff_dem_dir = dem_cache_dir or (getattr(mp_opt, "tile_cache_dir", None) if mp_opt is not None else None) or Path(".cache/tiles")
-    eff_ors_dir = ors_cache_dir or (getattr(pg_opt, "cache_dir", None) if pg_opt is not None else None) or Path(".cache/ors")
-    is_routed = routed_mode or (getattr(pg_opt, "mode", "") == "routed" if pg_opt is not None else False)
-
-    if mode == "none":
-        for p in pts:
-            p.ele_m = None
-        return "none"
-    if mode == "exif":
-        _fill_linear_missing_elevations(pts)
-        return "exif"
-    if mode == "3dep":
-        n_3dep = _enrich_elevations_3dep(pts, eff_dem_dir, offline)
-        _fill_linear_missing_elevations(pts)
-        return "3dep" if n_3dep > 0 else "exif"
-    if mode == "ors":
-        already = sum(1 for p in pts if p.ele_m is not None)
-        n_ors = _enrich_elevations_ors(pts, eff_ors_dir, api_key, offline, rate_limiter=rate_limiter)
-        _fill_linear_missing_elevations(pts)
-        return "ors" if (already > 0 or n_ors > 0) else "exif"
-
-    preexisting = [p.ele_m for p in pts]
-    n_3dep = _enrich_elevations_3dep(pts, eff_dem_dir, offline)
-    if n_3dep >= max(1, int(len(pts) * 0.6)):
-        _fill_linear_missing_elevations(pts)
-        return "3dep"
-    for p, prev_e in zip(pts, preexisting):
-        if p.ele_m is None and prev_e is not None:
-            p.ele_m = prev_e
-    n_ors = _enrich_elevations_ors(pts, eff_ors_dir, api_key, offline, rate_limiter=rate_limiter)
-    _fill_linear_missing_elevations(pts)
-    if n_3dep > 0:
-        return "3dep+ors" if n_ors > 0 else "3dep+exif"
-    if n_ors > 0 or any(e is not None for e in preexisting):
-        return "ors" if (is_routed or n_ors > 0) else "exif"
-    return "none"
+        return enrich_track_elevations
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -27,6 +27,8 @@ from cairn_log.domain.geo import (
     boxes_overlap,
     lonlat_to_mercator,
     mercator_to_lonlat,
+    mercator_to_px,
+    px_to_mercator,
 )
 
 OVERVIEW_UNIT_PALETTE: list[str] = [
@@ -164,8 +166,6 @@ def draw_named_waypoints(
     import matplotlib.patheffects as pe
 
     xmin, xmax, ymin, ymax = bounds
-    span_x = max(1e-6, xmax - xmin)
-    span_y = max(1e-6, ymax - ymin)
 
     candidates: list[dict[str, Any]] = []
     for w in waypoints:
@@ -194,8 +194,7 @@ def draw_named_waypoints(
         mx, my = lonlat_to_mercator(feat["lon"], feat["lat"])
         if not (xmin <= mx <= xmax and ymin <= my <= ymax):
             continue
-        px = (mx - xmin) / span_x * panel_w_px
-        py = (ymax - my) / span_y * panel_h_px
+        px, py = mercator_to_px(mx, my, bounds, panel_w_px, panel_h_px)
         if not (margin_x <= px <= panel_w_px - margin_x and margin_y <= py <= panel_h_px - margin_y):
             continue
 
@@ -248,8 +247,7 @@ def draw_named_waypoints(
             placed_boxes.append(m_box)
         placed_count += 1
 
-        text_mx = xmin + (lx / panel_w_px) * span_x
-        text_my = ymax - (ly / panel_h_px) * span_y
+        text_mx, text_my = px_to_mercator(lx, ly, bounds, panel_w_px, panel_h_px)
         if cat == "waypoint":
             ax.scatter([mx], [my], marker="^", s=44, facecolor="#F8FAFC", edgecolor="#0F172A", linewidth=1.1, zorder=11)
             txt_color, font_style = "#FFFFFF", "normal"

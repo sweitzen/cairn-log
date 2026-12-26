@@ -13,13 +13,13 @@ Implements ``cairn units``, ``cairn sync-splits``, ``cairn bundle``, and
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
 from pathlib import Path
 import shutil
 from typing import Any
 
 from cairn_log.config import CairnConfig, save_resolved_config
 from cairn_log.core.biometrics import TripBiometricsReport, analyze_trip_biometrics
+from cairn_log.core.day_selectors import select_target_days
 from cairn_log.core.descriptions import (
     StoryUnitDescription,
     bundle_descriptions_text,
@@ -40,7 +40,6 @@ from cairn_log.core.summaries import (
 from cairn_log.domain.constants import UNIT_FOLDER_RE
 from cairn_log.core.trip_plan import (
     build_trip_plan,
-    select_target_days,
     sync_day_plan_with_output,
 )
 from cairn_log.core.weather import TripWeatherReport, analyze_trip_weather
@@ -96,6 +95,16 @@ def add_unbundle_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--descriptions-dir", type=Path, default=None, help="Target descriptions directory.")
     parser.add_argument("--summaries", action="store_true", help="Unbundle trip_summary.md and DayXX_summary.md files.")
     parser.add_argument("--dry-run", action="store_true", help="Preview files that would be unpacked without writing.")
+
+
+def _resolve_manifest_flags(args: argparse.Namespace, cfg: CairnConfig) -> tuple[bool, bool, bool, bool, bool]:
+    """Resolve optional manifest inclusion flags against ``cfg`` defaults."""
+    inc_wx = cfg.weather.include_in_manifest if args.weather is None else bool(args.weather)
+    inc_bio = cfg.biometrics.include_in_manifest if args.biometrics is None else bool(args.biometrics)
+    inc_en = cfg.energy.include_in_manifest if args.energy is None else bool(args.energy)
+    inc_notes = cfg.story_units.include_field_notes if args.notes is None else bool(args.notes)
+    inc_priv = cfg.story_units.include_private_notes if args.private_notes is None else bool(args.private_notes)
+    return inc_wx, inc_bio, inc_en, inc_notes, inc_priv
 
 
 def _load_manifest_telemetry(
@@ -211,22 +220,12 @@ def _write_day_review_artifacts(
 
 def run_units(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Execute ``cairn units`` story-unit segmentation or ``--summary-input`` compilation."""
-    active_cfg = cfg
-    path_updates: dict[str, Any] = {}
-    if args.photos_dir is not None:
-        path_updates["photos_dir"] = Path(args.photos_dir).resolve()
-    if args.gpx_dir is not None:
-        path_updates["gpx_dir"] = Path(args.gpx_dir).resolve()
-    if args.out_dir is not None:
-        path_updates["output_dir"] = Path(args.out_dir).resolve()
-    if path_updates:
-        active_cfg = replace(active_cfg, paths=replace(active_cfg.paths, **path_updates))
-
-    inc_wx = active_cfg.weather.include_in_manifest if args.weather is None else bool(args.weather)
-    inc_bio = active_cfg.biometrics.include_in_manifest if args.biometrics is None else bool(args.biometrics)
-    inc_en = active_cfg.energy.include_in_manifest if args.energy is None else bool(args.energy)
-    inc_notes = active_cfg.story_units.include_field_notes if args.notes is None else bool(args.notes)
-    inc_priv = active_cfg.story_units.include_private_notes if args.private_notes is None else bool(args.private_notes)
+    active_cfg = cfg.with_paths(
+        photos_dir=Path(args.photos_dir).resolve() if args.photos_dir is not None else None,
+        gpx_dir=Path(args.gpx_dir).resolve() if args.gpx_dir is not None else None,
+        output_dir=Path(args.out_dir).resolve() if args.out_dir is not None else None,
+    )
+    inc_wx, inc_bio, inc_en, inc_notes, inc_priv = _resolve_manifest_flags(args, active_cfg)
     copy_rev = active_cfg.story_units.copy_descriptions_to_review if args.copy_review is None else bool(args.copy_review)
 
     day_plans, _ = build_trip_plan(active_cfg)
@@ -294,15 +293,10 @@ def run_units(args: argparse.Namespace, cfg: CairnConfig) -> int:
 
 def run_sync_splits(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Execute ``cairn sync-splits`` after manual folder splits/culls in ``output/<date>/``."""
-    active_cfg = cfg
-    if args.out_dir is not None:
-        active_cfg = replace(active_cfg, paths=replace(active_cfg.paths, output_dir=Path(args.out_dir).resolve()))
-
-    inc_wx = active_cfg.weather.include_in_manifest if args.weather is None else bool(args.weather)
-    inc_bio = active_cfg.biometrics.include_in_manifest if args.biometrics is None else bool(args.biometrics)
-    inc_en = active_cfg.energy.include_in_manifest if args.energy is None else bool(args.energy)
-    inc_notes = active_cfg.story_units.include_field_notes if args.notes is None else bool(args.notes)
-    inc_priv = active_cfg.story_units.include_private_notes if args.private_notes is None else bool(args.private_notes)
+    active_cfg = cfg.with_paths(
+        output_dir=Path(args.out_dir).resolve() if args.out_dir is not None else None,
+    )
+    inc_wx, inc_bio, inc_en, inc_notes, inc_priv = _resolve_manifest_flags(args, active_cfg)
     copy_rev = active_cfg.story_units.copy_descriptions_to_review
 
     day_plans, _ = build_trip_plan(active_cfg)

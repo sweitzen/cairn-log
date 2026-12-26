@@ -10,20 +10,18 @@ Implements ``cairn energy`` along with nested ``cairn energy scenario`` and
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from cairn_log.config import CairnConfig, save_resolved_config
 from cairn_log.core.biometrics import analyze_trip_biometrics
-from cairn_log.core.day_selectors import select_date_strings
 from cairn_log.core.energy import analyze_trip_energy, save_resolved_energy_snapshot
 from cairn_log.core.energy_scenarios import (
     run_parameter_sweep,
     run_scenario_comparison,
 )
-from cairn_log.core.gpx_io import load_gpx_dir_resolved
-from cairn_log.domain.constants import TRIP_LOCK_FILENAME
+from cairn_log.core.gpx_io import load_filtered_gpx_tracks
+from cairn_log.domain.constants import RESOLVED_ENERGY_FILENAME, TRIP_LOCK_FILENAME
 from cairn_log.renderers.charts import (
     render_energy_chart,
     render_parameter_sweep_chart,
@@ -71,8 +69,10 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
         "scenario",
         help="Compare counterfactual pack/body/terrain/ration scenarios against baseline.",
     )
+    sc.add_argument("--day", dest="sub_day", nargs="+", default=None, help="Filter scenario evaluation to specific day number(s) or YYYY-MM-DD date(s).")
+    sc.add_argument("--all-days", action="store_true", help="Evaluate scenarios across all discovered GPX dates (overriding trip.default_days).")
     sc.add_argument("--name", action="append", default=None, help="Named scenario key from fuel_log.yml (repeatable).")
-    sc.add_argument("--all", action="store_true", help="Compare all named scenarios defined in fuel_log.yml.")
+    sc.add_argument("--all", dest="compare_all", action="store_true", help="Compare all named scenarios defined in fuel_log.yml.")
     sc.add_argument("--pack-weight-lb", type=float, default=None, help="Override dry base pack weight in lb.")
     sc.add_argument("--pack-delta-lb", type=float, default=None, help="Additive delta to dry base pack weight in lb.")
     sc.add_argument("--body-weight-lb", type=float, default=None, help="Counterfactual athlete body weight in lb.")
@@ -90,6 +90,8 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
         "sweep",
         help="Run a 1-D sensitivity sweep (e.g. --param pack_delta_lb=-15:20:5).",
     )
+    sw.add_argument("--day", dest="sub_day", nargs="+", default=None, help="Filter sweep evaluation to specific day number(s) or YYYY-MM-DD date(s).")
+    sw.add_argument("--all", dest="sub_all_days", action="store_true", help="Evaluate sweep across all discovered GPX dates (overriding trip.default_days).")
     sw.add_argument(
         "--param",
         required=True,
@@ -112,14 +114,18 @@ def _run_scenario(args: argparse.Namespace, cfg: CairnConfig) -> int:
             adhoc[attr_key] = float(val)
 
     fuel_path = Path(args.fuel_log).resolve() if args.fuel_log else None
+    eff_day = getattr(args, "sub_day", None) or getattr(args, "day", None)
+    eff_all_days = bool(getattr(args, "all_days", False) or getattr(args, "all", False))
     results = run_scenario_comparison(
         cfg,
         scenario_names=args.name,
-        compare_all=bool(args.all),
+        compare_all=bool(getattr(args, "compare_all", False)),
         adhoc_overlay=adhoc if adhoc else None,
         adhoc_label=args.label or "What-If Scenario",
         fuel_log_path=fuel_path,
         include_tef=args.tef,
+        day_args=eff_day,
+        run_all=eff_all_days,
     )
     if not results:
         print("No GPX tracks or athlete profile available to run energy scenarios.")
@@ -142,11 +148,15 @@ def _run_scenario(args: argparse.Namespace, cfg: CairnConfig) -> int:
 def _run_sweep(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Execute ``cairn energy sweep`` 1-D sensitivity analysis and optional PNG chart."""
     fuel_path = Path(args.fuel_log).resolve() if args.fuel_log else None
+    eff_day = getattr(args, "sub_day", None) or getattr(args, "day", None)
+    eff_all_days = bool(getattr(args, "sub_all_days", False) or getattr(args, "all", False))
     sweep = run_parameter_sweep(
         cfg,
         str(args.param),
         fuel_log_path=fuel_path,
         include_tef=args.tef,
+        day_args=eff_day,
+        run_all=eff_all_days,
     )
     if sweep is None:
         print("No GPX tracks or athlete profile available to run parameter sweep.")
@@ -172,11 +182,10 @@ def _run_sweep(args: argparse.Namespace, cfg: CairnConfig) -> int:
 
 def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Execute ``cairn energy`` (or dispatch ``scenario`` / ``sweep``)."""
-    active_cfg = cfg
-    if getattr(args, "gpx_dir", None) is not None:
-        active_cfg = replace(active_cfg, paths=replace(active_cfg.paths, gpx_dir=Path(args.gpx_dir).resolve()))
-    if getattr(args, "fuel_log", None) is not None:
-        active_cfg = replace(active_cfg, paths=replace(active_cfg.paths, fuel_log=Path(args.fuel_log).resolve()))
+    active_cfg = cfg.with_paths(
+        gpx_dir=Path(args.gpx_dir).resolve() if getattr(args, "gpx_dir", None) is not None else None,
+        fuel_log=Path(args.fuel_log).resolve() if getattr(args, "fuel_log", None) is not None else None,
+    )
 
     sub_cmd = getattr(args, "energy_cmd", None)
     if sub_cmd == "scenario":
@@ -184,17 +193,11 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     if sub_cmd == "sweep":
         return _run_sweep(args, active_cfg)
 
-    day_sel = getattr(args, "day", None)
-    run_all = bool(getattr(args, "all", False))
-    if day_sel and run_all:
-        select_date_strings([], day_sel, True, active_cfg)
-
-    tracks = load_gpx_dir_resolved(active_cfg.paths.gpx_dir, active_cfg)
-    if tracks:
-        keep_dates = set(
-            select_date_strings(sorted({str(t["date_local"]) for t in tracks}), day_sel, run_all, active_cfg)
-        )
-        tracks = [t for t in tracks if str(t["date_local"]) in keep_dates]
+    tracks = load_filtered_gpx_tracks(
+        active_cfg,
+        day_args=getattr(args, "day", None),
+        run_all=bool(getattr(args, "all", False)),
+    )
     is_locked = active_cfg.trip_root is not None and (active_cfg.trip_root / TRIP_LOCK_FILENAME).is_file()
     do_archive = (not is_locked) if args.archive_slice is None else bool(args.archive_slice)
     explicit_refresh = args.archive_slice is True
@@ -228,7 +231,7 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
         print(f"Wrote wide CSV       : {csv_path}")
 
     if do_archive:
-        snap_path = active_cfg.paths.energy_dir / "resolved_energy.yml"
+        snap_path = active_cfg.paths.energy_dir / RESOLVED_ENERGY_FILENAME
         save_resolved_energy_snapshot(report, snap_path, cfg=active_cfg)
         print(f"Saved energy snapshot: {snap_path}")
 

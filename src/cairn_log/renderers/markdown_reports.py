@@ -31,6 +31,7 @@ from cairn_log.core.field_notes import (
 from cairn_log.core.gpx_io import format_gpx_provenance
 from cairn_log.core.trip_plan import effective_coords
 from cairn_log.core.weather import TripWeatherReport, slice_unit_weather_metrics
+from cairn_log.domain.time_windows import event_tz_label
 
 
 def _esc_md_cell(val: object) -> str:
@@ -77,8 +78,9 @@ def format_weather_log_markdown(report: TripWeatherReport) -> str:
     if spikes:
         lines.extend(["", "### Daytime Solar Pack-Lid Spikes Filtered"])
         for sp in spikes:
+            sp_tz = event_tz_label(sp.peak_local, report.tz_label)
             lines.append(
-                f"- **{sp.date_str} ({sp.peak_local:%H:%M} {report.tz_label}):** Sensor `{sp.hot_device.upper()}` "
+                f"- **{sp.date_str} ({sp.peak_local:%H:%M} {sp_tz}):** Sensor `{sp.hot_device.upper()}` "
                 f"spiked to **{sp.spike_temp_f:.1f}°F** vs. `{sp.ambient_temp_f:.1f}°F` true ambient "
                 f"(`+{sp.excess_f:.1f}°F` over {sp.duration_min} min)"
             )
@@ -106,9 +108,10 @@ def format_weather_log_markdown(report: TripWeatherReport) -> str:
                 f"{n.min_dew_spread_f:.1f}°F{cond} |"
             )
             if n.post_dawn_low_f is not None and n.post_dawn_low_local is not None:
+                pd_tz = event_tz_label(n.post_dawn_low_local, report.tz_label)
                 post_dawn_bullets.append(
                     f"- **Night {n.night_num:02d} Post-Dawn Chill:** Post-dawn shaded camp dropped to "
-                    f"**{n.post_dawn_low_f:.1f}°F** at `{n.post_dawn_low_local:%H:%M} {report.tz_label}`."
+                    f"**{n.post_dawn_low_f:.1f}°F** at `{n.post_dawn_low_local:%H:%M} {pd_tz}`."
                 )
         if post_dawn_bullets:
             lines.extend(["", *post_dawn_bullets])

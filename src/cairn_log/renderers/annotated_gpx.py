@@ -9,7 +9,7 @@ extensions for onX Backcountry without mutating global ElementTree namespaces.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 import shutil
@@ -18,6 +18,7 @@ import xml.etree.ElementTree as ET
 
 from cairn_log.config import CairnConfig
 from cairn_log.core.gpx_io import slice_gpx_points_for_unit
+from cairn_log.core.route_synth import clamp_monotonic_utc
 from cairn_log.domain.geo import ft_to_m
 
 ONX_NS = "https://www.onxmaps.com/gpx/1/0"
@@ -76,10 +77,8 @@ def build_gpx_objects_for_day(
                 raw_dt = pt.get("time_utc")
                 if raw_dt is None and pt.get("ts") is not None:
                     raw_dt = datetime.fromtimestamp(float(pt["ts"]), tz=timezone.utc)
-                dt_u = raw_dt.astimezone(timezone.utc) if isinstance(raw_dt, datetime) else None
+                dt_u = clamp_monotonic_utc(raw_dt, prev_dt) if isinstance(raw_dt, datetime) else None
                 if dt_u is not None:
-                    if prev_dt is not None and dt_u <= prev_dt:
-                        dt_u = prev_dt + timedelta(milliseconds=10)
                     prev_dt = dt_u
                 seg.points.append(
                     gpxpy.gpx.GPXTrackPoint(

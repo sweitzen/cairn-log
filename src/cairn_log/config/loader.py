@@ -28,16 +28,15 @@ from cairn_log.domain.constants import (
     RESOLVED_CONFIG_FILENAME, TRIP_CONFIG_FILENAMES, TRIP_LOCK_FILENAME,
     USER_CONFIG_FILENAMES, normalize_journal_basemap, normalize_static_basemap,
 )
-from cairn_log.domain.geo import extract_date_str
+from cairn_log.domain.geo import extract_date_str, extract_year_month_str
 from cairn_log.domain.time_windows import parse_tz_window_spec
 from cairn_log.domain.yaml_io import (
     coerce_yaml_bool, coerce_yaml_finite_float, coerce_yaml_int,
-    dump_yaml_text, load_yaml_file,
+    dump_yaml_text, load_yaml_file, load_yaml_mapping,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_CONFIG_PATH = REPO_ROOT / "config.yml"
-YEAR_MONTH_SLUG_RE = re.compile(r"(20\d{2})[-_](0[1-9]|1[0-2])")
 HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
@@ -361,23 +360,15 @@ def _infer_trip_reference_date(
         found_ymd = extract_date_str(trip_slug)
         if found_ymd:
             return found_ymd
-        m_ym = YEAR_MONTH_SLUG_RE.search(trip_slug)
-        if m_ym:
-            return f"{m_ym.group(1)}-{m_ym.group(2)}-15"
+        found_ym = extract_year_month_str(trip_slug)
+        if found_ym:
+            return f"{found_ym[0]:04d}-{found_ym[1]:02d}-15"
     if gpx_dir is not None and gpx_dir.is_dir():
         for gf in sorted(gpx_dir.glob("*.gpx")):
             found_gpx = extract_date_str(gf.name)
             if found_gpx:
                 return found_gpx
     return None
-
-
-def _load_yaml_mapping(path: Path) -> dict[str, Any]:
-    """Load ``path`` and verify that its top-level YAML structure is a mapping."""
-    loaded = load_yaml_file(path)
-    if not isinstance(loaded, dict):
-        raise ValueError(f"Top-level YAML in {path} must be a mapping.")
-    return loaded
 
 
 def load_config(
@@ -406,7 +397,7 @@ def load_config(
     merged = copy.deepcopy(DEFAULT_CONFIG)
     source_path = proj_cfg_path if proj_cfg_path.is_file() else None
     if source_path is not None:
-        merged = deep_merge_dicts(merged, _load_yaml_mapping(source_path))
+        merged = deep_merge_dicts(merged, load_yaml_mapping(source_path))
 
     if not isinstance(merged.get("paths"), dict):
         raise ValueError("Configuration section 'paths' must be a YAML mapping.")
@@ -414,7 +405,7 @@ def load_config(
     shared_dir = raw_shared_dir if raw_shared_dir.is_absolute() else (repo_root / raw_shared_dir)
     user_cfg_path = _find_first_existing(shared_dir, USER_CONFIG_FILENAMES)
     if user_cfg_path is not None:
-        merged = deep_merge_dicts(merged, _load_yaml_mapping(user_cfg_path))
+        merged = deep_merge_dicts(merged, load_yaml_mapping(user_cfg_path))
 
     if not isinstance(merged.get("paths"), dict):
         raise ValueError("Configuration section 'paths' must be a YAML mapping.")
@@ -429,7 +420,7 @@ def load_config(
         if lock_path.is_file():
             merged = deep_merge_dicts(merged, _sanitize_lock_payload(load_yaml_file(lock_path), lock_path, trip_root))
         if trip_cfg_path is not None:
-            merged = deep_merge_dicts(merged, _load_yaml_mapping(trip_cfg_path))
+            merged = deep_merge_dicts(merged, load_yaml_mapping(trip_cfg_path))
 
     unknown_top = set(merged.keys()) - set(DEFAULT_CONFIG.keys())
     if unknown_top:

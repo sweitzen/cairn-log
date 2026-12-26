@@ -100,9 +100,10 @@ def ensure_gpxpy_available() -> None:
             self.tracks: list[GPXTrack] = []
             self.waypoints: list[GPXWaypoint] = []
 
-        def to_xml(self, version: str = "1.1") -> str:
-            """Serialize tracks, waypoints, and XML extensions to GPX 1.1 XML text."""
-            root = ET.Element("gpx", {"version": version, "creator": self.creator or "cairn-log"})
+        def to_xml(self, version: str | None = None) -> str:
+            """Serialize tracks, waypoints, and XML extensions to GPX XML text (defaulting to 1.0 like gpxpy)."""
+            eff_ver = version if version is not None else "1.0"
+            root = ET.Element("gpx", {"version": eff_ver, "creator": self.creator or "cairn-log"})
             meta = ET.SubElement(root, "metadata")
             if self.name:
                 ET.SubElement(meta, "name").text = self.name
@@ -276,7 +277,7 @@ def write_synthetic_gpx(
         )
     trk.segments.append(seg)
     doc.tracks.append(trk)
-    path.write_text(doc.to_xml(), encoding="utf-8")
+    path.write_text(doc.to_xml(version="1.1"), encoding="utf-8")
     return path
 
 

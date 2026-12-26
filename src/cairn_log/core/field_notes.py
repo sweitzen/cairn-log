@@ -28,6 +28,7 @@ from cairn_log.domain.constants import (
     ISO_DATE_RE,
     SECTION_HEADING_RE,
 )
+from cairn_log.domain.geo import extract_date_str
 from cairn_log.domain.time_windows import parse_local_hhmm
 
 BULLET_RE = re.compile(r"^\s*[-*]\s+(?:\[([^\]]+)\]\s*)?(.+?)\s*$")
@@ -181,7 +182,7 @@ def load_field_notes(path: Path | None) -> FieldNotesBook:
             heading = m_sec.group(1).strip()
             if heading.lower().startswith("trip"):
                 cur_sec = "trip"
-            elif ISO_DATE_RE.match(heading[:10]):
+            elif ISO_DATE_RE.match(heading[:10]) and extract_date_str(heading[:10]) == heading[:10]:
                 cur_sec = heading[:10]
             else:
                 cur_sec = None

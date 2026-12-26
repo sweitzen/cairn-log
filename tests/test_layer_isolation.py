@@ -69,7 +69,7 @@ from cairn_log.domain.yaml_io import (
 from cairn_log.services.dem import bilinear_sample_dem_m, fetch_cached_dem_grid
 from cairn_log.services.exiftool import build_exiftool_record, run_exiftool_batch, verify_exiftool_readback
 from cairn_log.services.google_drive import upload_workbook_to_google_sheet
-from cairn_log.services.ors_routing import TrackPointRec, enrich_track_elevations
+from cairn_log.services.elevation import TrackPointRec, enrich_track_elevations
 from cairn_log.services.tiles import fetch_basemap_image, resolve_basemap_preset
 
 ensure_gpxpy_available()
@@ -607,8 +607,18 @@ class TestLayerIsolationFoundations(unittest.TestCase):
             cfg = load_config(REPO_ROOT / "config.yml", require_trip=False)
             us_pts = [TrackPointRec(35.0 + i * 0.25, -111.0, None, tp.time_utc) for i in range(22)]
             us_pts.append(TrackPointRec(23.0, -110.0, 800.0, tp.time_utc))
-            with patch("cairn_log.services.ors_routing.fetch_cached_dem_grid", return_value=np.full((8, 8), 3280.839895)) as m_dem:
-                self.assertIn("3dep", enrich_track_elevations(us_pts, cfg, api_key=None, offline=True))
+            with patch("cairn_log.services.elevation.fetch_cached_dem_grid", return_value=np.full((8, 8), 3280.839895)) as m_dem:
+                self.assertIn(
+                    "3dep",
+                    enrich_track_elevations(
+                        us_pts,
+                        api_key=None,
+                        offline=True,
+                        elevation_source=cfg.photo_gpx.elevation_source,
+                        dem_cache_dir=cfg.maps.tile_cache_dir,
+                        ors_cache_dir=cfg.photo_gpx.cache_dir,
+                    ),
+                )
                 self.assertGreaterEqual(m_dem.call_count, 20)
                 self.assertAlmostEqual(us_pts[21].ele_m or 0.0, 1000.0, places=1)
                 self.assertAlmostEqual(us_pts[-1].ele_m or 0.0, 800.0, places=1)

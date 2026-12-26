@@ -17,7 +17,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from cairn_log.domain.constants import USER_AGENT
+from cairn_log.domain.constants import GNIS_CACHE_SUBDIR, USER_AGENT
 from cairn_log.domain.geo import coords_in_us_3dep_bounds, mercator_to_lonlat
 
 GNIS_QUERY_URL = (
@@ -57,7 +57,7 @@ def fetch_gnis_features(
 
     key = f"gnis_v1|{lon0:.4f},{lat0:.4f},{lon1:.4f},{lat1:.4f}"
     digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:18]
-    cpath = cache_dir / "gnis" / f"{digest}.json"
+    cpath = cache_dir / GNIS_CACHE_SUBDIR / f"{digest}.json"
 
     if cpath.is_file():
         try:

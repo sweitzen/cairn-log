@@ -19,23 +19,17 @@ import fnmatch
 import hashlib
 from pathlib import Path
 
-from cairn_log.adapters.garmin_fit import (
-    is_garmin_fit_file,
-    parse_garmin_fit_file,
-)
-from cairn_log.adapters.google_fit import (
-    is_google_fit_takeout_zip,
-    parse_google_fit_takeout_zip,
-)
-from cairn_log.adapters.govee import (
+from cairn_log.adapters import (
     infer_govee_device_id,
+    is_garmin_fit_file,
+    is_google_fit_takeout_zip,
     is_govee_csv_file,
     is_govee_zip_file,
+    is_libreview_glucose_csv,
+    parse_garmin_fit_file,
+    parse_google_fit_takeout_zip,
     parse_govee_csv_file,
     parse_govee_zip_file,
-)
-from cairn_log.adapters.libreview import (
-    is_libreview_glucose_csv,
     parse_libreview_csv,
 )
 from cairn_log.config import CairnConfig
@@ -43,6 +37,7 @@ from cairn_log.core.route_synth import export_garmin_track_to_gpx
 from cairn_log.core.telemetry_db import TelemetryDB
 from cairn_log.core.tz_history import resolve_combined_tz_windows
 from cairn_log.domain.telemetry_models import IngestLogRecord
+from cairn_log.domain.time_windows import is_utc_timezone_name
 
 
 @dataclass
@@ -87,12 +82,6 @@ def compute_file_sha256(path: Path, chunk_size: int = 1024 * 1024) -> str:
                 break
             digest.update(chunk)
     return digest.hexdigest()
-
-
-def _is_fixed_utc_tz_name(tz_name: str | None) -> bool:
-    """Return ``True`` when ``tz_name`` denotes fixed UTC rather than a floating local zone."""
-    cleaned = (tz_name or "UTC").strip().upper()
-    return cleaned in ("UTC", "Z", "ETC/UTC", "UTC+00:00", "UTC-00:00", "UTC+0", "UTC-0")
 
 
 def _matches_configured_ingest_glob(path: Path, cfg: CairnConfig) -> bool:
@@ -204,7 +193,7 @@ def ingest_telemetry_sources(
         use_timeline=use_timeline_tz,
         base_tz=cfg.weather.export_tz,
         config_specs=(),
-        include_auto_timeline=not _is_fixed_utc_tz_name(cfg.weather.export_timezone),
+        include_auto_timeline=not is_utc_timezone_name(cfg.weather.export_timezone),
     )
     lr_windows, lr_tz_sources = resolve_combined_tz_windows(
         cfg,

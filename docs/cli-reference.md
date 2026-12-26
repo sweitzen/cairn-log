@@ -249,6 +249,8 @@ Evaluates one or more counterfactual expedition scenariosâ€”either named `scenar
 
 | Flag | Description |
 | :--- | :--- |
+| `--day` | Filter scenario evaluation to specific day number(s) or `YYYY-MM-DD` date(s) (incompatible with `--all-days`). |
+| `--all-days` | Evaluate scenarios across all discovered GPX dates (overriding `trip.default_days`). |
 | `--name` | Named scenario key from `fuel_log.yml` `scenarios:` mapping (repeatable). |
 | `--all` | Compare all named scenarios defined in `fuel_log.yml` against baseline. |
 | `--pack-weight-lb` | Override dry base pack weight in lb for an ad-hoc CLI counterfactual. |
@@ -275,6 +277,8 @@ Runs a sensitivity sweep across a numeric grid of a single expedition parameterâ
 
 | Flag | Description |
 | :--- | :--- |
+| `--day` | Filter sweep evaluation to specific day number(s) or `YYYY-MM-DD` date(s) (incompatible with `--all`). |
+| `--all` | Evaluate sweep across all discovered GPX dates (overriding `trip.default_days`). |
 | `--param` | Required parameter sweep specification: `<name>=<start>:<stop>:<step>` or `<name>=<v1>,<v2>,...` where `<name>` is one of `base_weight_lb` (alias `pack_weight_lb`), `pack_delta_lb`, `body_weight_lb`, `terrain_factor`, `intake_scale`, `initial_water_l` (alias `water_carry_l`), or `food_container_lb`. |
 | `--fuel-log` | Override `fuel_log.yml` path. |
 | `--tef` | Include Thermic Effect of Food in swept TDEE totals. |

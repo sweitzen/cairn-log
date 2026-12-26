@@ -49,75 +49,95 @@ class BasemapPreset:
     supports_usgs_contours: bool = False
 
 
+USGS_IMAGERY_URL = (
+    "https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}"
+)
+USGS_TOPO_URL = "https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}"
+USGS_MAX_NATIVE_ZOOM = 16
+USGS_TOPO_LABEL = "USGS US Topo"
+USGS_TOPO_ATTRIB = "Basemap: USGS The National Map (US Topo)"
+USGS_IMAGERY_ATTRIB = "Basemap: USGS The National Map (Orthoimagery)"
+USGS_IMAGERY_TOPO_ATTRIB = "Basemap: USGS The National Map (Orthoimagery & 3DEP)"
+
+ESRI_WORLD_IMAGERY_URL = (
+    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+)
+ESRI_PLACES_URL = (
+    "https://services.arcgisonline.com/ArcGIS/rest/services/Reference/"
+    "World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}"
+)
+ESRI_MAX_NATIVE_ZOOM = 18
+ESRI_HYBRID_ATTRIB = "Basemap: Esri World Imagery & Places"
+
+OPENTOPOMAP_JOURNAL_URL = "https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png"
+OPENTOPOMAP_STATIC_URL = OPENTOPOMAP_JOURNAL_URL.replace("{s}", "a")
+OPENTOPOMAP_MAX_NATIVE_ZOOM = 17
+OPENTOPOMAP_LABEL = "OpenTopoMap"
+OPENTOPOMAP_ATTRIB = "Basemap: OpenTopoMap (CC-BY-SA) / OpenStreetMap"
+
+OFFLINE_GRID_LABEL = "Offline Coordinate Grid"
+OFFLINE_GRID_ATTRIB = "Offline Coordinate Graticule (WGS84)"
+
+USGS_IMAGERY_LAYER = TileLayerDef(
+    cache_key="usgs_imagery",
+    url_template=USGS_IMAGERY_URL,
+    max_native_zoom=USGS_MAX_NATIVE_ZOOM,
+)
+USGS_TOPO_LAYER = TileLayerDef(
+    cache_key="usgs_topo",
+    url_template=USGS_TOPO_URL,
+    max_native_zoom=USGS_MAX_NATIVE_ZOOM,
+)
+ESRI_IMAGERY_LAYER = TileLayerDef(
+    cache_key="esri_imagery",
+    url_template=ESRI_WORLD_IMAGERY_URL,
+    max_native_zoom=ESRI_MAX_NATIVE_ZOOM,
+)
+ESRI_PLACES_LAYER = TileLayerDef(
+    cache_key="esri_places",
+    url_template=ESRI_PLACES_URL,
+    max_native_zoom=ESRI_MAX_NATIVE_ZOOM,
+    opacity=0.92,
+)
+OPENTOPOMAP_LAYER = TileLayerDef(
+    cache_key="opentopomap",
+    url_template=OPENTOPOMAP_STATIC_URL,
+    max_native_zoom=OPENTOPOMAP_MAX_NATIVE_ZOOM,
+)
+
 BASEMAP_PRESETS: dict[str, BasemapPreset] = {
     "usgs_imagery_topo": BasemapPreset(
         name="usgs_imagery_topo",
         label="USGS Orthoimagery + Topo Hybrid",
-        attribution="Basemap: USGS The National Map (Orthoimagery & 3DEP)",
+        attribution=USGS_IMAGERY_TOPO_ATTRIB,
         supports_usgs_contours=True,
-        layers=(
-            TileLayerDef(
-                cache_key="usgs_imagery",
-                url_template="https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}",
-                max_native_zoom=16,
-            ),
-            TileLayerDef(
-                cache_key="esri_places",
-                url_template="https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
-                max_native_zoom=18,
-                opacity=0.92,
-            ),
-        ),
+        layers=(USGS_IMAGERY_LAYER, ESRI_PLACES_LAYER),
     ),
     "usgs_topo": BasemapPreset(
         name="usgs_topo",
-        label="USGS US Topo",
-        attribution="Basemap: USGS The National Map (US Topo)",
+        label=USGS_TOPO_LABEL,
+        attribution=USGS_TOPO_ATTRIB,
         supports_usgs_contours=False,
-        layers=(
-            TileLayerDef(
-                cache_key="usgs_topo",
-                url_template="https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}",
-                max_native_zoom=16,
-            ),
-        ),
+        layers=(USGS_TOPO_LAYER,),
     ),
     "esri_hybrid": BasemapPreset(
         name="esri_hybrid",
         label="Esri World Imagery Hybrid",
-        attribution="Basemap: Esri World Imagery & Places",
+        attribution=ESRI_HYBRID_ATTRIB,
         supports_usgs_contours=True,
-        layers=(
-            TileLayerDef(
-                cache_key="esri_imagery",
-                url_template="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-                max_native_zoom=18,
-            ),
-            TileLayerDef(
-                cache_key="esri_places",
-                url_template="https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
-                max_native_zoom=18,
-                opacity=0.92,
-            ),
-        ),
+        layers=(ESRI_IMAGERY_LAYER, ESRI_PLACES_LAYER),
     ),
     "opentopomap": BasemapPreset(
         name="opentopomap",
-        label="OpenTopoMap",
-        attribution="Basemap: OpenTopoMap (CC-BY-SA) / OpenStreetMap",
+        label=OPENTOPOMAP_LABEL,
+        attribution=OPENTOPOMAP_ATTRIB,
         supports_usgs_contours=False,
-        layers=(
-            TileLayerDef(
-                cache_key="opentopomap",
-                url_template="https://a.tile.opentopomap.org/{z}/{x}/{y}.png",
-                max_native_zoom=17,
-            ),
-        ),
+        layers=(OPENTOPOMAP_LAYER,),
     ),
     "offline_grid": BasemapPreset(
         name="offline_grid",
-        label="Offline Coordinate Grid",
-        attribution="Offline Coordinate Graticule (WGS84)",
+        label=OFFLINE_GRID_LABEL,
+        attribution=OFFLINE_GRID_ATTRIB,
         supports_usgs_contours=False,
         layers=(),
     ),
@@ -126,7 +146,7 @@ BASEMAP_PRESETS: dict[str, BasemapPreset] = {
 USGS_RASTER_CONTOUR_LAYER = TileLayerDef(
     cache_key="usgs_contours_raster",
     url_template="https://carto.nationalmap.gov/arcgis/rest/services/contours/MapServer/tile/{z}/{y}/{x}",
-    max_native_zoom=16,
+    max_native_zoom=USGS_MAX_NATIVE_ZOOM,
     opacity=0.88,
     is_contour_overlay=True,
 )
@@ -139,24 +159,24 @@ def export_journal_basemaps_dict() -> dict[str, dict[str, Any]]:
             "label": "Esri Topo/Satellite Hybrid",
             "layers": [
                 {
-                    "url": "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-                    "maxNativeZoom": 18,
-                    "attribution": "Basemap: Esri World Imagery & Places",
+                    "url": ESRI_IMAGERY_LAYER.url_template,
+                    "maxNativeZoom": ESRI_IMAGERY_LAYER.max_native_zoom,
+                    "attribution": ESRI_HYBRID_ATTRIB,
                 },
                 {
-                    "url": "https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}",
-                    "maxNativeZoom": 18,
+                    "url": ESRI_PLACES_LAYER.url_template,
+                    "maxNativeZoom": ESRI_PLACES_LAYER.max_native_zoom,
                     "zIndex": 2,
                 },
             ],
         },
         "USGS.USTopo": {
-            "label": "USGS US Topo",
+            "label": USGS_TOPO_LABEL,
             "layers": [
                 {
-                    "url": "https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}",
-                    "maxNativeZoom": 16,
-                    "attribution": "Basemap: USGS The National Map (US Topo)",
+                    "url": USGS_TOPO_LAYER.url_template,
+                    "maxNativeZoom": USGS_TOPO_LAYER.max_native_zoom,
+                    "attribution": USGS_TOPO_ATTRIB,
                 }
             ],
         },
@@ -164,28 +184,28 @@ def export_journal_basemaps_dict() -> dict[str, dict[str, Any]]:
             "label": "USGS Orthoimagery",
             "layers": [
                 {
-                    "url": "https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}",
-                    "maxNativeZoom": 16,
-                    "attribution": "Basemap: USGS The National Map (Orthoimagery)",
+                    "url": USGS_IMAGERY_LAYER.url_template,
+                    "maxNativeZoom": USGS_IMAGERY_LAYER.max_native_zoom,
+                    "attribution": USGS_IMAGERY_ATTRIB,
                 }
             ],
         },
         "OpenTopoMap": {
-            "label": "OpenTopoMap",
+            "label": OPENTOPOMAP_LABEL,
             "layers": [
                 {
-                    "url": "https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png",
-                    "maxNativeZoom": 17,
-                    "attribution": "Basemap: OpenTopoMap (CC-BY-SA) / OSM",
+                    "url": OPENTOPOMAP_JOURNAL_URL,
+                    "maxNativeZoom": OPENTOPOMAP_LAYER.max_native_zoom,
+                    "attribution": OPENTOPOMAP_ATTRIB,
                 }
             ],
         },
         "Offline.Grid": {
-            "label": "Offline Coordinate Grid",
+            "label": OFFLINE_GRID_LABEL,
             "layers": [
                 {
                     "isGrid": True,
-                    "attribution": "Offline Coordinate Graticule (WGS84)",
+                    "attribution": OFFLINE_GRID_ATTRIB,
                 }
             ],
         },

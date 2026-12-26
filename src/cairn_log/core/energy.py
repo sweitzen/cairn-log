@@ -35,12 +35,13 @@ from cairn_log.core.pack_state import (
     PackStateTimeline,
     WaterEvent,
     load_fuel_log_model,
+    resolve_day_intake_events_ms,
 )
 from cairn_log.domain.constants import RESOLVED_ENERGY_FILENAME, RESOLVED_ENERGY_RELPATH
 from cairn_log.domain.geo import FT_PER_M, KG_PER_LB, m_to_mi
 from cairn_log.domain.bio_resolution import resample_steps_to_bins
 from cairn_log.domain.telemetry_models import dt_to_utc_ms
-from cairn_log.domain.time_windows import iter_utc_hour_bins, local_day_bounds_utc, parse_local_hhmm
+from cairn_log.domain.time_windows import iter_utc_hour_bins, local_day_bounds_utc
 from cairn_log.domain.yaml_io import dump_yaml_text
 
 
@@ -319,24 +320,17 @@ def analyze_trip_energy(
             day_segs.append((s_ms, e_ms, rest_k, act_k))
             all_seg_burns.append((s_ms, e_ms, rest_k, act_k))
 
-        # Map day intake events onto UTC milliseconds for hourly ledger + TEF attribution
-        intake_by_ms: list[tuple[int, float]] = []
-        if plan is not None:
-            trail_unspec = [e for e in plan.intake if e.time_hhmm is None and e.phase == "trail"]
-            t_idx = 0
-            for ev in plan.intake:
-                if ev.time_hhmm:
-                    ev_ms = dt_to_utc_ms(parse_local_hhmm(d_str, ev.time_hhmm, local_tz))
-                elif ev.phase == "pre_hike":
-                    ev_ms = max(d_s_ms, trk_s_ms - 1_800_000)
-                elif ev.phase == "camp":
-                    ev_ms = min(d_e_ms - 1000, trk_e_ms + 3_600_000)
-                else:
-                    t_idx += 1
-                    frac = t_idx / float(len(trail_unspec) + 1)
-                    ev_ms = int(round(trk_s_ms + frac * max(60_000, trk_e_ms - trk_s_ms)))
-                ev_ms = max(d_s_ms, min(d_e_ms - 1, ev_ms))
-                intake_by_ms.append((ev_ms, ev.kcal))
+        # Map day intake events onto UTC milliseconds identically to PackStateTimeline
+        intake_by_ms: list[tuple[int, float]] = (
+            [
+                (ev_ms, ev.kcal)
+                for ev_ms, ev in resolve_day_intake_events_ms(
+                    plan.intake, d_str, local_tz, d_s_ms, d_e_ms, trk_s_ms, trk_e_ms
+                )
+            ]
+            if plan is not None
+            else []
+        )
 
         # Build DST-safe UTC-stepped hourly rows with exact partial-hour trail vs. camp partitioning!
         utc_bins = iter_utc_hour_bins(d_str, local_tz)
@@ -492,7 +486,7 @@ def analyze_trip_energy(
     tot_intake = round(raw_tot_intake, 1)
     return TripEnergyReport(
         trip_slug=cfg.trip_slug,
-        tz_label=cfg.trip.tz_label_for(dates[0]),
+        tz_label=cfg.trip.tz_label_for_dates(dates),
         source_scope=fuel_model.source_scope,
         athlete=ath,
         include_tef=use_tef,

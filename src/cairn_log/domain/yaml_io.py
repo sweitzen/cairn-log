@@ -291,6 +291,16 @@ def load_yaml_file(path: Path) -> Any:
     return parse_yaml_text(raw)
 
 
+def load_yaml_mapping(path: Path, label: str | None = None) -> dict[str, Any]:
+    """Load ``path`` and verify that its top-level YAML structure is a key-value mapping."""
+    loaded = load_yaml_file(path)
+    if not isinstance(loaded, dict):
+        if label:
+            raise ValueError(f"{label} {path} must be a YAML mapping, got {type(loaded).__name__}.")
+        raise ValueError(f"Top-level YAML in {path} must be a mapping.")
+    return loaded
+
+
 def _dump_yaml_fallback(data: Any, indent: int = 0) -> list[str]:
     """Serialize nested mappings, lists, and scalars to clean block YAML lines."""
     pad = "  " * indent
@@ -469,3 +479,16 @@ def coerce_yaml_finite_float(val: Any, label: str) -> float:
     if not math.isfinite(fval):
         raise ValueError(f"Expected a finite number for '{label}', got {val!r}.")
     return fval
+
+
+def coerce_opt_finite_float(val: Any) -> float | None:
+    """Convert ``val`` to a finite ``float``, returning ``None`` on ``None``, booleans, or non-finite values."""
+    if val is None or isinstance(val, bool):
+        return None
+    if not isinstance(val, (int, float, str)):
+        return None
+    try:
+        fval = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return fval if math.isfinite(fval) else None

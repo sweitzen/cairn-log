@@ -220,6 +220,7 @@ Every module and asset inside `src/cairn_log/` belongs to one of the seven archi
 - `src/cairn_log/core/energy.py`
 - `src/cairn_log/core/energy_scenarios.py`
 - `src/cairn_log/core/field_notes.py`
+- `src/cairn_log/core/gpx_alignment.py`
 - `src/cairn_log/core/gpx_io.py`
 - `src/cairn_log/core/ingest.py`
 - `src/cairn_log/core/journal_model.py`
@@ -269,6 +270,7 @@ Every module and asset inside `src/cairn_log/` belongs to one of the seven archi
 - `src/cairn_log/renderers/telemetry_exports.py`
 - `src/cairn_log/services/__init__.py`
 - `src/cairn_log/services/dem.py`
+- `src/cairn_log/services/elevation.py`
 - `src/cairn_log/services/exiftool.py`
 - `src/cairn_log/services/gnis.py`
 - `src/cairn_log/services/google_drive.py`

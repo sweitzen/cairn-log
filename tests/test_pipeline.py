@@ -43,11 +43,11 @@ from cairn_log.config import load_config
 from cairn_log.core.bearings import extract_exif_bearing
 from cairn_log.core.media_io import extract_media_item
 from cairn_log.core.photo_sources import match_exclude_pattern, resolve_photo_sources
-from cairn_log.core.telemetry_db import (
+from cairn_log.core.telemetry_db import TelemetryDB
+from cairn_log.domain.telemetry_models import (
     BioSampleRow,
     BioSleepRow,
     BioStepRow,
-    TelemetryDB,
     WeatherRow,
     dt_to_utc_ms,
 )
@@ -302,13 +302,15 @@ class TestPipelineEndToEnd(unittest.TestCase):
             xlsx_path = trip_dir / "output" / "gpx_tracks.xlsx"
             self.assertTrue(xlsx_path.is_file())
             wb = openpyxl.load_workbook(xlsx_path, read_only=True)
-            self.assertIn("Summary", wb.sheetnames)
-            self.assertIn("Weather_Summary", wb.sheetnames)
-            self.assertIn("Weather_Hourly", wb.sheetnames)
-            self.assertIn("Biometrics_Summary", wb.sheetnames)
-            self.assertIn("Biometrics_Hourly", wb.sheetnames)
-            self.assertIn("Energy_Summary", wb.sheetnames)
-            wb.close()
+            try:
+                self.assertIn("Summary", wb.sheetnames)
+                self.assertIn("Weather_Summary", wb.sheetnames)
+                self.assertIn("Weather_Hourly", wb.sheetnames)
+                self.assertIn("Biometrics_Summary", wb.sheetnames)
+                self.assertIn("Biometrics_Hourly", wb.sheetnames)
+                self.assertIn("Energy_Summary", wb.sheetnames)
+            finally:
+                wb.close()
 
             # Units segmentation: verify REJECT_TEST.jpg excluded & [private] field note stripped by default
             u_c, _, u_e = run_cli_quiet(["units", "--config", str(root / "config.yml")])

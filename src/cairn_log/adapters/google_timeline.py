@@ -14,17 +14,22 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone, tzinfo
 import json
-import math
 from pathlib import Path
 import re
 from typing import Any
 
+from cairn_log.domain.constants import (
+    ORS_PROFILE_DRIVE,
+    ORS_PROFILE_HIKE,
+    TIMELINE_PROFILE_FLY,
+)
 from cairn_log.domain.telemetry_models import (
     TimelineActivity,
     TimelinePoint,
     TimelineVisit,
     parse_iso_utc,
 )
+from cairn_log.domain.yaml_io import coerce_opt_finite_float
 
 DEG_PAIR_RE = re.compile(r"([+-]?\d+(?:\.\d+)?)\s*°?\s*,\s*([+-]?\d+(?:\.\d+)?)\s*°?")
 
@@ -37,17 +42,6 @@ DRIVE_TYPES: frozenset[str] = frozenset({
 })
 FLY_TYPES: frozenset[str] = frozenset({"FLYING", "IN_AIRCRAFT"})
 COARSE_RAW_SOURCES: frozenset[str] = frozenset({"CELL", "UNKNOWN_CELL"})
-
-
-def _opt_finite_float(raw: Any) -> float | None:
-    """Convert ``raw`` to a finite ``float``, returning ``None`` on invalid or non-finite values."""
-    if raw is None or isinstance(raw, bool):
-        return None
-    try:
-        val = float(raw)
-    except (TypeError, ValueError):
-        return None
-    return val if math.isfinite(val) else None
 
 
 @dataclass
@@ -109,16 +103,16 @@ def _parse_e7(lat_e7: Any, lon_e7: Any) -> tuple[float, float] | None:
 
 
 def _map_activity_profile(act_type: str | None) -> str | None:
-    """Map a Google Timeline activity string to ``'foot-hiking'``, ``'driving-car'``, or ``'flying'``."""
+    """Map a Google Timeline activity string to canonical routing profile constants."""
     if not act_type:
         return None
     norm = act_type.strip().upper().replace(" ", "_")
     if norm in HIKE_TYPES:
-        return "foot-hiking"
+        return ORS_PROFILE_HIKE
     if norm in DRIVE_TYPES:
-        return "driving-car"
+        return ORS_PROFILE_DRIVE
     if norm in FLY_TYPES:
-        return "flying"
+        return TIMELINE_PROFILE_FLY
     return None
 
 
@@ -179,7 +173,7 @@ def load_google_timeline(
                     continue
                 pt_utc = parse_iso_utc(entry.get("time"))
                 if pt_utc is None and s_utc is not None:
-                    off_min = _opt_finite_float(entry.get("durationMinutesOffsetFromStartTime"))
+                    off_min = coerce_opt_finite_float(entry.get("durationMinutesOffsetFromStartTime"))
                     pt_utc = s_utc + timedelta(minutes=off_min if off_min is not None else float(idx * 5))
                 if pt_utc is None:
                     continue
@@ -195,7 +189,7 @@ def load_google_timeline(
             ll = _parse_latlng_str((top.get("placeLocation") or {}).get("latLng") or top.get("placeLocation"))
             if ll is not None:
                 sem = str(top.get("semanticType") or "").strip() or None
-                prob = _opt_finite_float(visit.get("probability"))
+                prob = coerce_opt_finite_float(visit.get("probability"))
                 for d_str in _iter_spanned_dates(s_utc, e_utc, local_tz):
                     if _want_date(d_str):
                         _day(d_str).visits.append(
@@ -217,8 +211,8 @@ def load_google_timeline(
             prof = _map_activity_profile(act_type)
             s_ll = _parse_latlng_str((act.get("start") or {}).get("latLng") or act.get("start"))
             e_ll = _parse_latlng_str((act.get("end") or {}).get("latLng") or act.get("end"))
-            dist_m = _opt_finite_float(act.get("distanceMeters"))
-            prob = _opt_finite_float(top.get("probability"))
+            dist_m = coerce_opt_finite_float(act.get("distanceMeters"))
+            prob = coerce_opt_finite_float(top.get("probability"))
 
             for d_str in _iter_spanned_dates(s_utc, e_utc, local_tz):
                 if _want_date(d_str):
@@ -265,8 +259,8 @@ def load_google_timeline(
                 if src_tag in COARSE_RAW_SOURCES:
                     dropped_src += 1
                     continue
-                acc_mm = _opt_finite_float(pos.get("accuracyMm"))
-                acc = (acc_mm / 1000.0) if acc_mm is not None else _opt_finite_float(pos.get("accuracyMeters"))
+                acc_mm = coerce_opt_finite_float(pos.get("accuracyMm"))
+                acc = (acc_mm / 1000.0) if acc_mm is not None else coerce_opt_finite_float(pos.get("accuracyMeters"))
                 if acc is not None and acc > max_accuracy_m:
                     dropped_acc += 1
                     continue
@@ -276,7 +270,7 @@ def load_google_timeline(
                     continue
                 d_str = t_u.astimezone(local_tz).strftime("%Y-%m-%d")
                 if _want_date(d_str):
-                    ele_m = _opt_finite_float(pos.get("altitudeMeters"))
+                    ele_m = coerce_opt_finite_float(pos.get("altitudeMeters"))
                     _day(d_str).points.append(
                         TimelinePoint(lat=ll[0], lon=ll[1], time_utc=t_u, ele_m=ele_m, accuracy_m=acc, source="raw_signal")
                     )
@@ -286,7 +280,7 @@ def load_google_timeline(
             for loc in payload["locations"]:
                 if not isinstance(loc, dict):
                     continue
-                acc = _opt_finite_float(loc.get("accuracy"))
+                acc = coerce_opt_finite_float(loc.get("accuracy"))
                 if acc is not None and acc > max_accuracy_m:
                     dropped_acc += 1
                     continue
@@ -296,7 +290,7 @@ def load_google_timeline(
                     continue
                 d_str = t_u.astimezone(local_tz).strftime("%Y-%m-%d")
                 if _want_date(d_str):
-                    ele_m = _opt_finite_float(loc.get("altitude"))
+                    ele_m = coerce_opt_finite_float(loc.get("altitude"))
                     _day(d_str).points.append(
                         TimelinePoint(lat=ll[0], lon=ll[1], time_utc=t_u, ele_m=ele_m, accuracy_m=acc, source="takeout_record")
                     )
@@ -399,7 +393,7 @@ def _extract_time_and_offset_min(
     dt_utc = parse_iso_utc(raw_time)
     if dt_utc is None:
         return None
-    off_f = _opt_finite_float(raw_offset_min)
+    off_f = coerce_opt_finite_float(raw_offset_min)
     if off_f is not None and -840.0 <= off_f <= 840.0:
         return dt_utc, int(round(off_f))
     if isinstance(raw_time, str):

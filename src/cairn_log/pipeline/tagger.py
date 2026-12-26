@@ -10,13 +10,12 @@ UTF-8 captions, titles, and tags into JPEG/HEIC/PNG/MP4/MOV copies and map cards
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
 from pathlib import Path
-import re
 import shutil
 from typing import Any
 
 from cairn_log.config import CairnConfig, save_resolved_config
+from cairn_log.core.day_selectors import select_date_strings
 from cairn_log.core.descriptions import (
     load_descriptions_map,
     validate_unit_description,
@@ -26,11 +25,8 @@ from cairn_log.core.summaries import (
     load_day_summaries_map,
     validate_day_summary,
 )
-from cairn_log.core.trip_plan import select_date_strings
-from cairn_log.domain.constants import ISO_DATE_DIR_RE, UNIT_FOLDER_RE
+from cairn_log.domain.constants import ISO_DATE_DIR_RE, OVERVIEW_MAP_RE, UNIT_FOLDER_RE
 from cairn_log.domain.geo import extract_date_str
-
-OVERVIEW_MAP_RE = re.compile(r"^Day(\d+)_overview_map\.jpg$", re.IGNORECASE)
 from cairn_log.services.exiftool import (
     build_exiftool_record,
     resolve_exiftool_binary,
@@ -83,14 +79,10 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
 
 def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     """Execute ``cairn tag`` validation and ExifTool batch metadata writing."""
-    active_cfg = cfg
-    path_updates: dict[str, Any] = {}
-    if args.descriptions_dir is not None:
-        path_updates["descriptions_dir"] = Path(args.descriptions_dir).resolve()
-    if args.out_dir is not None:
-        path_updates["output_dir"] = Path(args.out_dir).resolve()
-    if path_updates:
-        active_cfg = replace(active_cfg, paths=replace(active_cfg.paths, **path_updates))
+    active_cfg = cfg.with_paths(
+        descriptions_dir=Path(args.descriptions_dir).resolve() if args.descriptions_dir is not None else None,
+        output_dir=Path(args.out_dir).resolve() if args.out_dir is not None else None,
+    )
 
     out_root = active_cfg.paths.output_dir
     if not out_root.is_dir():
