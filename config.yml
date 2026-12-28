@@ -162,21 +162,21 @@ photo_gpx:
   timeline_clip_to_photos_min: null
 
 story_units:
-  target_min_items: 4
-  target_ideal_low: 6
-  target_ideal_high: 10
-  max_items_per_unit: 10
-  hard_break_minutes: 25.0
-  hard_break_miles: 0.45
-  hard_break_ele_ft: 300.0
-  burst_merge_seconds: 90.0
-  burst_merge_feet: 75.0
+  target_min_items: 6
+  target_ideal_low: 12
+  target_ideal_high: 24
+  max_items_per_unit: 24
+  hard_break_minutes: 90.0
+  hard_break_miles: 5.0
+  hard_break_ele_ft: 3000.0
+  burst_merge_seconds: 0.0
+  burst_merge_feet: 50.0
   offsite_distance_miles: 1.0
-  boundary_reward_scale: 5.0
-  w_time: 1.0
-  w_dist: 1.3
-  w_ele: 1.0
-  w_phase: 3.0
+  boundary_reward_scale: 1.0
+  w_time: 1.4
+  w_dist: 4.0
+  w_ele: 0.0
+  w_phase: 6.0
   waypoint_match_feet: 600.0
   copy_descriptions_to_review: false
   include_field_notes: true

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+import math
 from pathlib import Path
 from typing import Any
 
@@ -119,38 +120,54 @@ def effective_coords(item: dict[str, Any]) -> tuple[float | None, float | None, 
 
 
 def gap_metrics(prev_item: dict[str, Any], next_item: dict[str, Any], cfg: CairnConfig) -> dict[str, Any]:
-    """Compute time, distance, elevation, and burst/hard-break flags between adjacent frames."""
+    """Compute time, trail/spatial distance, elevation, and boundary reward between adjacent frames."""
     su = cfg.story_units
     dt_sec = max(0.0, float(next_item["ts"] - prev_item["ts"]))
     dt_min = dt_sec / 60.0
 
+    phase_prev = prev_item.get("phase")
+    phase_next = next_item.get("phase")
+    phase_changed = phase_prev != phase_next
+
     lat1, lon1, _ = effective_coords(prev_item)
     lat2, lon2, _ = effective_coords(next_item)
-    if lat1 is not None and lon1 is not None and lat2 is not None and lon2 is not None:
+    cum_delta_mi = abs(float(next_item.get("cum_mi", 0.0)) - float(prev_item.get("cum_mi", 0.0)))
+
+    if phase_prev == "TRACK" and phase_next == "TRACK":
+        dist_mi = cum_delta_mi
+        if lat1 is not None and lon1 is not None and lat2 is not None and lon2 is not None:
+            dist_ft = m_to_ft(haversine_m(lat1, lon1, lat2, lon2))
+        else:
+            dist_ft = dist_mi * FT_PER_MI
+    elif lat1 is not None and lon1 is not None and lat2 is not None and lon2 is not None:
         d_m = haversine_m(lat1, lon1, lat2, lon2)
         dist_ft = m_to_ft(d_m)
-        dist_mi = max(m_to_mi(d_m), abs(float(next_item.get("cum_mi", 0.0)) - float(prev_item.get("cum_mi", 0.0))))
+        dist_mi = max(m_to_mi(d_m), cum_delta_mi)
     else:
-        dist_mi = abs(float(next_item.get("cum_mi", 0.0)) - float(prev_item.get("cum_mi", 0.0)))
+        dist_mi = cum_delta_mi
         dist_ft = dist_mi * FT_PER_MI
 
     e1 = prev_item.get("ele_ft")
     e2 = next_item.get("ele_ft")
     de_ft = abs(float(e2) - float(e1)) if (e1 is not None and e2 is not None) else 0.0
-    phase_changed = prev_item.get("phase") != next_item.get("phase")
 
-    is_burst = (dt_sec <= su.burst_merge_seconds) and (dist_ft <= su.burst_merge_feet) and (not phase_changed)
+    is_burst = (
+        su.burst_merge_seconds > 0.0
+        and dt_sec <= su.burst_merge_seconds
+        and dist_ft <= su.burst_merge_feet
+        and not phase_changed
+    )
     is_hard_break = (
-        phase_changed
-        or (dt_min >= su.hard_break_minutes)
+        (dt_min >= su.hard_break_minutes)
         or (dist_mi >= su.hard_break_miles)
         or (de_ft >= su.hard_break_ele_ft)
     )
     score = (
-        su.w_time * (dt_min / max(1.0, su.hard_break_minutes))
-        + su.w_dist * (dist_mi / max(0.01, su.hard_break_miles))
+        su.w_time * math.log1p(dt_min)
+        + su.w_dist * min(dist_mi, 1.5)
         + su.w_ele * (de_ft / max(10.0, su.hard_break_ele_ft))
         + (su.w_phase if phase_changed else 0.0)
+        + (14.0 if is_hard_break else 0.0)
     )
     return {
         "dt_sec": dt_sec,
@@ -172,46 +189,68 @@ def _partition_items_dp(items: list[dict[str, Any]], cfg: CairnConfig) -> list[l
         return []
     su = cfg.story_units
     max_sz = max(1, su.max_items_per_unit)
-    if n <= max_sz:
-        gaps = [gap_metrics(items[i], items[i + 1], cfg) for i in range(n - 1)]
-        if not any(g["is_hard_break"] for g in gaps) or n < su.target_min_items * 2:
-            return [items]
+    min_sz = min(max_sz, max(1, su.target_min_items))
+    iso_min_sz = min(min_sz, max(1, min_sz // 2))
+    ideal_low = min(max_sz, max(min_sz, su.target_ideal_low))
+    ideal_high = min(max_sz, max(ideal_low, su.target_ideal_high))
 
     gaps = [gap_metrics(items[i], items[i + 1], cfg) for i in range(n - 1)]
 
     def _size_cost(sz: int) -> float:
-        """Compute soft penalty for deviating from ``[target_ideal_low, target_ideal_high]``."""
-        if su.target_ideal_low <= sz <= su.target_ideal_high:
-            return 0.0
-        if sz >= su.target_min_items:
-            return 1.2 * min(abs(sz - su.target_ideal_low), abs(sz - su.target_ideal_high))
-        return 6.0 + 3.5 * (su.target_min_items - sz)
+        """Compute soft penalty for deviating below ``target_ideal_high`` and ``target_ideal_low``."""
+        if sz >= ideal_low:
+            return 0.08 * max(0, ideal_high - sz)
+        if sz >= min_sz:
+            return 0.08 * (ideal_high - ideal_low) + 0.65 * (ideal_low - sz)
+        base_under = 0.08 * (ideal_high - ideal_low) + 0.65 * (ideal_low - min_sz)
+        return max(4.5, base_under) + 1.0 * (min_sz - sz)
 
+    unit_base_cost = 10.5
     inf = float("inf")
     dp = [inf] * (n + 1)
-    prev_idx = [0] * (n + 1)
+    prev_idx = [-1] * (n + 1)
     dp[0] = 0.0
 
     for end in range(1, n + 1):
         lo_start = max(0, end - max_sz)
+        right_is_large = (end == n) or gaps[end - 1]["is_hard_break"]
         for start in range(lo_start, end):
             if dp[start] == inf:
                 continue
             sz = end - start
-            cost = _size_cost(sz)
-            for k in range(start, end - 1):
-                if gaps[k]["is_hard_break"]:
-                    cost += 7.5
+            left_is_large = (start == 0) or gaps[start - 1]["is_hard_break"]
+            is_isolated = left_is_large and right_is_large
+            is_whole_day = start == 0 and end == n
+            if sz < min_sz and not (is_isolated and sz >= iso_min_sz) and not is_whole_day:
+                continue
+
+            cost = unit_base_cost + _size_cost(sz)
             if start > 0:
                 bnd = gaps[start - 1]
                 if bnd["is_burst"]:
                     cost += 25.0
                 else:
-                    cost -= su.boundary_reward_scale * min(3.5, bnd["boundary_score"])
+                    cost -= su.boundary_reward_scale * bnd["boundary_score"]
             cand = dp[start] + cost
             if cand < dp[end]:
                 dp[end] = cand
                 prev_idx[end] = start
+
+    if dp[n] == inf:
+        dp = [inf] * (n + 1)
+        prev_idx = [0] * (n + 1)
+        dp[0] = 0.0
+        for end in range(1, n + 1):
+            for start in range(max(0, end - max_sz), end):
+                if dp[start] == inf:
+                    continue
+                cost = unit_base_cost + _size_cost(end - start)
+                if start > 0:
+                    bnd = gaps[start - 1]
+                    cost += 25.0 if bnd["is_burst"] else (-su.boundary_reward_scale * bnd["boundary_score"])
+                if dp[start] + cost < dp[end]:
+                    dp[end] = dp[start] + cost
+                    prev_idx[end] = start
 
     groups: list[list[dict[str, Any]]] = []
     cur = n

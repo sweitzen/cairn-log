@@ -37,7 +37,7 @@ from cairn_log.core.route_synth import export_garmin_track_to_gpx
 from cairn_log.core.telemetry_db import TelemetryDB
 from cairn_log.core.tz_history import resolve_combined_tz_windows
 from cairn_log.domain.telemetry_models import IngestLogRecord
-from cairn_log.domain.time_windows import is_utc_timezone_name
+from cairn_log.domain.time_windows import parse_tz_window_spec
 
 
 @dataclass
@@ -179,7 +179,7 @@ def ingest_telemetry_sources(
     *,
     sources: list[Path] | None = None,
     device_override: str | None = None,
-    tz_window_specs: list[str] | tuple[str, ...] = (),
+    tz_window_specs: list[str] | tuple[str, ...] | None = (),
     use_timeline_tz: bool = True,
     export_gpx_dir: Path | None = None,
     force: bool = False,
@@ -187,14 +187,8 @@ def ingest_telemetry_sources(
 ) -> IngestSummary:
     """Auto-detect and ingest vendor telemetry archives into ``cfg.paths.shared_telemetry_db``."""
     db_path = cfg.paths.shared_telemetry_db
-    wx_windows, wx_tz_sources = resolve_combined_tz_windows(
-        cfg,
-        cli_specs=tz_window_specs,
-        use_timeline=use_timeline_tz,
-        base_tz=cfg.weather.export_tz,
-        config_specs=(),
-        include_auto_timeline=not is_utc_timezone_name(cfg.weather.export_timezone),
-    )
+    wx_windows = [parse_tz_window_spec(spec) for spec in (tz_window_specs or ())]
+    wx_tz_sources = [f"CLI ({len(wx_windows)})"] if wx_windows else []
     lr_windows, lr_tz_sources = resolve_combined_tz_windows(
         cfg,
         cli_specs=tz_window_specs,

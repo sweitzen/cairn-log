@@ -46,7 +46,7 @@ This guide walks through the end-to-end `cairn-log` lifecycle from raw camera di
    ```bash
    cairn units --all
    ```
-   Dynamic programming partitions each day's chronological media stream into 4–10 item Story Units (`output/<YYYY-MM-DD>/DayXX_YY/`), renders numbered contact sheets (`output/<YYYY-MM-DD>/_review/DayXX_YY_sheet.jpg`), and writes `output/<YYYY-MM-DD>/_review/manifest.md` combining per-item timestamps/coordinates/bearings with trail mileage, elevation gain/loss, weather, biometrics, energy/pack load, and matched `field_notes.md` bullets.
+   Dynamic programming partitions each day's chronological media stream into 6–24 item Story Units (`output/<YYYY-MM-DD>/DayXX_YY/`), renders numbered contact sheets (`output/<YYYY-MM-DD>/_review/DayXX_YY_sheet.jpg`), and writes `output/<YYYY-MM-DD>/_review/manifest.md` combining per-item timestamps/coordinates/bearings with trail mileage, elevation gain/loss, weather, biometrics, energy/pack load, and matched `field_notes.md` bullets.
 3. **Manual split & cull refinement (`cairn sync-splits` & `manual_splits`):**
    - You can freely move, split, merge, or delete media copies directly inside `output/<YYYY-MM-DD>/DayXX_YY/`.
    - Run `cairn sync-splits` to recompute unit bounds and regenerate `manifest.md` and contact sheets from your edited folders.

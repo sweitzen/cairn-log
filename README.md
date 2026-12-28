@@ -77,7 +77,7 @@ cairn biometrics --trip 2026-08_alpine-loop
 cairn energy --trip 2026-08_alpine-loop
 cairn excel --trip 2026-08_alpine-loop
 
-# Segment daily media into 4-10 item Story Units, render USGS 3DEP topo maps, tag XMP, and publish
+# Segment daily media into 6-24 item Story Units, render USGS 3DEP topo maps, tag XMP, and publish
 cairn units --trip 2026-08_alpine-loop
 cairn maps --trip 2026-08_alpine-loop
 cairn tag --trip 2026-08_alpine-loop
@@ -101,7 +101,7 @@ cairn archive --trip 2026-08_alpine-loop
 | `cairn weather` | Trip | Compute Magnus-Tetens psychrometrics, sensor calibration, and tent microclimates |
 | `cairn biometrics` | Trip | Resolve multi-source steps, terrain-grade stride, HR, sleep, and CGM metrics |
 | `cairn energy` | Trip | Run Looney LCDA + Keytel HR metabolic model (`scenario` & `sweep` subcommands) |
-| `cairn units` | Trip | Segment days into 4-10 item Story Units, contact sheets, and `manifest.md` packages |
+| `cairn units` | Trip | Segment days into 6-24 item Story Units, contact sheets, and `manifest.md` packages |
 | `cairn sync-splits` | Trip | Re-index `manifest.md` and contact sheets after manual folder edits in `output/` |
 | `cairn bundle` | Trip | Concatenate unit descriptions or day/trip summaries into a single review Markdown file |
 | `cairn unbundle` | Trip | Unpack a delimiter-wrapped Markdown bundle back into `descriptions/` |

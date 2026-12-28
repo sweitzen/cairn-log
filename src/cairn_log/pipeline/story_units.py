@@ -4,7 +4,7 @@ cairn-log :: Story Unit Segmentation, Split Sync & Narrative Bundling (`story_un
 
 Implements ``cairn units``, ``cairn sync-splits``, ``cairn bundle``, and
 ``cairn unbundle``:
-  - Dynamic-programming segmentation of daily media into 4–10 item Story Units
+  - Dynamic-programming segmentation of daily media into 6–24 item Story Units
   - ``manifest.md`` review packages with weather, biometrics, energy, and field notes
   - Pillow thumbnail contact sheets (``DayXX_YY_sheet.jpg``)
   - Manual split re-indexing (``sync-splits``) and single-file Markdown bundling

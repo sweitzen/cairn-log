@@ -130,7 +130,7 @@ def build_cli_parser() -> tuple[TrackingArgumentParser, dict[str, HandlerFn]]:
     _reg("weather", "Analyze dual/single thermo-hygrometer psychrometrics and tent microclimates.", weather_log.add_cli_arguments, weather_log.run)
     _reg("biometrics", "Analyze multi-source steps, terrain-grade stride, HR, sleep, and LibreView CGM.", biometrics_log.add_cli_arguments, biometrics_log.run)
     _reg("energy", "Model Looney LCDA metabolic energy expenditure, pack mass, scenarios, and sweeps.", energy_log.add_cli_arguments, energy_log.run)
-    _reg("units", "Segment trip days into 4-10 item Story Units, contact sheets, and manifest.md packages.", story_units.add_units_arguments, story_units.run_units)
+    _reg("units", "Segment trip days into 6-24 item Story Units, contact sheets, and manifest.md packages.", story_units.add_units_arguments, story_units.run_units)
     _reg("sync-splits", "Re-index Story Unit manifests and contact sheets after manual folder splits/culls.", story_units.add_sync_splits_arguments, story_units.run_sync_splits)
     _reg("bundle", "Concatenate unit description or summary Markdown files into a single review bundle.", story_units.add_bundle_arguments, story_units.run_bundle)
     _reg("unbundle", "Unpack a single-file Markdown review bundle back into descriptions/.", story_units.add_unbundle_arguments, story_units.run_unbundle)

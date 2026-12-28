@@ -157,7 +157,6 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
                 disk_filenames=disk_names,
                 iptc_max_bytes=tg.iptc_max_bytes,
                 instagram_max_chars=tg.instagram_max_chars,
-                check_story_iptc=unit_map.is_file(),
             )
             errors.extend(u_errs)
             warnings.extend(u_warns)
@@ -179,6 +178,7 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
                         tags=desc.tags,
                         write_title=write_title,
                         write_tags=write_tags,
+                        iptc_max_bytes=tg.iptc_max_bytes,
                     )
                 )
 
@@ -191,6 +191,7 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
                         tags=desc.tags,
                         write_title=write_title,
                         write_tags=write_tags,
+                        iptc_max_bytes=tg.iptc_max_bytes,
                     )
                 )
 
@@ -220,6 +221,7 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
                             tags=dsum.tags,
                             write_title=write_title,
                             write_tags=write_tags,
+                            iptc_max_bytes=tg.iptc_max_bytes,
                         )
                     )
 

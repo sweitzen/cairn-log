@@ -30,7 +30,7 @@ from cairn_log.core.route_synth import (
     write_synthesized_gpx,
 )
 from cairn_log.core.trip_plan import scan_localized_media
-from cairn_log.domain.geo import ft_to_m
+from cairn_log.domain.geo import extract_date_str, ft_to_m
 
 
 def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
@@ -128,14 +128,20 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
             include_raw_signals=active_cfg.photo_gpx.timeline_include_raw_signals,
             max_accuracy_m=active_cfg.photo_gpx.timeline_max_accuracy_m,
         )
+        explicit_iso_days = {
+            str(tok).strip()
+            for tok in (args.day or ())
+            if extract_date_str(str(tok).strip()) == str(tok).strip()
+        }
         tl_days = dict(tl_res.days_by_date)
         for d_str, t_day in tl_days.items():
-            if not args.day and not in_date_range(d_str, scan.plan.date_range):
+            is_explicit_iso = d_str in explicit_iso_days
+            if not is_explicit_iso and not in_date_range(d_str, scan.plan.date_range):
                 continue
             if (
                 anchors_by_date
                 and d_str not in anchors_by_date
-                and not (args.day or active_cfg.photo_gpx.timeline_allow_photo_free_days)
+                and not (is_explicit_iso or active_cfg.photo_gpx.timeline_allow_photo_free_days)
             ):
                 continue
             filtered_tl = filter_day_timeline_points(t_day, photo_ts_by_date.get(d_str, []), active_cfg)
@@ -188,7 +194,13 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
             f"({len(stops)} stop(s), {len(pts)} trackpoint(s), {routed_n}/{len(legs)} ORS legs)"
         )
 
-    if written > 0:
+    out_dir_resolved = out_dir.resolve()
+    in_trip_workspace = (
+        active_cfg.trip_root is None
+        or out_dir_resolved.is_relative_to(active_cfg.trip_root.resolve())
+        or out_dir_resolved.is_relative_to(active_cfg.paths.output_dir.resolve())
+    )
+    if written > 0 and in_trip_workspace:
         save_resolved_config(active_cfg, "synth")
     print(f"Synthesized {written} daily GPX file(s) in {out_dir}.")
     return 0

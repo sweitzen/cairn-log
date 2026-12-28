@@ -35,6 +35,16 @@ LOWERCASE_CONNECTORS: frozenset[str] = frozenset({"to", "via", "and", "of", "the
 PREFIX_STRIP_RE = re.compile(r"^(?:onx|garmin|synth|photo)[-_]+", re.IGNORECASE)
 DATE_STRIP_RE = re.compile(r"^(?:20\d{2}[-_]?\d{2}[-_]?\d{2})[-_]*")
 MODE_SUFFIX_RE = re.compile(r"[-_]+(?:routed|breadcrumb)$", re.IGNORECASE)
+GENERIC_TRK_NAME_RE = re.compile(
+    r"^(?:"
+    r".*(?:photo (?:routed|breadcrumb) track|synthesized route).*"
+    r"|track(?:\s*(?:#?\d+|log|\d{1,4}[/-]\d{1,2}[/-]\d{1,4}).*)?"
+    r"|(?:active|current|saved)\s+(?:log|track)(?:\s+.*)?"
+    r"|untitled(?:\s+.*)?"
+    r"|\d{1,4}[/-]\d{1,2}[/-]\d{1,4}(?:[T\s]+\d{1,2}:\d{2}(?::\d{2})?)?"
+    r")$",
+    re.IGNORECASE,
+)
 
 
 def pretty_route_title(filename_or_title: str) -> str:
@@ -353,9 +363,10 @@ def load_gpx_file(path: Path, cfg: CairnConfig) -> dict[str, Any]:
             )
 
     pretty_from_file = pretty_route_title(path.name)
-    if first_trk_name and not re.search(r"(?:photo (?:routed|breadcrumb) track|synthesized route)", first_trk_name, re.IGNORECASE):
+    if first_trk_name and not GENERIC_TRK_NAME_RE.match(first_trk_name):
         if first_trk_name.lower().endswith(".gpx") or "-" in first_trk_name or "_" in first_trk_name:
-            route_title = pretty_route_title(first_trk_name)
+            cand_title = pretty_route_title(first_trk_name)
+            route_title = pretty_from_file if (cand_title == "Route Track" and pretty_from_file != "Route Track") else cand_title
         else:
             route_title = first_trk_name
     else:

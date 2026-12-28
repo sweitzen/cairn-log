@@ -17,7 +17,9 @@ import subprocess
 import tempfile
 from typing import Any
 
-from cairn_log.domain.constants import DEFAULT_VIDEO_EXTS
+from cairn_log.domain.constants import DEFAULT_IPTC_MAX_BYTES, DEFAULT_VIDEO_EXTS
+
+IPTC_OBJECT_NAME_MAX_BYTES = 64
 
 VIDEO_EXTS: frozenset[str] = frozenset(DEFAULT_VIDEO_EXTS)
 JPEG_EXTS: frozenset[str] = frozenset({".jpg", ".jpeg"})
@@ -73,6 +75,7 @@ def build_exiftool_record(
     tags: list[str] | tuple[str, ...] = (),
     write_title: bool = True,
     write_tags: bool = True,
+    iptc_max_bytes: int = DEFAULT_IPTC_MAX_BYTES,
 ) -> dict[str, Any]:
     """Construct a format-aware ExifTool ``-json`` record for ``media_path``."""
     ext = media_path.suffix.lower()
@@ -95,20 +98,27 @@ def build_exiftool_record(
         return rec
 
     if ext in JPEG_EXTS:
-        rec["IPTC:CodedCharacterSet"] = "UTF8"
         rec["XMP-dc:Description"] = caption
-        rec["IPTC:Caption-Abstract"] = caption
         rec["EXIF:ImageDescription"] = caption
         rec["EXIF:XPComment"] = caption
+        has_iptc = False
+        if len(caption.encode("utf-8")) <= iptc_max_bytes:
+            rec["IPTC:Caption-Abstract"] = caption
+            has_iptc = True
         if write_title and title:
             rec["XMP-dc:Title"] = title
-            rec["IPTC:ObjectName"] = title
             rec["EXIF:XPTitle"] = title
             rec["EXIF:XPSubject"] = title
+            if len(title.encode("utf-8")) <= IPTC_OBJECT_NAME_MAX_BYTES:
+                rec["IPTC:ObjectName"] = title
+                has_iptc = True
         if write_tags and clean_tags:
             rec["XMP-dc:Subject"] = clean_tags
             rec["IPTC:Keywords"] = clean_tags
             rec["EXIF:XPKeywords"] = ";".join(clean_tags)
+            has_iptc = True
+        if has_iptc:
+            rec["IPTC:CodedCharacterSet"] = "UTF8"
         return rec
 
     if ext in TIFF_EXTS:
