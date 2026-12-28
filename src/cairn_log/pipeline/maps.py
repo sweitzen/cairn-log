@@ -41,7 +41,7 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--basemap",
         default=None,
-        help="Basemap preset override (usgs_imagery_topo, usgs_topo, esri_hybrid, opentopomap/opentopo, offline_grid).",
+        help="Basemap preset override (esri_topo_hybrid, usgs_imagery_topo, usgs_topo, esri_hybrid, opentopomap/opentopo, offline_grid).",
     )
     parser.add_argument(
         "--contour-mode",

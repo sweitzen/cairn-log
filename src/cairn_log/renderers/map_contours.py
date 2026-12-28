@@ -55,7 +55,7 @@ def draw_dem_contours(
         return []
 
     minor_step, index_step = _choose_contour_interval_ft(span_ft, is_overview=is_overview)
-    draw_minor = (mp.contour_mode == "full") or (mp.contour_mode == "auto" and not is_overview and span_ft <= 2400.0)
+    draw_minor = (mp.contour_mode == "full") or (mp.contour_mode == "auto" and span_ft <= 8000.0)
 
     xs = np.linspace(xmin, xmax, cols)
     ys = np.linspace(ymax, ymin, rows)

@@ -42,7 +42,7 @@ excel_upload:
   drive_folder_id: null
 
 maps:
-  basemap: "usgs_imagery_topo"
+  basemap: "esri_topo_hybrid"
   contour_mode: "auto"
   include_day_overview: true
   include_elevation_profile: true

@@ -199,7 +199,7 @@ excel_upload:
   include_waypoints_sheet: true
 
 maps:
-  basemap: "usgs_imagery_topo"
+  basemap: "esri_topo_hybrid"
   show_gnis_features: true
   contour_source: "3dep_dem"
   contour_mode: "auto"
@@ -214,10 +214,10 @@ maps:
   output_subdir: "_maps"
   archive_source_gpx: false
   width_px: 1600
-  height_px: 1100
+  height_px: 1200
   dpi: 150
   jpeg_quality: 90
-  min_unit_span_mi: 0.18
+  min_unit_span_mi: 0.35
   pin_cluster_px: 26
   include_day_overview: true
   include_elevation_profile: true

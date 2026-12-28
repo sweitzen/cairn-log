@@ -66,7 +66,7 @@ This guide walks through the end-to-end `cairn-log` lifecycle from raw camera di
 cairn maps --all --export-gpx
 ```
 
-Renders `output/<YYYY-MM-DD>/_maps/DayXX_overview_map.jpg` and `DayXX_YY_map.jpg` using cached basemap tiles (`usgs_imagery_topo`, `usgs_topo`, `esri_hybrid`, `opentopomap`, or `offline_grid`), USGS 3DEP 10 m DEM vector contours with collision-avoiding elevation labels, USGS GNIS summits/canyons/springs + `waypoints.csv` landmarks, screen-space clustered badges, and optional onX Backcountry GPX 1.1 exports (`--export-gpx`).
+Renders `output/<YYYY-MM-DD>/_maps/DayXX_overview_map.jpg` and `DayXX_YY_map.jpg` using cached basemap tiles (`esri_topo_hybrid`, `usgs_imagery_topo`, `usgs_topo`, `esri_hybrid`, `opentopomap`, or `offline_grid`), USGS 3DEP 10 m DEM vector contours with collision-avoiding elevation labels, USGS GNIS summits/canyons/springs + `waypoints.csv` landmarks, screen-space clustered badges, and optional onX Backcountry GPX 1.1 exports (`--export-gpx`).
 
 - **3-Tier Camera Viewing-Direction Wedges (`core/bearings.py`):** Each plotted photo pin resolves its field-of-view wedge in strict priority order:
   1. **Tier 1 — EXIF `GPSImgDirection`:** Hardware electronic compass bearing embedded by the camera/phone.

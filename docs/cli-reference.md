@@ -427,7 +427,7 @@ Renders dark-slate publication topographic map cards under `output/<YYYY-MM-DD>/
 | `--all` | Render maps for all discovered trip days. |
 | `--unit` | Render only specific Story Unit IDs, such as `Day01_02` (repeatable). |
 | `--out-dir` | Override base output directory (default: `trips/<slug>/output/`). |
-| `--basemap` | Basemap preset override (`usgs_imagery_topo`, `usgs_topo`, `esri_hybrid`, `opentopomap`/`opentopo`, `offline_grid`). |
+| `--basemap` | Basemap preset override (`esri_topo_hybrid`, `usgs_imagery_topo`, `usgs_topo`, `esri_hybrid`, `opentopomap`/`opentopo`, `offline_grid`). |
 | `--contour-mode` | USGS 3DEP DEM contour density mode override (`auto`, `index`, `full`, `off`). |
 | `--overview` | Render `DayXX_overview_map.jpg` full-day route cards. |
 | `--no-overview` | Skip rendering `DayXX_overview_map.jpg` cards. |

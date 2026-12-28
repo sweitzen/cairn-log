@@ -519,7 +519,12 @@ def render_unit_map(
             Line2D([0], [0], marker="o", color="none", markerfacecolor=mp.pin_photo_color, markeredgecolor="#FFFFFF", markersize=7.5, label="Photo Pin"),
         ]
         if len(u_slice) >= 2:
-            unit_handles.insert(0, Line2D([0], [0], color=mp.track_highlight_color, linewidth=3.0, label="Unit Track"))
+            unit_handles = [
+                Line2D([0], [0], color=mp.track_highlight_color, linewidth=3.0, label="Unit Track"),
+                Line2D([0], [0], marker="o", color="none", markerfacecolor=START_PIN_HEX, markeredgecolor="#FFFFFF", markersize=7.5, label="Unit Start"),
+                Line2D([0], [0], marker="o", color="none", markerfacecolor=END_PIN_HEX, markeredgecolor="#FFFFFF", markersize=7.5, label="Unit End"),
+                *unit_handles,
+            ]
         if any(cl.has_video for cl in clusters):
             unit_handles.append(Line2D([0], [0], marker="o", color="none", markerfacecolor=mp.pin_video_color, markeredgecolor="#FFFFFF", markersize=7.5, label="Incl. Video"))
         if total_wedges > 0:

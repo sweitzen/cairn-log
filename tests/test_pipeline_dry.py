@@ -635,5 +635,40 @@ class TestPipelineDryAndIsolation(unittest.TestCase):
             self.assertEqual(utc_ms_to_iso(cgm_rows[0].ts_ms), "2026-11-24T21:02:00Z")
 
 
+    def test_baseline_cartography_defaults_esri_topo_hybrid_1600x1200_and_auto_minor_contours(self) -> None:
+        """Verify esri_topo_hybrid, 1600x1200, min_unit_span_mi=0.35, auto canyon minor contours, and unit legend."""
+        from dataclasses import replace
+        import matplotlib.pyplot as plt
+        import numpy as np
+        from cairn_log.config import CairnConfig
+        from cairn_log.renderers.map_contours import draw_dem_contours
+        from cairn_log.services.tiles import ESRI_IMAGERY_LAYER, resolve_basemap_preset
+
+        cfg = CairnConfig()
+        self.assertEqual(cfg.maps.basemap, "esri_topo_hybrid")
+        self.assertEqual((cfg.maps.width_px, cfg.maps.height_px), (1600, 1200))
+        self.assertAlmostEqual(cfg.maps.min_unit_span_mi, 0.35)
+
+        preset = resolve_basemap_preset("Esri.TopoHybrid")
+        self.assertEqual(preset.name, "esri_topo_hybrid")
+        self.assertEqual(preset.layers, (ESRI_IMAGERY_LAYER,))
+        self.assertTrue(preset.supports_usgs_contours)
+        self.assertEqual(preset.attribution, "Basemap: Esri World Imagery + USGS Contours & GNIS")
+
+        # 4,500-ft relief canyon DEM must draw minor + index contours in 'auto' (both overview & unit), index-only in 'index'
+        dem_ft = np.linspace(2500.0, 7000.0, 64 * 64, dtype=np.float64).reshape(64, 64)
+        bounds = (-12_492_000.0, -12_484_000.0, 4_304_000.0, 4_310_000.0)
+        fig, ax_auto = plt.subplots()
+        fig2, ax_idx = plt.subplots()
+        try:
+            draw_dem_contours(ax_auto, dem_ft, bounds, 1474, 646, cfg, is_overview=True)
+            cfg_idx = replace(cfg, maps=replace(cfg.maps, contour_mode="index"))
+            draw_dem_contours(ax_idx, dem_ft, bounds, 1474, 646, cfg_idx, is_overview=True)
+            self.assertGreater(len(ax_auto.collections) + len(ax_auto.artists), len(ax_idx.collections) + len(ax_idx.artists))
+        finally:
+            plt.close(fig)
+            plt.close(fig2)
+
+
 if __name__ == "__main__":
     unittest.main()

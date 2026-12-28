@@ -355,7 +355,7 @@ class TestArchitectureAndDrift(unittest.TestCase):
                 self.assertIn(f"`{rel_posix}`", cfg_doc_text)
 
         # Verify every static basemap preset token advertised for `cairn maps` normalizes into STATIC_BASEMAP_CHOICES
-        for preset_tok in ("usgs_imagery_topo", "usgs_topo", "esri_hybrid", "opentopomap", "opentopo", "offline_grid"):
+        for preset_tok in ("esri_topo_hybrid", "Esri.TopoHybrid", "usgs_imagery_topo", "usgs_topo", "esri_hybrid", "opentopomap", "opentopo", "offline_grid"):
             self.assertIn(normalize_static_basemap(preset_tok), STATIC_BASEMAP_CHOICES)
 
         # Verify every `<section>.<key>` config reference across README.md and docs/*.md matches DEFAULT_CONFIG

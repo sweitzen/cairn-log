@@ -68,6 +68,7 @@ ESRI_PLACES_URL = (
 )
 ESRI_MAX_NATIVE_ZOOM = 18
 ESRI_HYBRID_ATTRIB = "Basemap: Esri World Imagery & Places"
+ESRI_TOPO_HYBRID_ATTRIB = "Basemap: Esri World Imagery + USGS Contours & GNIS"
 
 OPENTOPOMAP_JOURNAL_URL = "https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png"
 OPENTOPOMAP_STATIC_URL = OPENTOPOMAP_JOURNAL_URL.replace("{s}", "a")
@@ -106,6 +107,13 @@ OPENTOPOMAP_LAYER = TileLayerDef(
 )
 
 BASEMAP_PRESETS: dict[str, BasemapPreset] = {
+    "esri_topo_hybrid": BasemapPreset(
+        name="esri_topo_hybrid",
+        label="Esri World Imagery + USGS Contours & GNIS",
+        attribution=ESRI_TOPO_HYBRID_ATTRIB,
+        supports_usgs_contours=True,
+        layers=(ESRI_IMAGERY_LAYER,),
+    ),
     "usgs_imagery_topo": BasemapPreset(
         name="usgs_imagery_topo",
         label="USGS Orthoimagery + Topo Hybrid",
@@ -214,7 +222,7 @@ def export_journal_basemaps_dict() -> dict[str, dict[str, Any]]:
 
 def resolve_basemap_preset(name: str) -> BasemapPreset:
     """Look up a ``BasemapPreset`` by canonical key or normalized alias (e.g. ``'opentopo'``, ``'offline_grid'``)."""
-    key = normalize_static_basemap(name or "usgs_imagery_topo").lower()
+    key = normalize_static_basemap(name or "esri_topo_hybrid").lower()
     if key not in BASEMAP_PRESETS:
         avail = ", ".join(sorted(BASEMAP_PRESETS.keys()))
         raise ValueError(f"Unknown basemap preset {name!r}. Available presets: {avail}.")

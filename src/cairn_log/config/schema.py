@@ -338,7 +338,7 @@ class ExcelUploadConfig:
 class MapsConfig:
     """Annotated topographic map card dimensions, basemap, contours, and pin styling."""
 
-    basemap: str = field(default="usgs_imagery_topo", metadata={"choices": STATIC_BASEMAP_CHOICES})
+    basemap: str = field(default="esri_topo_hybrid", metadata={"choices": STATIC_BASEMAP_CHOICES})
     show_gnis_features: bool = True
     contour_source: str = field(
         default="3dep_dem", metadata={"choices": ("3dep_dem", "usgs_raster")}
@@ -359,10 +359,10 @@ class MapsConfig:
     output_subdir: str = "_maps"
     archive_source_gpx: bool = False
     width_px: int = field(default=1600, metadata={"min": 400})
-    height_px: int = field(default=1100, metadata={"min": 300})
+    height_px: int = field(default=1200, metadata={"min": 300})
     dpi: int = field(default=150, metadata={"min": 72})
     jpeg_quality: int = field(default=90, metadata={"min": 30, "max": 100})
-    min_unit_span_mi: float = field(default=0.18, metadata={"min": 0.02})
+    min_unit_span_mi: float = field(default=0.35, metadata={"min": 0.02})
     pin_cluster_px: int = field(default=26, metadata={"min": 0})
     include_day_overview: bool = True
     include_elevation_profile: bool = True

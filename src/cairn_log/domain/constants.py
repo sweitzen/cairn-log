@@ -29,6 +29,7 @@ DEFAULT_VIDEO_EXTS: tuple[str, ...] = (".mp4", ".mov", ".m4v")
 
 # Canonical static map and interactive journal basemap choices + alias maps
 STATIC_BASEMAP_CHOICES: tuple[str, ...] = (
+    "esri_topo_hybrid",
     "usgs_imagery_topo",
     "usgs_topo",
     "esri_hybrid",
@@ -36,6 +37,9 @@ STATIC_BASEMAP_CHOICES: tuple[str, ...] = (
     "offline_grid",
 )
 STATIC_BASEMAP_ALIASES: dict[str, str] = {
+    "esri_topo_hybrid": "esri_topo_hybrid",
+    "esri.topohybrid": "esri_topo_hybrid",
+    "esri_topo": "esri_topo_hybrid",
     "usgs_imagery_topo": "usgs_imagery_topo",
     "usgs_imagery": "usgs_imagery_topo",
     "usgs.usimagery": "usgs_imagery_topo",
@@ -61,6 +65,9 @@ JOURNAL_BASEMAP_CHOICES: tuple[str, ...] = (
 JOURNAL_BASEMAP_ALIASES: dict[str, str] = {
     "esri.hybrid": "Esri.Hybrid",
     "esri_hybrid": "Esri.Hybrid",
+    "esri_topo_hybrid": "Esri.Hybrid",
+    "esri.topohybrid": "Esri.Hybrid",
+    "esri_topo": "Esri.Hybrid",
     "usgs.ustopo": "USGS.USTopo",
     "usgs_topo": "USGS.USTopo",
     "usgs.usimagery": "USGS.USImagery",
