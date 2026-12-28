@@ -208,14 +208,20 @@ def draw_named_waypoints(
             [
                 (0.0, -(est_hh + 7.0), "center", "bottom"),
                 (0.0, +(est_hh + 7.0), "center", "top"),
-                (+(est_hw + 9.0), 0.0, "left", "center"),
-                (-(est_hw + 9.0), 0.0, "right", "center"),
+                (+11.0, 0.0, "left", "center"),
+                (-11.0, 0.0, "right", "center"),
+                (0.0, -(est_hh + 17.0), "center", "bottom"),
+                (0.0, +(est_hh + 17.0), "center", "top"),
+                (+18.0, -10.0, "left", "bottom"),
+                (-18.0, -10.0, "right", "bottom"),
             ]
             if has_marker
             else [
                 (0.0, 0.0, "center", "center"),
                 (0.0, -(est_hh + 6.0), "center", "bottom"),
                 (0.0, +(est_hh + 6.0), "center", "top"),
+                (0.0, -(est_hh + 16.0), "center", "bottom"),
+                (0.0, +(est_hh + 16.0), "center", "top"),
             ]
         )
 

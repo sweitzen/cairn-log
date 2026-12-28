@@ -14,6 +14,7 @@ import hashlib
 import io
 import math
 from pathlib import Path
+import time
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -32,6 +33,23 @@ from cairn_log.domain.geo import (
 USGS_3DEP_EXPORT_URL = (
     "https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage"
 )
+TIFF_MAGIC_HEADERS: tuple[bytes, ...] = (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+")
+
+
+def _decode_dem_tiff_meters(raw_bytes: bytes) -> Any | None:
+    """Decode ``raw_bytes`` as a 2D float64 elevation raster in meters, or ``None`` if invalid."""
+    import numpy as np
+
+    if len(raw_bytes) < 16 or raw_bytes[:4] not in TIFF_MAGIC_HEADERS:
+        return None
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            arr_m = np.asarray(im, dtype=np.float64)
+    except (OSError, ValueError, TypeError):
+        return None
+    if arr_m.ndim != 2 or arr_m.size < 16:
+        return None
+    return arr_m
 
 
 def _gaussian_smooth_2d(arr: Any, sigma: float = 1.15) -> Any:
@@ -81,14 +99,19 @@ def fetch_cached_dem_grid(
     digest = hashlib.sha1(cache_key.encode("utf-8")).hexdigest()[:20]
     tif_path = cache_dir / DEM_CACHE_SUBDIR / f"{digest}.tif"
 
-    raw_bytes: bytes | None = None
+    arr_m: Any | None = None
     if tif_path.is_file():
         try:
-            raw_bytes = tif_path.read_bytes()
+            arr_m = _decode_dem_tiff_meters(tif_path.read_bytes())
         except OSError:
-            raw_bytes = None
+            arr_m = None
+        if arr_m is None:
+            try:
+                tif_path.unlink()
+            except OSError:
+                pass
 
-    if raw_bytes is None and not offline:
+    if arr_m is None and not offline:
         query = urllib.parse.urlencode(
             {
                 "bbox": f"{xmin:.3f},{ymin:.3f},{xmax:.3f},{ymax:.3f}",
@@ -98,34 +121,31 @@ def fetch_cached_dem_grid(
                 "format": "tiff",
                 "pixelType": "F32",
                 "noDataInterpretation": "esriNoDataMatchAny",
-                "interpolation": "+RSP_BilinearInterpolation",
+                "interpolation": "RSP_BilinearInterpolation",
                 "f": "image",
             }
         )
-        req = urllib.request.Request(f"{USGS_3DEP_EXPORT_URL}?{query}", headers={"User-Agent": USER_AGENT})
-        try:
-            with urllib.request.urlopen(req, timeout=22.0) as resp:
-                data = resp.read()
-            if len(data) > 256:
-                raw_bytes = data
+        url = f"{USGS_3DEP_EXPORT_URL}?{query}"
+        for attempt in range(2):
+            if attempt > 0:
+                time.sleep(0.35)
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            try:
+                with urllib.request.urlopen(req, timeout=22.0) as resp:
+                    data = resp.read()
+            except (urllib.error.URLError, TimeoutError, OSError):
+                continue
+            decoded = _decode_dem_tiff_meters(data)
+            if decoded is not None:
+                arr_m = decoded
                 try:
                     tif_path.parent.mkdir(parents=True, exist_ok=True)
                     tif_path.write_bytes(data)
                 except OSError:
                     pass
-        except (urllib.error.URLError, TimeoutError, OSError):
-            raw_bytes = None
+                break
 
-    if raw_bytes is None:
-        return None
-
-    try:
-        with Image.open(io.BytesIO(raw_bytes)) as im:
-            arr_m = np.asarray(im, dtype=np.float64)
-    except (OSError, ValueError):
-        return None
-
-    if arr_m.ndim != 2 or arr_m.size < 16:
+    if arr_m is None:
         return None
 
     valid_mask = np.isfinite(arr_m) & (arr_m > -500.0) & (arr_m < 9000.0)

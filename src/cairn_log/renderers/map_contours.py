@@ -19,9 +19,9 @@ from cairn_log.renderers.map_decorations import build_hud_avoid_boxes_px
 
 def _choose_contour_interval_ft(ele_span_ft: float, is_overview: bool) -> tuple[int, int]:
     """Select clean USGS-style ``(minor_interval_ft, index_interval_ft)`` for ``ele_span_ft``."""
-    target_lines = 14.0 if is_overview else 18.0
+    target_lines = 24.0 if is_overview else 28.0
     raw = max(10.0, ele_span_ft / target_lines)
-    candidates = [(20, 100), (40, 200), (50, 250), (80, 400), (100, 500), (200, 1000), (250, 1250)]
+    candidates = [(10, 50), (20, 100), (40, 200), (50, 250), (80, 400), (100, 500), (200, 1000), (250, 1250)]
     chosen_minor, chosen_idx = min(candidates, key=lambda pair: abs(pair[0] - raw))
     return chosen_minor, chosen_idx
 
@@ -70,27 +70,37 @@ def draw_dem_contours(
         hi_m = int(math.floor(e_max / minor_step)) * minor_step
         minor_levels = [lv for lv in range(lo_m, hi_m + 1, minor_step) if (lv % index_step) != 0]
         if minor_levels:
-            if mp.contour_casing and mp.contour_casing_opacity > 0.0:
+            dx_px = max(0.5, float(panel_w_px) / max(1, cols - 1))
+            dy_px = max(0.5, float(panel_h_px) / max(1, rows - 1))
+            gy, gx = np.gradient(np.ma.getdata(dem_ft).astype(np.float64))
+            ft_per_px = np.hypot(gx / dx_px, gy / dy_px)
+            min_minor_spacing_px = 2.4 if mp.contour_mode == "full" else 3.4
+            cliff_mask = np.ma.getmaskarray(dem_ft) | (~np.isfinite(ft_per_px)) | (
+                ft_per_px > (minor_step / min_minor_spacing_px)
+            )
+            if not bool(np.all(cliff_mask)):
+                minor_dem = np.ma.masked_where(cliff_mask, dem_ft)
+                if mp.contour_casing and mp.contour_casing_opacity > 0.0:
+                    ax.contour(
+                        xs,
+                        ys,
+                        minor_dem,
+                        levels=minor_levels,
+                        colors="#0F172A",
+                        linewidths=1.25,
+                        alpha=mp.contour_casing_opacity * 0.62,
+                        zorder=1.2,
+                    )
                 ax.contour(
                     xs,
                     ys,
-                    dem_ft,
+                    minor_dem,
                     levels=minor_levels,
-                    colors="#0F172A",
-                    linewidths=1.4,
-                    alpha=mp.contour_casing_opacity * 0.7,
-                    zorder=1.2,
+                    colors=fg_color,
+                    linewidths=0.62,
+                    alpha=mp.contour_opacity * 0.62,
+                    zorder=1.4,
                 )
-            ax.contour(
-                xs,
-                ys,
-                dem_ft,
-                levels=minor_levels,
-                colors=fg_color,
-                linewidths=0.65,
-                alpha=mp.contour_opacity * 0.65,
-                zorder=1.4,
-            )
 
     index_polylines: list[tuple[int, list[tuple[float, float]]]] = []
     if index_levels:

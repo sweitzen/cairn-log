@@ -653,7 +653,7 @@ class TestPipelineDryAndIsolation(unittest.TestCase):
         self.assertEqual(preset.name, "esri_topo_hybrid")
         self.assertEqual(preset.layers, (ESRI_IMAGERY_LAYER,))
         self.assertTrue(preset.supports_usgs_contours)
-        self.assertEqual(preset.attribution, "Basemap: Esri World Imagery + USGS Contours & GNIS")
+        self.assertEqual(preset.attribution, "Basemap: Esri World Imagery + USGS 3DEP Contours & GNIS")
 
         # 4,500-ft relief canyon DEM must draw minor + index contours in 'auto' (both overview & unit), index-only in 'index'
         dem_ft = np.linspace(2500.0, 7000.0, 64 * 64, dtype=np.float64).reshape(64, 64)

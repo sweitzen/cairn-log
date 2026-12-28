@@ -68,7 +68,7 @@ ESRI_PLACES_URL = (
 )
 ESRI_MAX_NATIVE_ZOOM = 18
 ESRI_HYBRID_ATTRIB = "Basemap: Esri World Imagery & Places"
-ESRI_TOPO_HYBRID_ATTRIB = "Basemap: Esri World Imagery + USGS Contours & GNIS"
+ESRI_TOPO_HYBRID_ATTRIB = "Basemap: Esri World Imagery + USGS 3DEP Contours & GNIS"
 
 OPENTOPOMAP_JOURNAL_URL = "https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png"
 OPENTOPOMAP_STATIC_URL = OPENTOPOMAP_JOURNAL_URL.replace("{s}", "a")
@@ -109,7 +109,7 @@ OPENTOPOMAP_LAYER = TileLayerDef(
 BASEMAP_PRESETS: dict[str, BasemapPreset] = {
     "esri_topo_hybrid": BasemapPreset(
         name="esri_topo_hybrid",
-        label="Esri World Imagery + USGS Contours & GNIS",
+        label="Esri World Imagery + USGS 3DEP Contours & GNIS",
         attribution=ESRI_TOPO_HYBRID_ATTRIB,
         supports_usgs_contours=True,
         layers=(ESRI_IMAGERY_LAYER,),
@@ -317,24 +317,28 @@ def _style_raster_contour_overlay(
     hist = alpha.histogram()
     non_zero = sum(hist[16:])
     total_px = max(1, overlay.width * overlay.height)
-    if (non_zero / total_px) > contour_max_density:
+    density = non_zero / total_px
+    if density <= 0.0 or density > 0.85:
         return None
+    atten = min(1.0, max(0.28, contour_max_density / density)) if density > contour_max_density else 1.0
+    eff_opacity = contour_opacity * atten
+    eff_case_opacity = contour_casing_opacity * atten
 
     if contour_color.strip().lower() == "original":
         r_ch, g_ch, b_ch, a_ch = overlay.split()
-        scaled_a = a_ch.point(lambda a: int(round(a * contour_opacity)))
+        scaled_a = a_ch.point(lambda a: int(round(a * eff_opacity)))
         return Image.merge("RGBA", (r_ch, g_ch, b_ch, scaled_a))
 
     fg_rgb = _hex_to_rgb(contour_color)
-    fg_a = alpha.point(lambda a: int(round(a * contour_opacity)))
+    fg_a = alpha.point(lambda a: int(round(a * eff_opacity)))
     fg_img = Image.new("RGBA", overlay.size, (*fg_rgb, 0))
     fg_img.putalpha(fg_a)
 
-    if not contour_casing or contour_casing_opacity <= 0.0:
+    if not contour_casing or eff_case_opacity <= 0.0:
         return fg_img
 
     dilated = alpha.filter(ImageFilter.MaxFilter(3))
-    case_a = dilated.point(lambda a: int(round(a * contour_casing_opacity)))
+    case_a = dilated.point(lambda a: int(round(a * eff_case_opacity)))
     cased = Image.new("RGBA", overlay.size, (15, 23, 42, 0))
     cased.putalpha(case_a)
     return Image.alpha_composite(cased, fg_img)

@@ -469,5 +469,109 @@ class TestLens4ConfigCliAndDocs(unittest.TestCase):
         self.assertIn("`[personal]`", cfg_doc)
 
 
+    def test_3dep_dem_cache_self_heal_gnis_sublayers_and_cliff_contour_feathering(self) -> None:
+        """Verify 3DEP RSP_BilinearInterpolation + corrupt-cache healing, GNIS sublayers/multipoints, and cliff masking."""
+        import hashlib
+        import io
+        import json
+        from unittest.mock import MagicMock, patch
+        import matplotlib.pyplot as plt
+        import numpy as np
+        from PIL import Image
+        from cairn_log.config import CairnConfig
+        from cairn_log.domain.geo import compute_framed_mercator_bounds
+        from cairn_log.renderers.map_contours import draw_dem_contours
+        from cairn_log.renderers.map_decorations import draw_named_waypoints
+        from cairn_log.services.dem import fetch_cached_dem_grid
+        from cairn_log.services.gnis import GNIS_FEATURE_LAYER_IDS, fetch_gnis_features
+
+        bounds = compute_framed_mercator_bounds([(-112.225, 36.055), (-112.210, 36.065)], 2.28, 0.14, 0.35)
+        xmin, xmax, ymin, ymax = bounds
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "tiles"
+            # 1. Poisoned non-TIFF cache file must be unlinked and replaced by valid float32 TIFF using RSP_BilinearInterpolation
+            cache_key = f"3dep_v1|{xmin:.1f},{ymin:.1f},{xmax:.1f},{ymax:.1f}|64x64"
+            tif_p = cache_dir / "3dep_dem" / f"{hashlib.sha1(cache_key.encode('utf-8')).hexdigest()[:20]}.tif"
+            tif_p.parent.mkdir(parents=True, exist_ok=True)
+            tif_p.write_bytes(b'{"error":{"code":400,"message":"Invalid interpolation"}}' * 8)
+
+            valid_buf = io.BytesIO()
+            Image.fromarray(np.linspace(1400.0, 2000.0, 64 * 64, dtype=np.float32).reshape(64, 64), mode="F").save(
+                valid_buf, format="TIFF"
+            )
+            seen_dem_urls: list[str] = []
+
+            def fake_dem_urlopen(req: object, **_kw: object) -> MagicMock:
+                """Verify clean RSP_BilinearInterpolation parameter and return a valid float32 GeoTIFF."""
+                url = getattr(req, "full_url", str(req))
+                seen_dem_urls.append(url)
+                cm = MagicMock()
+                cm.__enter__.return_value.read.return_value = valid_buf.getvalue()
+                return cm
+
+            with patch("urllib.request.urlopen", side_effect=fake_dem_urlopen):
+                dem_ft = fetch_cached_dem_grid(bounds, 64, 64, cache_dir, offline=False, max_dim=64)
+            self.assertIsNotNone(dem_ft)
+            self.assertEqual(len(seen_dem_urls), 1)
+            self.assertIn("interpolation=RSP_BilinearInterpolation", seen_dem_urls[0])
+            self.assertNotIn("%2BRSP_BilinearInterpolation", seen_dem_urls[0])
+            self.assertEqual(tif_p.read_bytes()[:4], b"II*\x00")
+
+            # 2. GNIS queries feature sublayers (5, 7, 6, ...), parses Point + Multipoint, and labels spring near endpoint pin
+            self.assertIn(5, GNIS_FEATURE_LAYER_IDS)
+            self.assertIn(7, GNIS_FEATURE_LAYER_IDS)
+
+            def fake_gnis_urlopen(req: object, **_kw: object) -> MagicMock:
+                """Return Point Spring on layer 7 and Multipoint Cliff on layer 5."""
+                url = getattr(req, "full_url", str(req))
+                if "/7/query?" in url:
+                    body = {
+                        "features": [{
+                            "attributes": {"gaz_name": "Santa Maria Spring", "gaz_featureclass": "Spring"},
+                            "geometry": {"x": -112.22206, "y": 36.06014},
+                        }]
+                    }
+                elif "/5/query?" in url:
+                    body = {
+                        "features": [{
+                            "attributes": {"gaz_name": "Cathedral Stairs", "gaz_featureclass": "Cliff"},
+                            "geometry": {"points": [[-112.2180, 36.0580]]},
+                        }]
+                    }
+                else:
+                    body = {"features": []}
+                cm = MagicMock()
+                cm.__enter__.return_value.read.return_value = json.dumps(body).encode("utf-8")
+                return cm
+
+            with patch("urllib.request.urlopen", side_effect=fake_gnis_urlopen):
+                feats = fetch_gnis_features(bounds, cache_dir, offline=False)
+            self.assertEqual([f["name"] for f in feats], ["Santa Maria Spring", "Cathedral Stairs"])
+
+            # Verify Santa Maria Spring still places its label even when an End pin sits right on top of its coordinates
+            from cairn_log.domain.geo import lonlat_to_mercator, mercator_to_px
+
+            fig, ax = plt.subplots()
+            try:
+                smx, smy = lonlat_to_mercator(-112.22206, 36.06014)
+                epx, epy = mercator_to_px(smx, smy, bounds, 1474, 646)
+                end_avoid = [(epx - 15.0, epy - 15.0, epx + 15.0, epy + 15.0)]
+                placed = draw_named_waypoints(
+                    ax, [], bounds, panel_w_px=1474, panel_h_px=646, gnis_features=feats, avoid_boxes_px=end_avoid
+                )
+                self.assertGreaterEqual(len(placed), 2)
+                rendered_texts = [t.get_text() for t in ax.texts]
+                self.assertIn("Santa Maria Spring", rendered_texts)
+
+                # 3. Sheer cliff + gentle bench DEM: minor contours mask sheer cliff cells while index polylines stay continuous
+                y_n = np.linspace(0.0, 1.0, 120)[:, None] * np.ones((1, 240))
+                canyon_dem = np.interp(y_n, [0.0, 0.20, 0.23, 0.85, 1.0], [6800.0, 6600.0, 4200.0, 3600.0, 3500.0])
+                idx_polys = draw_dem_contours(ax, canyon_dem, bounds, 1474, 646, CairnConfig(), is_overview=False)
+                self.assertGreaterEqual(len(idx_polys), 4)
+            finally:
+                plt.close(fig)
+
+
 if __name__ == "__main__":
     unittest.main()
