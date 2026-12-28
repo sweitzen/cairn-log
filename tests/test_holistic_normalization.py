@@ -526,5 +526,70 @@ class TestHolisticNormalization(unittest.TestCase):
         self.assertNotIn("/output/", gi_rules)
 
 
+    def test_google_drive_expired_refresh_token_falls_back_to_interactive_oauth(self) -> None:
+        """Verify expired/revoked OAuth refresh tokens trigger InstalledAppFlow re-auth instead of crashing."""
+        import types
+        from unittest.mock import MagicMock, patch
+        from cairn_log.services.google_drive import upload_workbook_to_google_sheet
+
+        class FakeRefreshError(Exception):
+            """Stub google.auth.exceptions.RefreshError."""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            xlsx_p = root / "gpx_tracks.xlsx"
+            cred_p = root / "credentials.json"
+            tok_p = root / "token.json"
+            xlsx_p.write_bytes(b"PK")
+            cred_p.write_text('{"installed":{}}', encoding="utf-8")
+            tok_p.write_text('{"refresh_token":"revoked"}', encoding="utf-8")
+
+            stale_creds = MagicMock(valid=False, expired=True, refresh_token="revoked")
+            stale_creds.refresh.side_effect = FakeRefreshError("invalid_grant: Token has been expired or revoked.")
+            fresh_creds = MagicMock(valid=True)
+            fresh_creds.to_json.return_value = '{"token":"fresh_access_token"}'
+
+            fake_flow_cls = MagicMock()
+            fake_flow_cls.from_client_secrets_file.return_value.run_local_server.return_value = fresh_creds
+
+            fake_svc = MagicMock()
+            fake_svc.files.return_value.list.return_value.execute.return_value = {"files": []}
+            fake_svc.files.return_value.create.return_value.execute.return_value = {
+                "id": "sheet_123",
+                "webViewLink": "https://docs.google.com/spreadsheets/d/sheet_123",
+            }
+            fake_creds_cls = MagicMock(from_authorized_user_file=MagicMock(return_value=stale_creds))
+            fake_build = MagicMock(return_value=fake_svc)
+
+            fake_mods = {
+                "google": types.ModuleType("google"),
+                "google.auth": types.ModuleType("google.auth"),
+                "google.auth.exceptions": types.SimpleNamespace(RefreshError=FakeRefreshError),
+                "google.auth.transport": types.ModuleType("google.auth.transport"),
+                "google.auth.transport.requests": types.SimpleNamespace(Request=MagicMock()),
+                "google.oauth2": types.ModuleType("google.oauth2"),
+                "google.oauth2.credentials": types.SimpleNamespace(Credentials=fake_creds_cls),
+                "google_auth_oauthlib": types.ModuleType("google_auth_oauthlib"),
+                "google_auth_oauthlib.flow": types.SimpleNamespace(InstalledAppFlow=fake_flow_cls),
+                "googleapiclient": types.ModuleType("googleapiclient"),
+                "googleapiclient.discovery": types.SimpleNamespace(build=fake_build),
+                "googleapiclient.http": types.SimpleNamespace(MediaFileUpload=MagicMock()),
+            }
+            with patch.dict("sys.modules", fake_mods):
+                fid, url = upload_workbook_to_google_sheet(
+                    xlsx_p,
+                    sheet_title="Chiricahua 2026 GPX Tracks",
+                    credentials_path=cred_p,
+                    token_path=tok_p,
+                )
+
+            self.assertEqual(fid, "sheet_123")
+            self.assertIn("sheet_123", url)
+            stale_creds.refresh.assert_called_once()
+            fake_flow_cls.from_client_secrets_file.assert_called_once()
+            fake_build.assert_called_once_with("drive", "v3", credentials=fresh_creds)
+            self.assertEqual(tok_p.read_text(encoding="utf-8"), '{"token":"fresh_access_token"}')
+
+
 if __name__ == "__main__":
     unittest.main()

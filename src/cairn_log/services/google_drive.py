@@ -47,9 +47,19 @@ def upload_workbook_to_google_sheet(
         creds = Credentials.from_authorized_user_file(str(token_path), list(DRIVE_SCOPES))
 
     if not creds or not creds.valid:
+        refreshed = False
         if creds and creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-        else:
+            try:
+                from google.auth.exceptions import RefreshError  # type: ignore[import-not-found]
+            except ImportError:
+                RefreshError = RuntimeError  # type: ignore[misc,assignment]
+            try:
+                creds.refresh(Request())
+                refreshed = bool(creds.valid)
+            except RefreshError:
+                creds = None
+
+        if not refreshed:
             if not credentials_path.is_file():
                 raise FileNotFoundError(
                     f"Google OAuth client secret not found at {credentials_path}. "
