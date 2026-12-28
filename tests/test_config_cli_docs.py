@@ -573,5 +573,116 @@ class TestLens4ConfigCliAndDocs(unittest.TestCase):
                 plt.close(fig)
 
 
+    def test_hourly_chart_xaxis_midnight_labels_noon_major_and_06_18_minor_ticks(self) -> None:
+        """Verify hourly chart midnight/noon/06/18 ticks and dual-sensor Temp + RH labeling in render_weather_chart."""
+        from datetime import datetime, timedelta, timezone
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import matplotlib.pyplot as plt
+        from cairn_log.core.weather import CalibrationResult, HourlyWeatherRow, NightMicroclimate, TripWeatherReport, WeatherSourceInfo
+        from cairn_log.renderers.charts import configure_hourly_xaxis, format_weather_sensor_label, render_energy_chart, render_weather_chart
+
+        self.assertEqual(format_weather_sensor_label("a", "Sensor A"), "Sensor A")
+        self.assertEqual(format_weather_sensor_label("b", "Tent Mesh"), "B: Tent Mesh")
+
+        tz_mst = timezone(timedelta(hours=-7))
+        t0 = datetime(2026, 11, 22, 0, 0, tzinfo=tz_mst)
+        hrs = [
+            SimpleNamespace(
+                date_str=(t0 + timedelta(hours=i)).strftime("%Y-%m-%d"),
+                hour_local=t0 + timedelta(hours=i),
+                total_burn_kcal=80.0 + (200.0 if 8 <= (i % 24) <= 15 else 0.0),
+                intake_kcal=600.0 if (i % 24) in (7, 12, 18) else 0.0,
+                cum_balance_kcal=float(i * 5 - 120),
+                base_weight_lb=15.2,
+                food_rem_lb=max(2.0, 15.0 - 0.06 * i),
+                trash_lb=0.01 * i,
+                pack_weight_lb=max(20.0, 41.4 - 0.08 * i),
+            )
+            for i in range(48)
+        ]
+
+        fig, ax = plt.subplots()
+        try:
+            ax.plot(range(len(hrs)), [r.pack_weight_lb for r in hrs])
+            configure_hourly_xaxis(ax, hrs)
+            self.assertEqual(list(ax.get_xticks()), [0, 12, 24, 36])
+            self.assertEqual([t.get_text() for t in ax.get_xticklabels()], ["11-22 00:00", "", "11-23 00:00", ""])
+            self.assertEqual(list(ax.get_xticks(minor=True)), [6, 18, 30, 42])
+        finally:
+            plt.close(fig)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_png = Path(tmp) / "_energy_chart.png"
+            fake_rep = SimpleNamespace(
+                trip_slug="2026-11-22-grand-canyon-np",
+                total_tdee_kcal=5200.0,
+                pack_start_lb=41.4,
+                pack_end_lb=37.6,
+                hourly_rows=hrs,
+            )
+            render_energy_chart(fake_rep, out_png)  # type: ignore[arg-type]
+            self.assertTrue(out_png.is_file())
+
+            # Verify dual-sensor weather chart plots and labels BOTH sensors on BOTH Temp (axes[0]) and RH (axes[1]) panels
+            wx_hrs = [
+                HourlyWeatherRow(
+                    date_str=(t0 + timedelta(hours=i)).strftime("%Y-%m-%d"),
+                    hour_start_ms=int((t0 + timedelta(hours=i)).timestamp() * 1000),
+                    hour_local=t0 + timedelta(hours=i),
+                    phase="trail" if 8 <= (i % 24) <= 16 else "camp",
+                    ambient_temp_f=48.0 + (i % 12),
+                    ambient_rh_pct=50.0,
+                    dew_point_f=31.0,
+                    vpd_kpa=0.65,
+                    abs_humidity_gm3=4.5,
+                    sensor_a_temp_f=48.0 + (i % 12),
+                    sensor_b_temp_f=53.0 + (i % 12),
+                    sensor_a_rh_pct=50.0,
+                    sensor_b_rh_pct=68.0,
+                )
+                for i in range(48)
+            ]
+            wx_rep = TripWeatherReport(
+                trip_slug="2026-11-22-grand-canyon-np",
+                tz_label="MST",
+                sources=[
+                    WeatherSourceInfo("a", "Pack Lid", "trip", "slice_csv", 1440),
+                    WeatherSourceInfo("b", "Tent Mesh", "trip", "slice_csv", 1440),
+                ],
+                is_dual_sensor=True,
+                primary_id="a",
+                secondary_id="b",
+                calibration=CalibrationResult(True, "auto_indoor", 500, 0.18, 0.70),
+                days=[],
+                nights=[
+                    NightMicroclimate(
+                        1, "2026-11-22", "2026-11-23", "b_inside", "B inside / A outside",
+                        "b", "a", False, 41.0, t0 + timedelta(hours=29), 47.5, 6.5, 18.0, 1.4, 9.0, False, None, None,
+                    )
+                ],
+                hourly_rows=wx_hrs,
+            )
+            captured_legends: list[list[str]] = []
+            orig_savefig = plt.Figure.savefig
+
+            def spy_savefig(fig_obj: plt.Figure, *s_args: object, **s_kw: object) -> None:
+                """Capture legend labels from each subplot before saving PNG."""
+                for sub_ax in fig_obj.axes:
+                    _, lbls = sub_ax.get_legend_handles_labels()
+                    captured_legends.append(list(lbls))
+                orig_savefig(fig_obj, *s_args, **s_kw)
+
+            wx_png = Path(tmp) / "_weather_chart.png"
+            with patch.object(plt.Figure, "savefig", spy_savefig):
+                render_weather_chart(wx_rep, wx_png)
+            self.assertTrue(wx_png.is_file())
+            self.assertEqual(len(captured_legends), 3)
+            self.assertIn("A: Pack Lid (°F)", captured_legends[0])
+            self.assertIn("B: Tent Mesh (°F)", captured_legends[0])
+            self.assertIn("A: Pack Lid (% RH)", captured_legends[1])
+            self.assertIn("B: Tent Mesh (% RH)", captured_legends[1])
+
+
 if __name__ == "__main__":
     unittest.main()
