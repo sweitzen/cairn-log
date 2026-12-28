@@ -591,5 +591,65 @@ class TestHolisticNormalization(unittest.TestCase):
             self.assertEqual(tok_p.read_text(encoding="utf-8"), '{"token":"fresh_access_token"}')
 
 
+    def test_nullable_float_config_fields_and_synth_timeline_clip_to_photos_min(self) -> None:
+        """Verify float | None config fields stay floats (not strings) and cairn synth clips Timeline points cleanly."""
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "config.yml"
+            shutil.copy2(REPO_ROOT / "config.yml", cfg_path)
+            photos = root / "photos"
+            make_geotagged_jpg(photos / "20260815_100000.jpg", "2026:08:15 10:00:00", 37.2300, -108.4618, tz_offset="-06:00")
+            make_geotagged_jpg(photos / "20260815_103000.jpg", "2026:08:15 10:30:00", 37.2350, -108.4650, tz_offset="-06:00")
+
+            rc_init, _, err_init = run_cli_quiet([
+                "init", "2026-08-15-clip-test", "--config", str(cfg_path),
+                "--timezone", "America/Denver", "--source-folder", str(photos),
+            ])
+            self.assertEqual(rc_init, 0, err_init)
+
+            tdir = root / "trips" / "2026-08-15-clip-test"
+            (tdir / "trip.yml").write_text(
+                'trip:\n  timezone: "America/Denver"\n  fallback_utc_offset_hours: -6\n  timezone_label: "MDT"\n'
+                "photo_gpx:\n  timeline_clip_to_photos_min: 15\n"
+                "weather:\n  calibration_temp_offset_f: 0.45\n  calibration_rh_offset_pct: -1.25\n",
+                encoding="utf-8",
+            )
+            tl_payload = {
+                "semanticSegments": [
+                    {
+                        "startTime": "2026-08-15T13:00:00Z",
+                        "endTime": "2026-08-15T19:00:00Z",
+                        "timelinePath": [
+                            {"point": "37.1000°, -108.3000°", "time": "2026-08-15T14:00:00Z"},
+                            {"point": "37.2325°, -108.4630°", "time": "2026-08-15T16:15:00Z"},
+                            {"point": "37.5000°, -108.9000°", "time": "2026-08-15T18:30:00Z"},
+                        ],
+                    }
+                ]
+            }
+            (root / "shared" / "Timeline.json").write_text(json.dumps(tl_payload), encoding="utf-8")
+
+            cfg = load_config(cfg_path, trip="2026-08-15-clip-test", require_trip=True)
+            self.assertIsInstance(cfg.photo_gpx.timeline_clip_to_photos_min, float)
+            self.assertEqual(cfg.photo_gpx.timeline_clip_to_photos_min, 15.0)
+            self.assertIsInstance(cfg.weather.calibration_temp_offset_f, float)
+            self.assertEqual(cfg.weather.calibration_temp_offset_f, 0.45)
+            self.assertIsInstance(cfg.weather.calibration_rh_offset_pct, float)
+            self.assertEqual(cfg.weather.calibration_rh_offset_pct, -1.25)
+
+            rc_syn, out_syn, err_syn = run_cli_quiet([
+                "synth", "--config", str(cfg_path), "--trip", "2026-08-15-clip-test", "--all", "--offline",
+            ])
+            self.assertEqual(rc_syn, 0, err_syn)
+            self.assertIn("synth-20260815-synthesized-route.gpx", out_syn)
+            gpx_out = tdir / "gpx" / "synth-20260815-synthesized-route.gpx"
+            self.assertTrue(gpx_out.is_file())
+            gpx_xml = gpx_out.read_text(encoding="utf-8")
+            self.assertIn("37.2325", gpx_xml)
+            self.assertNotIn("37.5", gpx_xml)
+
+
 if __name__ == "__main__":
     unittest.main()

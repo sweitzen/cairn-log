@@ -346,18 +346,19 @@ def _coerce_simple_section(cls: type, raw_sec: dict[str, Any], section: str) -> 
         yaml_k = fld.metadata.get("yaml_key", fld.name)
         val = raw_sec.get(yaml_k, getattr(defaults, fld.name))
         def_val = getattr(defaults, fld.name)
+        type_str = str(fld.type).strip()
         label = f"{section}.{yaml_k}"
         if val is None:
             kwargs[fld.name] = None
-        elif isinstance(def_val, bool):
+        elif isinstance(def_val, bool) or type_str.startswith("bool"):
             kwargs[fld.name] = coerce_yaml_bool(val, label)
-        elif isinstance(def_val, int) and not isinstance(def_val, bool):
+        elif (isinstance(def_val, int) and not isinstance(def_val, bool)) or type_str.startswith("int"):
             kwargs[fld.name] = coerce_yaml_int(val, label)
-        elif isinstance(def_val, float):
+        elif isinstance(def_val, float) or type_str.startswith("float"):
             kwargs[fld.name] = coerce_yaml_finite_float(val, label)
-        elif isinstance(def_val, Path):
+        elif isinstance(def_val, Path) or type_str.startswith("Path"):
             kwargs[fld.name] = Path(str(val)).expanduser()
-        elif isinstance(def_val, tuple):
+        elif isinstance(def_val, tuple) or type_str.startswith("tuple[str"):
             kwargs[fld.name] = _coerce_str_tuple(val, label)
         else:
             kwargs[fld.name] = str(val) if not isinstance(val, (dict, list)) else val
