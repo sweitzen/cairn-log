@@ -361,3 +361,72 @@ class TestValidationReadonlyAndPrompts(unittest.TestCase):
             self.assertEqual(len(s_files), 2)
             for rel_p, body in unbundle_summaries_text(s_bundle):
                 validate_unbundled_summary_entry(rel_p, body)
+
+    def test_all_twelve_example_files_document_canonical_destinations_in_file_and_across_docs(self) -> None:
+        """Verify every examples/* file documents its destination path in-file and across README.md and docs/."""
+        expected_destinations = {
+            "user.example.yml": "shared/user.yml",
+            "athlete_profile.example.yml": "shared/athlete_profile.yml",
+            "food_catalog.example.yml": "shared/food_catalog.yml",
+            "timezone_windows.example.yml": "shared/timezone_windows.yml",
+            "trip.example.yml": "trips/<slug>/trip.yml",
+            "sources.example.yml": "trips/<slug>/sources.yml",
+            "fuel_log.example.yml": "trips/<slug>/fuel_log.yml",
+            "field_notes.example.md": "trips/<slug>/field_notes.md",
+            "waypoints.example.csv": "trips/<slug>/waypoints.csv",
+            "Day01_01_descriptions.example.md": "trips/<slug>/descriptions/<YYYY-MM-DD>/DayXX_YY_descriptions.md",
+            "Day01_summary.example.md": "trips/<slug>/descriptions/<YYYY-MM-DD>/DayXX_summary.md",
+            "trip_summary.example.md": "trips/<slug>/descriptions/trip_summary.md",
+        }
+        actual_files = {p.name for p in (REPO_ROOT / "examples").iterdir() if p.is_file()}
+        self.assertEqual(actual_files, set(expected_destinations.keys()))
+
+        readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        cfg_doc_txt = (REPO_ROOT / "docs" / "configuration-and-schemas.md").read_text(encoding="utf-8")
+        story_doc_txt = (REPO_ROOT / "docs" / "storytelling-workflow.md").read_text(encoding="utf-8")
+        tele_doc_txt = (REPO_ROOT / "docs" / "telemetry-and-energy.md").read_text(encoding="utf-8")
+
+        for ex_name, dest_path in sorted(expected_destinations.items()):
+            ex_path = REPO_ROOT / "examples" / ex_name
+            header_preview = "\n".join(ex_path.read_text(encoding="utf-8").splitlines()[:6])
+            self.assertIn(
+                dest_path,
+                header_preview,
+                f"examples/{ex_name} must document its canonical destination '{dest_path}' in its opening header",
+            )
+            self.assertIn(
+                f"[`examples/{ex_name}`](examples/{ex_name}) -> `{dest_path}`",
+                readme_txt,
+                f"README.md missing canonical mapping for examples/{ex_name}",
+            )
+            self.assertIn(
+                f"[`examples/{ex_name}`](../examples/{ex_name})",
+                cfg_doc_txt,
+                f"docs/configuration-and-schemas.md missing linked template examples/{ex_name}",
+            )
+            self.assertIn(
+                f"`{dest_path}`",
+                cfg_doc_txt,
+                f"docs/configuration-and-schemas.md missing destination `{dest_path}` for {ex_name}",
+            )
+
+        for story_ex in (
+            "trip.example.yml",
+            "sources.example.yml",
+            "fuel_log.example.yml",
+            "field_notes.example.md",
+            "waypoints.example.csv",
+            "Day01_01_descriptions.example.md",
+            "Day01_summary.example.md",
+            "trip_summary.example.md",
+        ):
+            self.assertIn(f"examples/{story_ex}", story_doc_txt)
+
+        for tele_ex in (
+            "user.example.yml",
+            "timezone_windows.example.yml",
+            "athlete_profile.example.yml",
+            "food_catalog.example.yml",
+            "fuel_log.example.yml",
+        ):
+            self.assertIn(f"examples/{tele_ex}", tele_doc_txt)

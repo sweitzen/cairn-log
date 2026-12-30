@@ -28,7 +28,7 @@ All pipeline stages run through the unified `cairn` executable (`python cairn.py
 **Scope:** Global (trip optional)
 **Synopsis:** `cairn init <slug> [options]`
 
-Bootstraps a new expedition workspace under `trips/<slug>/` containing standard subdirectories (`gpx/`, `weather/`, `biometrics/`, `energy/`, `descriptions/`, `output/`) and trip templates (`trip.yml`, `sources.yml`, `fuel_log.yml`, `field_notes.md`). Also bootstraps any missing shared starter templates into `shared/` (`user.yml`, `athlete_profile.yml`, `food_catalog.yml`, `timezone_windows.yml`) without clobbering existing user files. Refuses to modify a non-empty trip directory unless `--force` (fill missing files only) or `--overwrite` (replace template files) is supplied.
+Bootstraps a new expedition workspace under `trips/<slug>/` containing standard subdirectories (`gpx/`, `weather/`, `biometrics/`, `energy/`, `descriptions/`, `output/`) and trip templates (`trip.yml`, `sources.yml`, `fuel_log.yml`, `field_notes.md`). Also bootstraps any missing shared starter templates into `shared/` (`user.yml`, `athlete_profile.yml`, `food_catalog.yml`, `timezone_windows.yml`) without clobbering existing user files (checked-in reference templates for all 12 gitignored shared, trip, and `descriptions/` files live in `examples/`). Refuses to modify a non-empty trip directory unless `--force` (fill missing files only) or `--overwrite` (replace template files) is supplied.
 
 | Flag | Description |
 | :--- | :--- |

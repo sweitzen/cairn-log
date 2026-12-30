@@ -1,4 +1,6 @@
 ---
+# trips/<slug>/descriptions/<YYYY-MM-DD>/DayXX_summary.md — Daily chapter summary & overview-map caption (gitignored)
+# (Flat `trips/<slug>/descriptions/DayXX_summary.md` is also discovered recursively.)
 day: Day01
 date: 2026-08-10
 title: "Creek Trailhead to Upper Basin Camp"

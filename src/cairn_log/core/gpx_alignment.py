@@ -43,43 +43,48 @@ def load_optional_waypoints(
         return []
     out: list[dict[str, Any]] = []
     try:
-        with waypoints_csv.open("r", encoding="utf-8-sig", newline="") as handle:
-            reader = csv.DictReader(handle)
-            headers = {str(h).strip().lower() for h in (reader.fieldnames or []) if h is not None}
-            if not (headers & set(WAYPOINT_NAME_COLS) and headers & set(WAYPOINT_LAT_COLS) and headers & set(WAYPOINT_LON_COLS)):
+        raw_lines = waypoints_csv.read_text(encoding="utf-8-sig").splitlines(keepends=True)
+        active = [(ln_no, ln) for ln_no, ln in enumerate(raw_lines, start=1) if ln.strip() and not ln.lstrip().startswith("#")]
+        if not active:
+            return []
+        reader = csv.DictReader(line for _, line in active)
+        headers = {str(h).strip().lower() for h in (reader.fieldnames or []) if h is not None}
+        if not (headers & set(WAYPOINT_NAME_COLS) and headers & set(WAYPOINT_LAT_COLS) and headers & set(WAYPOINT_LON_COLS)):
+            if warnings_out is not None:
+                warnings_out.append(
+                    f"{waypoints_csv.name}: unrecognized CSV header {list(reader.fieldnames or [])}; "
+                    "expected name/Waypoint_Name, lat/Latitude, and lon/Longitude columns."
+                )
+            return []
+        data_line_nums = [ln_no for ln_no, _ in active[1:]]
+        for idx, row in enumerate(reader):
+            row_idx = data_line_nums[idx] if idx < len(data_line_nums) else (idx + 2)
+            norm = {str(k).strip().lower(): str(v).strip() for k, v in row.items() if k is not None and v is not None}
+            if not any(norm.values()):
+                continue
+            name = _first_present(norm, WAYPOINT_NAME_COLS)
+            lat_s = _first_present(norm, WAYPOINT_LAT_COLS)
+            lon_s = _first_present(norm, WAYPOINT_LON_COLS)
+            lat_v = coerce_opt_finite_float(lat_s) if lat_s else None
+            lon_v = coerce_opt_finite_float(lon_s) if lon_s else None
+            if not name or lat_v is None or lon_v is None or not (-90.0 <= lat_v <= 90.0 and -180.0 <= lon_v <= 180.0):
                 if warnings_out is not None:
-                    warnings_out.append(
-                        f"{waypoints_csv.name}: unrecognized CSV header {list(reader.fieldnames or [])}; "
-                        "expected name/Waypoint_Name, lat/Latitude, and lon/Longitude columns."
-                    )
-                return []
-            for row_idx, row in enumerate(reader, start=2):
-                norm = {str(k).strip().lower(): str(v).strip() for k, v in row.items() if k is not None and v is not None}
-                if not any(norm.values()):
-                    continue
-                name = _first_present(norm, WAYPOINT_NAME_COLS)
-                lat_s = _first_present(norm, WAYPOINT_LAT_COLS)
-                lon_s = _first_present(norm, WAYPOINT_LON_COLS)
-                lat_v = coerce_opt_finite_float(lat_s) if lat_s else None
-                lon_v = coerce_opt_finite_float(lon_s) if lon_s else None
-                if not name or lat_v is None or lon_v is None or not (-90.0 <= lat_v <= 90.0 and -180.0 <= lon_v <= 180.0):
+                    warnings_out.append(f"{waypoints_csv.name} row {row_idx}: skipped incomplete or out-of-bounds waypoint.")
+                continue
+            ele_s = _first_present(norm, WAYPOINT_ELE_COLS)
+            ele_ft: float | None = None
+            if ele_s:
+                ele_ft = coerce_opt_finite_float(ele_s)
+                if ele_ft is None or not math.isfinite(ele_ft):
                     if warnings_out is not None:
-                        warnings_out.append(f"{waypoints_csv.name} row {row_idx}: skipped incomplete or out-of-bounds waypoint.")
+                        warnings_out.append(f"{waypoints_csv.name} row {row_idx}: skipped non-finite elevation {ele_s!r}.")
                     continue
-                ele_s = _first_present(norm, WAYPOINT_ELE_COLS)
-                ele_ft: float | None = None
-                if ele_s:
-                    ele_ft = coerce_opt_finite_float(ele_s)
-                    if ele_ft is None or not math.isfinite(ele_ft):
-                        if warnings_out is not None:
-                            warnings_out.append(f"{waypoints_csv.name} row {row_idx}: skipped non-finite elevation {ele_s!r}.")
-                        continue
-                rec: dict[str, Any] = {"name": name, "lat": lat_v, "lon": lon_v, "ele_ft": ele_ft, "source": waypoints_csv.name}
-                if norm.get("category") or norm.get("type"):
-                    rec["category"] = norm.get("category") or norm.get("type")
-                if norm.get("description") or norm.get("notes") or norm.get("note"):
-                    rec["description"] = norm.get("description") or norm.get("notes") or norm.get("note")
-                out.append(rec)
+            rec: dict[str, Any] = {"name": name, "lat": lat_v, "lon": lon_v, "ele_ft": ele_ft, "source": waypoints_csv.name}
+            if norm.get("category") or norm.get("type"):
+                rec["category"] = norm.get("category") or norm.get("type")
+            if norm.get("description") or norm.get("notes") or norm.get("note"):
+                rec["description"] = norm.get("description") or norm.get("notes") or norm.get("note")
+            out.append(rec)
     except OSError as exc:
         if warnings_out is not None:
             warnings_out.append(f"{waypoints_csv.name}: failed to read CSV ({exc}).")

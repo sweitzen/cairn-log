@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import re
 
-from cairn_log.core.descriptions import bundle_descriptions_text, unbundle_descriptions_text
+from cairn_log.core.descriptions import HTML_COMMENT_RE, bundle_descriptions_text, unbundle_descriptions_text
 from cairn_log.domain.constants import (
     DAY_ID_RE,
     DEFAULT_INSTAGRAM_MAX_CHARS,
@@ -79,7 +79,7 @@ class DaySummary:
 
 def _stripped_sections(body: str) -> dict[str, str]:
     """Join ``split_markdown_sections(body)`` line lists into stripped block strings."""
-    return {key: "\n".join(lines).strip() for key, lines in split_markdown_sections(body).items()}
+    return {key: "\n".join(lines).strip() for key, lines in split_markdown_sections(HTML_COMMENT_RE.sub("", body)).items()}
 
 
 def find_trip_summary_file(descriptions_dir: Path) -> Path | None:

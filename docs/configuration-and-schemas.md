@@ -94,14 +94,14 @@ To ensure archived trips on a NAS rebuild identically years later even if `share
 
 ## 3. Gitignored Workspace & Shared YAML Schemas
 
-Checked-in starter templates for all twelve gitignored configuration, context, and narrative files live in `examples/` and are validated automatically by `tests/test_architecture.py`:
+Checked-in starter templates for all twelve gitignored files live in `examples/` (7 YAML files below and 5 authored Markdown/CSV files in Section 4) and are validated automatically by `tests/test_architecture.py`:
 
-- **`shared/user.yml` (`examples/user.example.yml`):** Partial `config.yml` overlay for workstation tool paths (`paths.exiftool_path`, `paths.ors_api_key_path`, `paths.credentials_path`, `paths.token_path`) and personal home timezone defaults.
-- **`shared/athlete_profile.yml` (`examples/athlete_profile.example.yml`):** Reusable physiological baseline consumed by Mifflin-St Jeor BMR, Looney LCDA load-ratio scaling, and Keytel heart-rate cross-checks (`body_weight_lb`, `height_in`, `age`, `sex`, optional `rmr_kcal_day` and `vo2_max`).
-- **`shared/food_catalog.yml` (`examples/food_catalog.example.yml`):** Reusable ration dictionary under `items:` keyed by slug (`label`, `kcal`, `gross_g` including wrapper, `net_g` edible mass so `gross_g - net_g` transfers automatically to carried pack trash upon consumption, `carbs_g`, `fat_g`, `protein_g`, `sodium_mg`, `caffeine_mg`, and `water_mix_ml` reconstitution water deducted from carried pack water at consumption time).
-- **`shared/timezone_windows.yml` (`examples/timezone_windows.example.yml`):** Chronological `timezone_windows` list (`start`, `end`, `timezone`, optional `fallback_offset_hours` and `note`) translating naive wall-clock sensor exports (LibreView CGM CSVs) into exact UTC epoch milliseconds across travel flights and border crossings.
-- **`trips/<slug>/trip.yml` (`examples/trip.example.yml`):** Partial `config.yml` overlay scoped to a single expedition (`trip.timezone`, `maps.basemap`, `media.exclude_files`, `story_units.manual_splits`, `journal.*`).
-- **`trips/<slug>/sources.yml` (`examples/sources.example.yml`):** Non-destructive external master media directory manifest supporting `recursive`, `exclude_dirs` (`Edited`, `RAW`, `Rejects`, `Trash`), optional `date_range`, and `directories`:
+- **`shared/user.yml` ([`examples/user.example.yml`](../examples/user.example.yml)):** Partial `config.yml` overlay for workstation tool paths (`paths.exiftool_path`, `paths.ors_api_key_path`, `paths.credentials_path`, `paths.token_path`) and personal home timezone defaults.
+- **`shared/athlete_profile.yml` ([`examples/athlete_profile.example.yml`](../examples/athlete_profile.example.yml)):** Reusable physiological baseline consumed by Mifflin-St Jeor BMR, Looney LCDA load-ratio scaling, and Keytel heart-rate cross-checks (`body_weight_lb`, `height_in`, `age`, `sex`, optional `rmr_kcal_day` and `vo2_max`).
+- **`shared/food_catalog.yml` ([`examples/food_catalog.example.yml`](../examples/food_catalog.example.yml)):** Reusable ration dictionary under `items:` keyed by slug (`label`, `kcal`, `gross_g` including wrapper, `net_g` edible mass so `gross_g - net_g` transfers automatically to carried pack trash upon consumption, `carbs_g`, `fat_g`, `protein_g`, `sodium_mg`, `caffeine_mg`, and `water_mix_ml` reconstitution water deducted from carried pack water at consumption time).
+- **`shared/timezone_windows.yml` ([`examples/timezone_windows.example.yml`](../examples/timezone_windows.example.yml)):** Chronological `timezone_windows` list (`start`, `end`, `timezone`, optional `fallback_offset_hours` and `note`) translating naive wall-clock sensor exports (LibreView CGM CSVs) into exact UTC epoch milliseconds across travel flights and border crossings.
+- **`trips/<slug>/trip.yml` ([`examples/trip.example.yml`](../examples/trip.example.yml)):** Partial `config.yml` overlay scoped to a single expedition (`trip.timezone`, `maps.basemap`, `media.exclude_files`, `story_units.manual_splits`, `journal.*`).
+- **`trips/<slug>/sources.yml` ([`examples/sources.example.yml`](../examples/sources.example.yml)):** Non-destructive external master media directory manifest supporting `recursive`, `exclude_dirs` (`Edited`, `RAW`, `Rejects`, `Trash`), optional `date_range`, and `directories`:
   ```yaml
   # Windows path warning: use unquoted paths, single quotes ('C:\Users\...'), or forward slashes ('C:/Users/...').
   # Never double-quote Windows backslashes ("C:\Users\...") because YAML parses \U as an 8-hex-digit Unicode escape!
@@ -111,7 +111,7 @@ Checked-in starter templates for all twelve gitignored configuration, context, a
   directories:
     - '/mnt/nas/photos/2026/2026-08-10'
   ```
-- **`trips/<slug>/fuel_log.yml` (`examples/fuel_log.example.yml`):** Pack mass, hydration anchor, ration ledger, and counterfactual scenario specification validated strictly by `domain/fuel_schema.py` and `core/pack_state.py`:
+- **`trips/<slug>/fuel_log.yml` ([`examples/fuel_log.example.yml`](../examples/fuel_log.example.yml)):** Pack mass, hydration anchor, ration ledger, and counterfactual scenario specification validated strictly by `domain/fuel_schema.py` and `core/pack_state.py`:
   - **Top-Level Keys:** `schema_version` (optional), `athlete` (optional per-trip override of `shared/athlete_profile.yml`), `food_catalog` / `items` (optional inline additions to `shared/food_catalog.yml`), `pack`, `days`, and `scenarios`.
   - **`pack:` Keys:** `base_weight_lb`, `food_container_lb`, `stove_fuel_start_g` (grams of starting stove fuel added to base mass), `initial_water_l`, `max_water_capacity_l`, `default_terrain_factor` ($\eta \in [0.5, 5.0]$), `rest_pack_off` (`true`/`false`), `initial_food_gross_lb` (`null` auto-sums carried `gross_g` across all logged days, or pin an exact weighed starting food mass in lb), `drink_l_per_hr_trail`, and `drink_l_per_hr_camp` (for unanchored off-trail camp spans).
   - **`days.<YYYY-MM-DD>:` Keys:** `terrain_factor`, `notes`, `intake` (list of `{item, qty, phase, time, carried, water_mix_ml, ...}` catalog entries or `{label, kcal, gross_g, net_g, carbs_g, fat_g, protein_g, sodium_mg, caffeine_mg, ...}` inline entries; `phase: "pre_hike"` defaults to `carried: false`), `water` (list requiring `time: "HH:MM"` plus `location`, `remaining_l` observed anchor, `refill_to_l`, `add_l`, `trash_drop`, `note`), and `pack_events` (list requiring `time: "HH:MM"` plus `kind` in `trash_drop` | `food_giveaway` | `gear_drop`, signed `delta_lb`, and `note`).
@@ -123,7 +123,7 @@ Checked-in starter templates for all twelve gitignored configuration, context, a
 
 Beyond YAML configuration, `cairn-log` parses five human- or LLM-authored Markdown and CSV file formats inside `trips/<slug>/`.
 
-### 4.1 Story Unit Descriptions (`trips/<slug>/descriptions/<YYYY-MM-DD>/DayXX_YY_descriptions.md` — Template: `examples/Day01_01_descriptions.example.md`)
+### 4.1 Story Unit Descriptions (`trips/<slug>/descriptions/<YYYY-MM-DD>/DayXX_YY_descriptions.md` — Template: [`examples/Day01_01_descriptions.example.md`](../examples/Day01_01_descriptions.example.md))
 
 Consumed by `cairn tag`, `cairn maps`, `cairn journal`, `cairn bundle`/`unbundle`, `cairn status`, and `cairn units --summary-input`. Discovered recursively under `descriptions/` (accepting plural `DayXX_YY_descriptions.md` canonically as well as singular `DayXX_YY_description.md`).
 
@@ -160,7 +160,7 @@ Morning shade held along the upper limestone alcoves as the grade steepened abov
 - **How All 9 Frontmatter Fields Are Used:** `unit` binds the file to `output/<date>/DayXX_YY/`; `title` and `tags` embed into XMP/IPTC/EXIF/QuickTime metadata (`cairn tag`), title `DayXX_YY_map.jpg` (`cairn maps`), and headline the Story Unit card + tag filter chips in `cairn journal`; `date`, `location`, `trail_mile`, `elevation_ft`, and `time` populate Story Unit metadata headers in `cairn journal` (falling back to raw GPX interpolation and `waypoints.csv` `nearest_waypoint` only when omitted); `expected_count` enforces exact `## Media` item count parity.
 - **Accepted `## Media` Bullet Formats:** Either ``- **#01** (`filename.jpg`): Caption...`` (recommended) or ``1. `filename.jpg` — Caption...``. Every entry **must stay on a single unwrapped line** with backticks enclosing the exact media basename.
 
-### 4.2 Day Summaries (`trips/<slug>/descriptions/<YYYY-MM-DD>/DayXX_summary.md` — Template: `examples/Day01_summary.example.md`)
+### 4.2 Day Summaries (`trips/<slug>/descriptions/<YYYY-MM-DD>/DayXX_summary.md` — Template: [`examples/Day01_summary.example.md`](../examples/Day01_summary.example.md))
 
 Consumed by `cairn tag --tag-overview-maps` (embedded into `output/<date>/_maps/DayXX_overview_map.jpg`), `cairn journal` (rendered at the top of each `Day X` chapter), `cairn status`, and `cairn bundle --summaries` / `cairn unbundle --summaries`.
 
@@ -184,7 +184,7 @@ tags:
 Nine-mile climb from valley spruce forest onto alpine benches above timberline, settling into camp before dusk.
 ```
 
-### 4.3 Trip Summary (`trips/<slug>/descriptions/trip_summary.md` — Template: `examples/trip_summary.example.md`)
+### 4.3 Trip Summary (`trips/<slug>/descriptions/trip_summary.md` — Template: [`examples/trip_summary.example.md`](../examples/trip_summary.example.md))
 
 Consumed by `cairn journal` (rendered on the `Overview` landing chapter and OpenGraph metadata), `cairn tag` validation, `cairn status`, and `cairn bundle --summaries` / `cairn unbundle --summaries`.
 
@@ -211,7 +211,7 @@ Five-day high-route loop linking three passes above timberline with deep glaciat
 All telemetry, maps, and WebP plates compiled reproducibly from raw field tracks and sensor logs.
 ```
 
-### 4.4 Field Notes (`trips/<slug>/field_notes.md` — Template: `examples/field_notes.example.md`)
+### 4.4 Field Notes (`trips/<slug>/field_notes.md` — Template: [`examples/field_notes.example.md`](../examples/field_notes.example.md))
 
 Freeform expedition notebook grouped under `## Trip` / `## Trip Notes` (expedition-wide notes) and `## YYYY-MM-DD` date headings (e.g., `## 2026-08-10 — Day 1: Creek TH to Upper Basin`). Consumed by `cairn units`, `cairn sync-splits`, `cairn units --summary-input`, `cairn status`, and opt-in `cairn journal --notes`:
 
@@ -231,7 +231,7 @@ Freeform expedition notebook grouped under `## Trip` / `## Trip Notes` (expediti
 - **Unit Assignment & Provenance Tags:** Multi-line `<!-- ... -->` HTML comments are stripped before parsing. Bullets anchored to a media filename (`[20260810_132015.jpg | retro]`) bind directly to that item's `#NN` row inside its Story Unit; 24-hour (`[14:45]`) or 12-hour (`[2:45 PM]`) timestamps interpolate exact GPX trail mile/elevation and bind to the enclosing (`±120s`) Story Unit (or inter-unit gap); undated bullets appear at the day level. Extra pipe tokens (`retro`, `audio`) are preserved as provenance tags.
 - **Privacy Gating (`[private]` / `[secret]` / `[personal]`):** Stripped by default across `units`, `sync-splits`, `units --summary-input`, and `journal` unless `--private-notes` is explicitly passed.
 
-### 4.5 Named Landmarks (`trips/<slug>/waypoints.csv` — Template: `examples/waypoints.example.csv`)
+### 4.5 Named Landmarks (`trips/<slug>/waypoints.csv` — Template: [`examples/waypoints.example.csv`](../examples/waypoints.example.csv))
 
 Optional CSV consumed by **four** stages: (1) `cairn units` / `sync-splits` (`nearest_waypoint` within `story_units.waypoint_match_feet`), (2) `cairn maps` (plotted alongside USGS GNIS features on overview and unit map cards), (3) `cairn excel` (`Waypoints` worksheet when `excel_upload.include_waypoints_sheet: true`), and (4) `cairn journal` (fallback Story Unit `location` label).
 

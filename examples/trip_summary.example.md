@@ -1,4 +1,5 @@
 ---
+# trips/<slug>/descriptions/trip_summary.md — Expedition-wide intro & outro narrative (gitignored)
 trip: 2026-08_alpine-loop
 title: "Alpine Loop: High Passes & Glaciated Basins"
 dates: "2026-08-10 → 2026-08-14"

@@ -1,3 +1,5 @@
+# trips/<slug>/waypoints.csv — Optional named trailheads, camps, springs, passes & landmarks (gitignored)
+# Accepted header aliases include name/Waypoint_Name, lat/Latitude, lon/Longitude, and optional ele_ft/Elevation_ft.
 name,lat,lon,ele_ft,category,description
 Creek Trailhead,37.798500,-107.672200,9840,trailhead,Main parking area and trail register
 Upper Seam Spring,37.812400,-107.664100,10420,water,Reliable cold limestone spring 40 ft east of trail

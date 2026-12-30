@@ -1,4 +1,6 @@
 ---
+# trips/<slug>/descriptions/<YYYY-MM-DD>/DayXX_YY_descriptions.md — Story Unit narrative & captions (gitignored)
+# (Flat `trips/<slug>/descriptions/DayXX_YY_descriptions.md` is also discovered recursively.)
 unit: Day01_01
 date: 2026-08-10
 title: "Stepping Off Creek Trailhead: Upper Limestone Switchbacks"
