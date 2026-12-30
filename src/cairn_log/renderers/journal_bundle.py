@@ -20,12 +20,12 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageOps
 
 from cairn_log.config import CairnConfig
+from cairn_log.domain.fs_io import copy_writable, unlink_force
 from cairn_log.core.media_io import ensure_heif_registered
 
 ASSETS_DIR = Path(__file__).resolve().parents[1] / "assets" / "journal"
@@ -197,7 +197,7 @@ def write_journal_bundle(
     (out_dir / "data").mkdir(parents=True, exist_ok=True)
 
     for asset_name in ("styles.css", "cairn_map.css", "cairn_map.js", "app.js"):
-        shutil.copy2(ASSETS_DIR / asset_name, out_dir / "assets" / asset_name)
+        copy_writable(ASSETS_DIR / asset_name, out_dir / "assets" / asset_name)
 
     (out_dir / ".nojekyll").write_text("", encoding="utf-8")
 
@@ -314,7 +314,7 @@ def write_journal_bundle(
                 active_media_paths.add(full_dest.resolve())
                 full_dest.parent.mkdir(parents=True, exist_ok=True)
                 if force or not full_dest.is_file() or full_dest.stat().st_mtime < src_p.stat().st_mtime:
-                    shutil.copy2(src_p, full_dest)
+                    copy_writable(src_p, full_dest)
                     encoded += 1
                 else:
                     cached += 1
@@ -332,7 +332,7 @@ def write_journal_bundle(
     if media_root.is_dir():
         for existing_file in sorted(media_root.rglob("*")):
             if existing_file.is_file() and existing_file.resolve() not in active_media_paths:
-                existing_file.unlink()
+                unlink_force(existing_file)
 
     stamp_path.write_text(json.dumps(cur_stamp, sort_keys=True) + "\n", encoding="utf-8")
 

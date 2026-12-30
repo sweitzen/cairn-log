@@ -152,13 +152,16 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
         render_day_overview_fn = render_day_overview_map
         render_unit_fn = render_unit_map
 
+    desc_warns: list[str] = []
     desc_by_unit: dict[str, StoryUnitDescription] = (
-        load_descriptions_map(active_cfg.paths.descriptions_dir)
+        load_descriptions_map(active_cfg.paths.descriptions_dir, warnings_out=desc_warns)
         if active_cfg.maps.use_descriptions
         else {}
     )
 
     all_gpx_tracks: list[Any] = []
+    for dw in desc_warns:
+        print(f"  [WARN] {dw}")
     all_gpx_wpts: list[Any] = []
     rendered_cards = 0
 

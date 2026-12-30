@@ -19,45 +19,70 @@ from cairn_log.core.gpx_io import interpolate_gpx
 from cairn_log.domain.geo import haversine_ft
 from cairn_log.domain.yaml_io import coerce_opt_finite_float
 
+WAYPOINT_NAME_COLS: tuple[str, ...] = ("name", "waypoint_name", "waypoint", "wpt_name", "wpt", "title", "label", "feature", "landmark")
+WAYPOINT_LAT_COLS: tuple[str, ...] = ("lat", "latitude", "y")
+WAYPOINT_LON_COLS: tuple[str, ...] = ("lon", "lng", "long", "longitude", "x")
+WAYPOINT_ELE_COLS: tuple[str, ...] = ("ele_ft", "elevation_ft", "elev_ft", "altitude_ft")
 
-def load_optional_waypoints(waypoints_csv: Path | None) -> list[dict[str, Any]]:
-    """Load named landmarks from an optional ``waypoints.csv`` file (``name,lat,lon[,ele_ft]``)."""
+
+def _first_present(norm: dict[str, str], keys: tuple[str, ...]) -> str:
+    """Return the first non-empty value in ``norm`` matching ``keys``."""
+    for key in keys:
+        if norm.get(key):
+            return norm[key]
+    return ""
+
+
+def load_optional_waypoints(
+    waypoints_csv: Path | None,
+    *,
+    warnings_out: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Load named landmarks from an optional ``waypoints.csv`` file."""
     if waypoints_csv is None or not waypoints_csv.is_file():
         return []
     out: list[dict[str, Any]] = []
     try:
         with waypoints_csv.open("r", encoding="utf-8-sig", newline="") as handle:
             reader = csv.DictReader(handle)
-            for row in reader:
-                norm = {
-                    str(k).strip().lower(): str(v).strip()
-                    for k, v in row.items()
-                    if k is not None and v is not None
-                }
-                name = norm.get("name") or norm.get("title") or norm.get("label") or ""
-                lat_s = norm.get("lat") or norm.get("latitude") or ""
-                lon_s = norm.get("lon") or norm.get("lng") or norm.get("longitude") or ""
-                if not (name and lat_s and lon_s):
+            headers = {str(h).strip().lower() for h in (reader.fieldnames or []) if h is not None}
+            if not (headers & set(WAYPOINT_NAME_COLS) and headers & set(WAYPOINT_LAT_COLS) and headers & set(WAYPOINT_LON_COLS)):
+                if warnings_out is not None:
+                    warnings_out.append(
+                        f"{waypoints_csv.name}: unrecognized CSV header {list(reader.fieldnames or [])}; "
+                        "expected name/Waypoint_Name, lat/Latitude, and lon/Longitude columns."
+                    )
+                return []
+            for row_idx, row in enumerate(reader, start=2):
+                norm = {str(k).strip().lower(): str(v).strip() for k, v in row.items() if k is not None and v is not None}
+                if not any(norm.values()):
                     continue
-                lat_v = coerce_opt_finite_float(lat_s)
-                lon_v = coerce_opt_finite_float(lon_s)
-                if lat_v is None or lon_v is None or not (-90.0 <= lat_v <= 90.0 and -180.0 <= lon_v <= 180.0):
+                name = _first_present(norm, WAYPOINT_NAME_COLS)
+                lat_s = _first_present(norm, WAYPOINT_LAT_COLS)
+                lon_s = _first_present(norm, WAYPOINT_LON_COLS)
+                lat_v = coerce_opt_finite_float(lat_s) if lat_s else None
+                lon_v = coerce_opt_finite_float(lon_s) if lon_s else None
+                if not name or lat_v is None or lon_v is None or not (-90.0 <= lat_v <= 90.0 and -180.0 <= lon_v <= 180.0):
+                    if warnings_out is not None:
+                        warnings_out.append(f"{waypoints_csv.name} row {row_idx}: skipped incomplete or out-of-bounds waypoint.")
                     continue
-                ele_s = norm.get("ele_ft") or norm.get("elevation_ft") or ""
+                ele_s = _first_present(norm, WAYPOINT_ELE_COLS)
+                ele_ft: float | None = None
                 if ele_s:
                     ele_ft = coerce_opt_finite_float(ele_s)
                     if ele_ft is None or not math.isfinite(ele_ft):
+                        if warnings_out is not None:
+                            warnings_out.append(f"{waypoints_csv.name} row {row_idx}: skipped non-finite elevation {ele_s!r}.")
                         continue
-                else:
-                    ele_ft = None
-                out.append({
-                    "name": name,
-                    "lat": lat_v,
-                    "lon": lon_v,
-                    "ele_ft": ele_ft,
-                    "source": waypoints_csv.name,
-                })
-    except OSError:
+                rec: dict[str, Any] = {"name": name, "lat": lat_v, "lon": lon_v, "ele_ft": ele_ft, "source": waypoints_csv.name}
+                if norm.get("category") or norm.get("type"):
+                    rec["category"] = norm.get("category") or norm.get("type")
+                if norm.get("description") or norm.get("notes") or norm.get("note"):
+                    rec["description"] = norm.get("description") or norm.get("notes") or norm.get("note")
+                out.append(rec)
+    except OSError as exc:
+        if warnings_out is not None:
+            warnings_out.append(f"{waypoints_csv.name}: failed to read CSV ({exc}).")
         return []
     return out
 
@@ -107,15 +132,9 @@ def evaluate_photo_gpx_alignment(
         geo_items = [it for it in day_items if it.get("exif_lat") is not None and it.get("exif_lon") is not None]
         if gpx is None:
             day_rows.append({
-                "date_str": d_str,
-                "gpx_filename": None,
-                "media_count": len(day_items),
-                "geotagged_count": len(geo_items),
-                "median_err_ft": None,
-                "max_err_ft": None,
-                "outlier_count": None,
-                "best_offset_sec": 0,
-                "best_median_ft": 0.0,
+                "date_str": d_str, "gpx_filename": None, "media_count": len(day_items),
+                "geotagged_count": len(geo_items), "median_err_ft": None, "max_err_ft": None,
+                "outlier_count": None, "best_offset_sec": 0, "best_median_ft": 0.0,
             })
             continue
 
@@ -128,25 +147,16 @@ def evaluate_photo_gpx_alignment(
             if err > outlier_ft:
                 day_outliers += 1
                 outliers.append({
-                    "date_str": d_str,
-                    "filename": str(it["filename"]),
-                    "time_local": it["time_local"],
-                    "error_ft": err,
-                    "phase": str(interp["phase"]),
-                    "nearest_gap_sec": float(interp["nearest_gap_sec"]),
+                    "date_str": d_str, "filename": str(it["filename"]), "time_local": it["time_local"],
+                    "error_ft": err, "phase": str(interp["phase"]), "nearest_gap_sec": float(interp["nearest_gap_sec"]),
                 })
 
         best_off, best_med = estimate_best_clock_offset_sec(geo_items, gpx)
         day_rows.append({
-            "date_str": d_str,
-            "gpx_filename": str(gpx["filename"]),
-            "media_count": len(day_items),
-            "geotagged_count": len(geo_items),
-            "median_err_ft": statistics.median(errs) if errs else None,
-            "max_err_ft": max(errs) if errs else None,
-            "outlier_count": day_outliers,
-            "best_offset_sec": best_off,
-            "best_median_ft": best_med,
+            "date_str": d_str, "gpx_filename": str(gpx["filename"]), "media_count": len(day_items),
+            "geotagged_count": len(geo_items), "median_err_ft": statistics.median(errs) if errs else None,
+            "max_err_ft": max(errs) if errs else None, "outlier_count": day_outliers,
+            "best_offset_sec": best_off, "best_median_ft": best_med,
         })
 
     return day_rows, outliers

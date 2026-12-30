@@ -31,9 +31,10 @@ from cairn_log.domain.constants import (
 from cairn_log.domain.geo import extract_date_str
 from cairn_log.domain.time_windows import parse_local_hhmm
 
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 BULLET_RE = re.compile(r"^\s*[-*]\s+(?:\[([^\]]+)\]\s*)?(.+?)\s*$")
-HHMM_TOKEN_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?$")
-LEADING_HHMM_BODY_RE = re.compile(r"^(\d{1,2}:\d{2}(?::\d{2})?)\s+(.+?)\s*$")
+HHMM_TOKEN_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AaPp][Mm])?$")
+LEADING_HHMM_BODY_RE = re.compile(r"^(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AaPp][Mm]\b)?)\s+(.+?)\s*$")
 INLINE_PRIVATE_TAG_RE = re.compile(r"\[\s*(?:private|secret|personal)\s*\]", re.IGNORECASE)
 LATLON_TOKEN_RE = re.compile(r"^([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)$")
 SUPPORTED_NOTE_MEDIA_EXTS: frozenset[str] = frozenset(ext.lower() for ext in (*DEFAULT_IMAGE_EXTS, *DEFAULT_VIDEO_EXTS))
@@ -60,6 +61,7 @@ class FieldNotesBook:
     source_path: Path | None
     trip_notes: list[FieldNoteEntry] = field(default_factory=list)
     by_date: dict[str, list[FieldNoteEntry]] = field(default_factory=dict)
+    skipped_headings: tuple[str, ...] = ()
 
     @property
     def exists(self) -> bool:
@@ -89,6 +91,7 @@ class ResolvedDayFieldNotes:
     unit_notes: dict[str, list[tuple[FieldNoteEntry, dict[str, Any] | None, str | None]]] = field(default_factory=dict)
     gap_notes: dict[str, list[tuple[FieldNoteEntry, dict[str, Any] | None]]] = field(default_factory=dict)
     omitted_private_count: int = 0
+    unmatched_filenames: list[str] = field(default_factory=list)
 
 
 def _is_media_filename_token(token: str) -> bool:
@@ -171,9 +174,10 @@ def load_field_notes(path: Path | None) -> FieldNotesBook:
     if path is None or not path.is_file():
         return FieldNotesBook(source_path=None)
 
-    raw = path.read_text(encoding="utf-8-sig")
+    raw = HTML_COMMENT_RE.sub("", path.read_text(encoding="utf-8-sig"))
     trip_notes: list[FieldNoteEntry] = []
     by_date: dict[str, list[FieldNoteEntry]] = defaultdict(list)
+    skipped_headings: list[str] = []
     cur_sec: str | None = None
 
     for line in raw.splitlines():
@@ -185,6 +189,7 @@ def load_field_notes(path: Path | None) -> FieldNotesBook:
             elif ISO_DATE_RE.match(heading[:10]) and extract_date_str(heading[:10]) == heading[:10]:
                 cur_sec = heading[:10]
             else:
+                skipped_headings.append(heading)
                 cur_sec = None
             continue
 
@@ -218,7 +223,7 @@ def load_field_notes(path: Path | None) -> FieldNotesBook:
         else:
             by_date[cur_sec].append(entry)
 
-    return FieldNotesBook(source_path=path, trip_notes=trip_notes, by_date=dict(by_date))
+    return FieldNotesBook(source_path=path, trip_notes=trip_notes, by_date=dict(by_date), skipped_headings=tuple(skipped_headings))
 
 
 def resolve_day_field_notes(
@@ -269,6 +274,7 @@ def resolve_day_field_notes(
                 }
                 out.unit_notes.setdefault(uid, []).append((entry, gpx_ctx, frame_lbl))
                 continue
+            out.unmatched_filenames.append(entry.target_filename)
             out.day_general_notes.append((entry, None))
             continue
 

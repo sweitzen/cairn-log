@@ -202,15 +202,25 @@ def iter_utc_hour_bins(date_str: str, local_tz: tzinfo) -> list[tuple[int, int, 
 
 
 def parse_local_hhmm(date_str: str, hhmm: str, local_tz: tzinfo) -> datetime:
-    """Parse ``'HH:MM'`` or ``'HH:MM:SS'`` on ``date_str`` in ``local_tz`` (``'24:00'`` -> next-day midnight)."""
+    """Parse ``'HH:MM[:SS]'`` or 12-hour ``'H:MM[:SS] AM/PM'`` on ``date_str`` in ``local_tz``."""
     cleaned = hhmm.strip()
+    meridiem: str | None = None
+    m_ampm = re.match(r"^(.+?)\s*([AaPp][Mm])$", cleaned)
+    if m_ampm:
+        cleaned = m_ampm.group(1).strip()
+        meridiem = m_ampm.group(2).upper()
     parts = cleaned.split(":")
     if len(parts) not in (2, 3):
-        raise ValueError(f"Expected HH:MM or HH:MM:SS time token, got {hhmm!r}.")
+        raise ValueError(f"Expected HH:MM[:SS] or H:MM[:SS] AM/PM time token, got {hhmm!r}.")
     hour = int(parts[0])
     minute = int(parts[1])
     second = int(parts[2]) if len(parts) == 3 else 0
     base = datetime.strptime(date_str, "%Y-%m-%d")
+    if meridiem is not None:
+        if not (1 <= hour <= 12 and 0 <= minute <= 59 and 0 <= second <= 59):
+            raise ValueError(f"Out-of-range 12-hour time token {hhmm!r} on {date_str}.")
+        hour = (0 if hour == 12 else hour) if meridiem == "AM" else (12 if hour == 12 else hour + 12)
+        return localize_monotonic(base.replace(hour=hour, minute=minute, second=second), local_tz)
     if hour == 24 and minute == 0 and second == 0:
         return localize_monotonic(base + timedelta(days=1), local_tz)
     if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):

@@ -12,11 +12,11 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 import re
-import shutil
 from typing import Any
 import xml.etree.ElementTree as ET
 
 from cairn_log.config import CairnConfig
+from cairn_log.domain.fs_io import copy_writable
 from cairn_log.core.gpx_io import slice_gpx_points_for_unit
 from cairn_log.core.route_synth import clamp_monotonic_utc
 from cairn_log.domain.geo import ft_to_m
@@ -149,5 +149,5 @@ def archive_source_gpx(src_gpx_path: Path, out_dir: Path) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     dest = out_dir / src_gpx_path.name
     if src_gpx_path.resolve() != dest.resolve():
-        shutil.copy2(src_gpx_path, dest)
+        copy_writable(src_gpx_path, dest)
     return dest

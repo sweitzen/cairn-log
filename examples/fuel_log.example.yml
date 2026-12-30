@@ -3,12 +3,14 @@
 pack:
   base_weight_lb: 18.5
   food_container_lb: 0.5
+  stove_fuel_start_g: 0.0                # Optional starting canister/alcohol fuel mass (grams)
   initial_water_l: 2.5
   max_water_capacity_l: 6.0
   default_terrain_factor: 1.20
   rest_pack_off: true
   initial_food_gross_lb: null            # null = sum carried `gross_g` across all logged days automatically
   drink_l_per_hr_trail: 0.45
+  drink_l_per_hr_camp: 0.0               # Optional unanchored off-trail camp hydration rate (L/hr)
 
 days:
   "2026-08-10":

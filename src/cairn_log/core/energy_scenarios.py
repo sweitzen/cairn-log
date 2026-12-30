@@ -22,6 +22,7 @@ from cairn_log.core.biometrics import TripBiometricsReport, analyze_trip_biometr
 from cairn_log.core.energy import TripEnergyReport, analyze_trip_energy
 from cairn_log.core.gpx_io import load_filtered_gpx_tracks
 from cairn_log.core.pack_state import FuelLogModel, coerce_fuel_bool, load_fuel_log_model, resolve_energy_snapshot_path
+from cairn_log.domain.fuel_schema import validate_scenario_overlay_dict
 from cairn_log.domain.yaml_io import coerce_yaml_finite_float, load_yaml_mapping
 
 SWEEP_PARAM_ALIASES: dict[str, str] = {
@@ -187,6 +188,7 @@ def _resolve_named_scenario_chain(
 
 def apply_scenario_overlay(base_fuel: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
     """Apply a single scenario patch dictionary onto a deep copy of ``base_fuel``."""
+    validate_scenario_overlay_dict(overlay, "scenario")
     out = copy.deepcopy(base_fuel)
 
     if isinstance(overlay.get("athlete"), dict):

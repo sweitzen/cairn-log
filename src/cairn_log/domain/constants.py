@@ -101,6 +101,7 @@ BUNDLE_END_RE = re.compile(r"^<!--\s*END\s+FILE:\s*(.+?)\s*-->$")
 
 # Metadata & social-posting length ceilings
 DEFAULT_IPTC_MAX_BYTES = 2000
+IPTC_OBJECT_NAME_MAX_BYTES = 64
 DEFAULT_INSTAGRAM_MAX_CHARS = 2200
 
 # Canonical workspace & archival filenames

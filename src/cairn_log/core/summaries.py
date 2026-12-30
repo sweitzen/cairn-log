@@ -17,6 +17,8 @@ from cairn_log.domain.constants import (
     DAY_ID_RE,
     DEFAULT_INSTAGRAM_MAX_CHARS,
     DEFAULT_IPTC_MAX_BYTES,
+    IPTC_OBJECT_NAME_MAX_BYTES,
+    ISO_DATE_DIR_RE,
 )
 from cairn_log.domain.yaml_io import (
     coerce_yaml_int,
@@ -26,6 +28,12 @@ from cairn_log.domain.yaml_io import (
 )
 
 DAY_SUMMARY_FILENAME_RE = re.compile(r"^Day(\d+)_summary\.md$", re.IGNORECASE)
+ALLOWED_TRIP_SUMMARY_FM_KEYS: frozenset[str] = frozenset({
+    "trip", "title", "dates", "days", "distance_mi", "elevation_gain_ft", "elevation_loss_ft", "tags",
+})
+ALLOWED_DAY_SUMMARY_FM_KEYS: frozenset[str] = frozenset({
+    "day", "date", "title", "route", "distance_mi", "elevation_ft", "time", "tags",
+})
 
 
 @dataclass
@@ -38,9 +46,12 @@ class TripSummary:
     dates: str | None = None
     days: int | None = None
     distance_mi: str | None = None
+    elevation_gain_ft: str | None = None
+    elevation_loss_ft: str | None = None
     tags: list[str] = field(default_factory=list)
     intro: str = ""
     outro: str = ""
+    unknown_frontmatter_keys: tuple[str, ...] = ()
 
 
 @dataclass
@@ -55,8 +66,10 @@ class DaySummary:
     route: str | None = None
     distance_mi: str | None = None
     elevation_ft: str | None = None
+    time: str | None = None
     tags: list[str] = field(default_factory=list)
     summary: str = ""
+    unknown_frontmatter_keys: tuple[str, ...] = ()
 
     @property
     def overview_map_filename(self) -> str:
@@ -96,16 +109,20 @@ def parse_trip_summary_file(path: Path | None) -> TripSummary | None:
     secs = _stripped_sections(body)
     tags = parse_frontmatter_tags(fm)
     days_val = coerce_yaml_int(fm["days"], f"{path.name} days") if fm.get("days") is not None else None
+    unknown_fm = tuple(sorted(str(k) for k in fm if str(k) not in ALLOWED_TRIP_SUMMARY_FM_KEYS))
     return TripSummary(
         path=path,
         trip=str(fm["trip"]).strip() if fm.get("trip") else None,
         title=str(fm["title"]).strip() if fm.get("title") else None,
         dates=str(fm["dates"]).strip() if fm.get("dates") else None,
         days=days_val,
-        distance_mi=str(fm["distance_mi"]).strip() if fm.get("distance_mi") else None,
+        distance_mi=str(fm["distance_mi"]).strip() if fm.get("distance_mi") is not None else None,
+        elevation_gain_ft=str(fm["elevation_gain_ft"]).strip() if fm.get("elevation_gain_ft") is not None else None,
+        elevation_loss_ft=str(fm["elevation_loss_ft"]).strip() if fm.get("elevation_loss_ft") is not None else None,
         tags=tags,
         intro=secs.get("intro", ""),
         outro=secs.get("outro", ""),
+        unknown_frontmatter_keys=unknown_fm,
     )
 
 
@@ -113,14 +130,16 @@ def parse_day_summary_file(path: Path) -> DaySummary:
     """Parse a ``DayXX_summary.md`` file into a ``DaySummary`` record."""
     fm, body = split_frontmatter(path.read_text(encoding="utf-8-sig"))
     stem_day = path.name.split("_summary", 1)[0]
+    m_stem = DAY_ID_RE.match(stem_day)
     day_id = str(fm.get("day") or stem_day).strip()
     m = DAY_ID_RE.match(day_id)
-    if not m:
-        raise ValueError(f"Invalid day identifier {day_id!r} in {path}.")
+    if not m or (m_stem and int(m.group(1)) != int(m_stem.group(1))):
+        raise ValueError(f"Invalid or mismatched day identifier {day_id!r} in {path}.")
     day_num = int(m.group(1))
     secs = _stripped_sections(body)
     summary_text = secs.get("summary") or secs.get("story") or secs.get("_preamble", "")
     tags = parse_frontmatter_tags(fm)
+    unknown_fm = tuple(sorted(str(k) for k in fm if str(k) not in ALLOWED_DAY_SUMMARY_FM_KEYS))
 
     return DaySummary(
         path=path,
@@ -129,10 +148,12 @@ def parse_day_summary_file(path: Path) -> DaySummary:
         date=str(fm["date"]).strip() if fm.get("date") else None,
         title=str(fm["title"]).strip() if fm.get("title") else None,
         route=str(fm["route"]).strip() if fm.get("route") else None,
-        distance_mi=str(fm["distance_mi"]).strip() if fm.get("distance_mi") else None,
+        distance_mi=str(fm["distance_mi"]).strip() if fm.get("distance_mi") is not None else None,
         elevation_ft=str(fm["elevation_ft"]).strip() if fm.get("elevation_ft") else None,
+        time=str(fm["time"]).strip() if fm.get("time") else None,
         tags=tags,
         summary=summary_text,
+        unknown_frontmatter_keys=unknown_fm,
     )
 
 
@@ -140,28 +161,42 @@ def load_day_summaries_map(
     descriptions_dir: Path,
     *,
     strict: bool = False,
+    warnings_out: list[str] | None = None,
 ) -> dict[int, DaySummary]:
     """Load all ``DayXX_summary.md`` files under ``descriptions_dir`` keyed by ``day_num``."""
     out: dict[int, DaySummary] = {}
     for md in discover_day_summary_files(descriptions_dir):
         try:
             parsed = parse_day_summary_file(md)
+            if parsed.day_num in out:
+                dup_msg = f"Duplicate day summary for {parsed.day}: {out[parsed.day_num].path} vs {md}."
+                if strict:
+                    raise ValueError(dup_msg)
+                if warnings_out is not None:
+                    warnings_out.append(dup_msg)
+                continue
             out[parsed.day_num] = parsed
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
             if strict:
                 raise
+            if warnings_out is not None:
+                warnings_out.append(f"{md.name}: skipped malformed day summary ({exc}).")
     return out
 
 
 def validate_day_summary(
     day_sum: DaySummary,
     *,
+    expected_date: str | None = None,
     iptc_max_bytes: int = DEFAULT_IPTC_MAX_BYTES,
     instagram_max_chars: int = DEFAULT_INSTAGRAM_MAX_CHARS,
+    strict: bool = False,
 ) -> tuple[list[str], list[str]]:
-    """Validate ``day_sum`` prose and IPTC/social length ceilings."""
+    """Validate ``day_sum`` prose, frontmatter keys, and IPTC/social length ceilings."""
     errors: list[str] = []
     warnings: list[str] = []
+    soft_target = errors if strict else warnings
+
     if not day_sum.summary:
         errors.append(f"{day_sum.day}: Empty '## Summary' section in {day_sum.path.name}.")
     else:
@@ -175,7 +210,48 @@ def validate_day_summary(
                 f"{day_sum.day}: Summary ({len(day_sum.summary)} chars) exceeds {instagram_max_chars}-char social limit."
             )
     if not day_sum.title:
-        warnings.append(f"{day_sum.day}: Missing frontmatter 'title' in {day_sum.path.name}.")
+        soft_target.append(f"{day_sum.day}: Missing frontmatter 'title' in {day_sum.path.name}.")
+    else:
+        title_bytes = len(day_sum.title.encode("utf-8"))
+        if title_bytes > IPTC_OBJECT_NAME_MAX_BYTES:
+            soft_target.append(
+                f"{day_sum.day}: Frontmatter 'title' ({title_bytes} UTF-8 bytes) exceeds "
+                f"{IPTC_OBJECT_NAME_MAX_BYTES}-byte IPTC:ObjectName limit."
+            )
+    if day_sum.unknown_frontmatter_keys:
+        soft_target.append(f"{day_sum.day}: Unknown frontmatter key(s): {list(day_sum.unknown_frontmatter_keys)}.")
+    parent_date = day_sum.path.parent.name if ISO_DATE_DIR_RE.match(day_sum.path.parent.name) else None
+    ref_date = expected_date or parent_date
+    if day_sum.date and ref_date and day_sum.date != ref_date:
+        soft_target.append(f"{day_sum.day}: Frontmatter date {day_sum.date!r} does not match expected date {ref_date!r}.")
+    return errors, warnings
+
+
+def validate_trip_summary(
+    trip_sum: TripSummary,
+    *,
+    strict: bool = False,
+) -> tuple[list[str], list[str]]:
+    """Validate ``trip_summary.md`` frontmatter, ``title`` byte length, and ``## Intro`` / ``## Outro`` sections."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    soft_target = errors if strict else warnings
+
+    if not trip_sum.title:
+        soft_target.append("trip_summary.md: Missing frontmatter 'title'.")
+    else:
+        title_bytes = len(trip_sum.title.encode("utf-8"))
+        if title_bytes > IPTC_OBJECT_NAME_MAX_BYTES:
+            soft_target.append(
+                f"trip_summary.md: Frontmatter 'title' ({title_bytes} UTF-8 bytes) exceeds "
+                f"{IPTC_OBJECT_NAME_MAX_BYTES}-byte title limit."
+            )
+    if not trip_sum.intro:
+        soft_target.append("trip_summary.md: Missing or empty '## Intro' section.")
+    if not trip_sum.outro:
+        soft_target.append("trip_summary.md: Missing or empty '## Outro' section.")
+    if trip_sum.unknown_frontmatter_keys:
+        soft_target.append(f"trip_summary.md: Unknown frontmatter key(s): {list(trip_sum.unknown_frontmatter_keys)}.")
     return errors, warnings
 
 

@@ -2,16 +2,16 @@
 cairn-log :: ExifTool XMP/IPTC/EXIF/QuickTime Metadata Tagging Stage (`tagger.py`)
 ==================================================================================
 
-Implements ``cairn tag``, validating ``DayXX_YY_description.md`` and
-``DayXX_summary.md`` narratives against exported Story Unit folders and batch-writing
-UTF-8 captions, titles, and tags into JPEG/HEIC/PNG/MP4/MOV copies and map cards.
+Implements ``cairn tag``, validating ``DayXX_YY_description.md``,
+``DayXX_summary.md``, and ``trip_summary.md`` narratives against exported Story
+Unit folders and batch-writing UTF-8 captions, titles, and tags into media
+copies and topographic map cards.
 """
 
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
-import shutil
 from typing import Any
 
 from cairn_log.config import CairnConfig, resolve_cli_path, save_resolved_config
@@ -22,10 +22,14 @@ from cairn_log.core.descriptions import (
 )
 from cairn_log.core.summaries import (
     DaySummary,
+    find_trip_summary_file,
     load_day_summaries_map,
+    parse_trip_summary_file,
     validate_day_summary,
+    validate_trip_summary,
 )
 from cairn_log.domain.constants import ISO_DATE_DIR_RE, OVERVIEW_MAP_RE, UNIT_FOLDER_RE
+from cairn_log.domain.fs_io import copy_writable, ensure_user_writable
 from cairn_log.domain.geo import extract_date_str
 from cairn_log.services.exiftool import (
     build_exiftool_record,
@@ -73,6 +77,11 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Read back XMP fields via ExifTool after writing to verify round-trip fidelity.",
     )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Promote missing unit/day descriptions and >64-byte IPTC titles from warnings to hard errors.",
+    )
     parser.add_argument("--validate-only", action="store_true", help="Validate description/summary lengths and disk matches without running ExifTool.")
     parser.add_argument("--dry-run", action="store_true", help="Build ExifTool JSON payload and report counts without modifying files.")
 
@@ -101,6 +110,7 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     target_dates = set(select_date_strings(all_dates, args.day, bool(args.all), active_cfg))
 
     tg = active_cfg.tagging
+    strict_mode = bool(args.strict)
     write_title = tg.write_title if args.write_title is None else bool(args.write_title)
     write_tags = tg.write_tags if args.write_tags is None else bool(args.write_tags)
     tag_overview = tg.tag_overview_maps if args.tag_overview_maps is None else bool(args.tag_overview_maps)
@@ -118,8 +128,18 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
     ]
     want_units = validate_unit_selectors(args.unit, available_units)
     records: list[dict[str, Any]] = []
+    target_paths: list[Path] = []
     errors: list[str] = []
     warnings: list[str] = []
+
+    if want_units is None and args.day is None:
+        ts_path = find_trip_summary_file(active_cfg.paths.descriptions_dir)
+        if ts_path is not None:
+            ts_obj = parse_trip_summary_file(ts_path)
+            if ts_obj is not None:
+                ts_errs, ts_warns = validate_trip_summary(ts_obj, strict=strict_mode)
+                errors.extend(ts_errs)
+                warnings.extend(ts_warns)
 
     for date_dir in date_dirs:
         date_str = date_dir.name
@@ -143,7 +163,11 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
 
             desc = desc_by_unit.get(uid.lower())
             if desc is None:
-                warnings.append(f"{uid}: missing description Markdown in {active_cfg.paths.descriptions_dir}")
+                miss_msg = f"{uid}: missing description Markdown in {active_cfg.paths.descriptions_dir}"
+                if strict_mode:
+                    errors.append(miss_msg)
+                else:
+                    warnings.append(miss_msg)
                 continue
 
             unit_map = maps_dir / f"{uid}_map.jpg"
@@ -155,8 +179,10 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
             u_errs, u_warns = validate_unit_description(
                 desc,
                 disk_filenames=disk_names,
+                expected_date=date_str,
                 iptc_max_bytes=tg.iptc_max_bytes,
                 instagram_max_chars=tg.instagram_max_chars,
+                strict=strict_mode,
             )
             errors.extend(u_errs)
             warnings.extend(u_warns)
@@ -164,12 +190,13 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
             if copy_rev and desc.path and desc.path.is_file() and not (args.dry_run or args.validate_only or u_errs):
                 rev_dir = date_dir / "_review"
                 rev_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(desc.path, rev_dir / desc.path.name)
+                copy_writable(desc.path, rev_dir / desc.path.name)
 
             for mpath in media_files:
                 entry = desc.media_by_filename.get(mpath.name.lower())
                 if entry is None:
                     continue
+                target_paths.append(mpath)
                 records.append(
                     build_exiftool_record(
                         mpath,
@@ -183,6 +210,7 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
                 )
 
             if unit_map.is_file() and desc.story:
+                target_paths.append(unit_map)
                 records.append(
                     build_exiftool_record(
                         unit_map,
@@ -201,18 +229,34 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
                     if dsum_cand.date == date_str:
                         tagged_day_nums.add(d_num_cand)
             for d_num in sorted(tagged_day_nums):
+                ov_map = maps_dir / f"Day{d_num:02d}_overview_map.jpg"
                 dsum = day_sums.get(d_num)
-                if dsum is None or (dsum.date and dsum.date != date_str):
+                if dsum is None:
+                    if ov_map.is_file() or strict_mode:
+                        miss_sum = f"Day{d_num:02d}: missing Day{d_num:02d}_summary.md in {active_cfg.paths.descriptions_dir}"
+                        if strict_mode:
+                            errors.append(miss_sum)
+                        elif ov_map.is_file():
+                            warnings.append(miss_sum)
+                    continue
+                if dsum.date and dsum.date != date_str:
+                    mismatch_msg = f"Day{d_num:02d}: Day{d_num:02d}_summary.md date {dsum.date!r} does not match {date_str!r}"
+                    if strict_mode:
+                        errors.append(mismatch_msg)
+                    else:
+                        warnings.append(mismatch_msg)
                     continue
                 s_errs, s_warns = validate_day_summary(
                     dsum,
+                    expected_date=date_str,
                     iptc_max_bytes=tg.iptc_max_bytes,
                     instagram_max_chars=tg.instagram_max_chars,
+                    strict=strict_mode,
                 )
                 errors.extend(s_errs)
                 warnings.extend(s_warns)
-                ov_map = maps_dir / f"Day{d_num:02d}_overview_map.jpg"
                 if ov_map.is_file() and dsum.summary:
+                    target_paths.append(ov_map)
                     records.append(
                         build_exiftool_record(
                             ov_map,
@@ -247,6 +291,8 @@ def run(args: argparse.Namespace, cfg: CairnConfig) -> int:
         return 0
 
     exiftool_bin = resolve_exiftool_binary(resolve_cli_path(args.exiftool), active_cfg.paths.exiftool_path)
+    for t_path in target_paths:
+        ensure_user_writable(t_path)
     run_exiftool_batch(exiftool_bin, records)
     print(f"Tagged {len(records)} file(s) via {exiftool_bin.name}.")
 

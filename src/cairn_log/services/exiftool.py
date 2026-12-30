@@ -17,9 +17,7 @@ import subprocess
 import tempfile
 from typing import Any
 
-from cairn_log.domain.constants import DEFAULT_IPTC_MAX_BYTES, DEFAULT_VIDEO_EXTS
-
-IPTC_OBJECT_NAME_MAX_BYTES = 64
+from cairn_log.domain.constants import DEFAULT_IPTC_MAX_BYTES, DEFAULT_VIDEO_EXTS, IPTC_OBJECT_NAME_MAX_BYTES
 
 VIDEO_EXTS: frozenset[str] = frozenset(DEFAULT_VIDEO_EXTS)
 JPEG_EXTS: frozenset[str] = frozenset({".jpg", ".jpeg"})

@@ -85,8 +85,11 @@ def compile_journal_trip_data(
     if not targets:
         raise ValueError("No trip days matched selection for journal build.")
 
-    desc_by_unit = load_descriptions_map(cfg.paths.descriptions_dir)
-    day_sum_by_num = load_day_summaries_map(cfg.paths.descriptions_dir)
+    parse_warns: list[str] = []
+    desc_by_unit = load_descriptions_map(cfg.paths.descriptions_dir, warnings_out=parse_warns)
+    day_sum_by_num = load_day_summaries_map(cfg.paths.descriptions_dir, warnings_out=parse_warns)
+    for pw in parse_warns:
+        print(f"  [WARN] {pw}")
 
     trip_sum = parse_trip_summary_file(find_trip_summary_file(cfg.paths.descriptions_dir))
     notes_book = load_field_notes(cfg.paths.field_notes) if jr.include_field_notes else None

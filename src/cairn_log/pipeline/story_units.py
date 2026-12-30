@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-import shutil
 from typing import Any
 
 from cairn_log.config import CairnConfig, resolve_cli_path, save_resolved_config
@@ -38,6 +37,7 @@ from cairn_log.core.summaries import (
     validate_unbundled_summary_entry,
 )
 from cairn_log.domain.constants import UNIT_FOLDER_RE
+from cairn_log.domain.fs_io import copy_writable, rmtree_force, unlink_force
 from cairn_log.core.trip_plan import (
     build_trip_plan,
     sync_day_plan_with_output,
@@ -155,7 +155,7 @@ def _write_day_review_artifacts(
         ]
         if force:
             for existing_u in existing_unit_dirs:
-                shutil.rmtree(existing_u)
+                rmtree_force(existing_u)
             existing_unit_dirs = []
         if not existing_unit_dirs:
             for u in dp["units"]:
@@ -164,19 +164,19 @@ def _write_day_review_artifacts(
                 for it in u["items"]:
                     dest = u_dir / it["filename"]
                     if force or not dest.exists():
-                        shutil.copy2(it["path"], dest)
+                        copy_writable(it["path"], dest)
         else:
             for u_dir in existing_unit_dirs:
                 for fpath in sorted(u_dir.iterdir()):
                     if fpath.is_file() and cfg.media.exclude_files and match_exclude_pattern(
                         fpath.name, date_str, cfg.media.exclude_files
                     ):
-                        fpath.unlink()
+                        unlink_force(fpath)
                 if not any(
                     p.is_file() and p.suffix.lower() in cfg.media.all_media_exts
                     for p in u_dir.iterdir()
                 ):
-                    shutil.rmtree(u_dir)
+                    rmtree_force(u_dir)
             waypoints = load_optional_waypoints(cfg.paths.waypoints_csv)
             dp, _, _ = sync_day_plan_with_output(dp, waypoints, cfg)
 
@@ -184,7 +184,7 @@ def _write_day_review_artifacts(
         active_sheets = {f"{u['unit_id']}_sheet.jpg".lower() for u in dp["units"]}
         for old_sheet in review_dir.glob("Day*_sheet.jpg"):
             if force or old_sheet.name.lower() not in active_sheets:
-                old_sheet.unlink()
+                unlink_force(old_sheet)
         for u in dp["units"]:
             sheet_out = review_dir / f"{u['unit_id']}_sheet.jpg"
             render_unit_contact_sheet(u["unit_id"], date_str, u["items"], sheet_out, cfg)
@@ -193,7 +193,7 @@ def _write_day_review_artifacts(
         for u in dp["units"]:
             d_obj = desc_map.get(u["unit_id"].lower())
             if d_obj is not None and d_obj.path.is_file():
-                shutil.copy2(d_obj.path, review_dir / d_obj.path.name)
+                copy_writable(d_obj.path, review_dir / d_obj.path.name)
 
     resolved_notes = (
         resolve_day_field_notes(
@@ -242,7 +242,10 @@ def run_units(args: argparse.Namespace, cfg: CairnConfig) -> int:
         wx_rep, bio_rep, en_rep, notes_book = _load_manifest_telemetry(
             active_cfg, targets, inc_wx=inc_wx, inc_bio=inc_bio, inc_en=inc_en, inc_notes=inc_notes
         )
-        desc_map = load_descriptions_map(active_cfg.paths.descriptions_dir)
+        desc_warns: list[str] = []
+        desc_map = load_descriptions_map(active_cfg.paths.descriptions_dir, warnings_out=desc_warns)
+        for dw in desc_warns:
+            print(f"  [WARN] {dw}")
         text = format_trip_summary_input_markdown(
             active_cfg,
             targets,

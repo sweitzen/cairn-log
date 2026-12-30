@@ -18,6 +18,8 @@ from cairn_log.domain.constants import (
     BUNDLE_END_RE,
     DEFAULT_INSTAGRAM_MAX_CHARS,
     DEFAULT_IPTC_MAX_BYTES,
+    IPTC_OBJECT_NAME_MAX_BYTES,
+    ISO_DATE_DIR_RE,
     UNIT_FOLDER_RE,
 )
 from cairn_log.domain.yaml_io import (
@@ -27,11 +29,15 @@ from cairn_log.domain.yaml_io import (
     split_markdown_sections,
 )
 
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 MEDIA_BULLET_RE = re.compile(
     r"^\s*(?:[-*]\s*(?:\*\*#?(\d+)\*\*\s*)?|(\d+)[.)]\s*)\(?`([^`]+)`\)?\s*(?::|—|--|-)\s*(.+?)\s*$"
 )
 UNIT_DESC_FILENAME_RE = re.compile(r"^Day(\d+)_(\d+)_descriptions?\.md$", re.IGNORECASE)
 WIN_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+ALLOWED_UNIT_FM_KEYS: frozenset[str] = frozenset({
+    "unit", "date", "title", "location", "trail_mile", "elevation_ft", "time", "expected_count", "tags",
+})
 
 
 @dataclass(frozen=True)
@@ -59,6 +65,8 @@ class StoryUnitDescription:
     tags: list[str] = field(default_factory=list)
     story: str = ""
     media_entries: list[MediaCaptionEntry] = field(default_factory=list)
+    unparsed_media_lines: tuple[str, ...] = ()
+    unknown_frontmatter_keys: tuple[str, ...] = ()
 
     @property
     def media_by_filename(self) -> dict[str, MediaCaptionEntry]:
@@ -86,19 +94,25 @@ def parse_description_file(path: Path) -> StoryUnitDescription:
 
     stem_unit = re.split(r"_descriptions?\.md$", path.name, flags=re.IGNORECASE)[0]
     unit = str(fm.get("unit") or stem_unit).strip()
-    if not UNIT_FOLDER_RE.match(unit):
-        raise ValueError(f"Invalid story-unit identifier {unit!r} in {path}.")
+    if not UNIT_FOLDER_RE.match(unit) or unit.lower() != stem_unit.lower():
+        raise ValueError(f"Invalid or mismatched story-unit identifier {unit!r} in {path}.")
 
+    unknown_fm = tuple(sorted(str(k) for k in fm if str(k) not in ALLOWED_UNIT_FM_KEYS))
     tags = parse_frontmatter_tags(fm)
     exp_cnt = coerce_yaml_int(fm["expected_count"], f"{path.name} expected_count") if fm.get("expected_count") is not None else None
 
-    sections = split_markdown_sections(body)
+    clean_body = HTML_COMMENT_RE.sub("", body)
+    sections = split_markdown_sections(clean_body)
     story_lines = sections.get("story", [])
     story_text = "\n".join(story_lines).strip()
 
     media_entries: list[MediaCaptionEntry] = []
+    unparsed_media: list[str] = []
     media_lines = sections.get("media") or sections.get("media captions") or []
     for line in media_lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
         m = MEDIA_BULLET_RE.match(line)
         if m:
             raw_idx = m.group(1) or m.group(2)
@@ -110,6 +124,8 @@ def parse_description_file(path: Path) -> StoryUnitDescription:
                     description=m.group(4).strip(),
                 )
             )
+        else:
+            unparsed_media.append(stripped)
 
     return StoryUnitDescription(
         path=path,
@@ -124,6 +140,8 @@ def parse_description_file(path: Path) -> StoryUnitDescription:
         tags=tags,
         story=story_text,
         media_entries=media_entries,
+        unparsed_media_lines=tuple(unparsed_media),
+        unknown_frontmatter_keys=unknown_fm,
     )
 
 
@@ -131,16 +149,27 @@ def load_descriptions_map(
     descriptions_dir: Path,
     *,
     strict: bool = False,
+    warnings_out: list[str] | None = None,
 ) -> dict[str, StoryUnitDescription]:
     """Load all unit descriptions under ``descriptions_dir`` keyed by lowercase unit ID."""
     out: dict[str, StoryUnitDescription] = {}
     for md in discover_description_files(descriptions_dir):
         try:
             parsed = parse_description_file(md)
-            out[parsed.unit.lower()] = parsed
-        except (OSError, ValueError):
+            key = parsed.unit.lower()
+            if key in out:
+                dup_msg = f"Duplicate unit description for {parsed.unit}: {out[key].path} vs {md}."
+                if strict:
+                    raise ValueError(dup_msg)
+                if warnings_out is not None:
+                    warnings_out.append(dup_msg)
+                continue
+            out[key] = parsed
+        except (OSError, ValueError) as exc:
             if strict:
                 raise
+            if warnings_out is not None:
+                warnings_out.append(f"{md.name}: skipped malformed description ({exc}).")
     return out
 
 
@@ -148,22 +177,37 @@ def validate_unit_description(
     desc: StoryUnitDescription,
     *,
     disk_filenames: list[str] | None = None,
+    expected_date: str | None = None,
     iptc_max_bytes: int = DEFAULT_IPTC_MAX_BYTES,
     instagram_max_chars: int = DEFAULT_INSTAGRAM_MAX_CHARS,
     check_story_iptc: bool = False,
+    strict: bool = False,
 ) -> tuple[list[str], list[str]]:
-    """Validate ``desc`` against disk files and byte/character limits.
-
-    Returns:
-        Tuple ``(errors, warnings)``.
-    """
+    """Validate ``desc`` against disk files, single-line bullet syntax, and byte/character limits."""
     errors: list[str] = []
     warnings: list[str] = []
+    soft_target = errors if strict else warnings
 
     if not desc.title:
-        warnings.append(f"{desc.unit}: Missing frontmatter 'title'.")
+        soft_target.append(f"{desc.unit}: Missing frontmatter 'title'.")
+    else:
+        title_bytes = len(desc.title.encode("utf-8"))
+        if title_bytes > IPTC_OBJECT_NAME_MAX_BYTES:
+            soft_target.append(
+                f"{desc.unit}: Frontmatter 'title' ({title_bytes} UTF-8 bytes) exceeds "
+                f"{IPTC_OBJECT_NAME_MAX_BYTES}-byte IPTC:ObjectName limit."
+            )
+
+    if desc.unknown_frontmatter_keys:
+        soft_target.append(f"{desc.unit}: Unknown frontmatter key(s): {list(desc.unknown_frontmatter_keys)}.")
+
+    parent_date = desc.path.parent.name if ISO_DATE_DIR_RE.match(desc.path.parent.name) else None
+    ref_date = expected_date or parent_date
+    if desc.date and ref_date and desc.date != ref_date:
+        soft_target.append(f"{desc.unit}: Frontmatter date {desc.date!r} does not match expected date {ref_date!r}.")
+
     if not desc.story:
-        warnings.append(f"{desc.unit}: Empty '## Story' section.")
+        soft_target.append(f"{desc.unit}: Empty '## Story' section.")
     else:
         if len(desc.story) > instagram_max_chars:
             errors.append(
@@ -175,6 +219,11 @@ def validate_unit_description(
                 errors.append(
                     f"{desc.unit}: '## Story' ({story_utf8} UTF-8 bytes) exceeds {iptc_max_bytes}-byte IPTC ceiling for map tagging."
                 )
+
+    for bad_line in desc.unparsed_media_lines:
+        errors.append(
+            f"{desc.unit}: Malformed or multi-line ## Media entry (expected single-line bullet with backticked filename): {bad_line[:90]!r}."
+        )
 
     seen_names: set[str] = set()
     for entry in desc.media_entries:
@@ -270,7 +319,7 @@ def unbundle_descriptions_text(bundle_text: str) -> list[tuple[str, str]]:
 
 
 def validate_unbundled_description_entry(rel_posix: str, markdown_text: str) -> None:
-    """Validate target filename, YAML frontmatter, and unit header structure before unbundling."""
+    """Validate target filename, YAML frontmatter, and ``## Media`` bullet integrity before unbundling."""
     fname = Path(rel_posix).name
     if not UNIT_DESC_FILENAME_RE.match(fname):
         raise ValueError(
@@ -283,6 +332,11 @@ def validate_unbundled_description_entry(rel_posix: str, markdown_text: str) -> 
         raise ValueError(f"Mismatched or invalid frontmatter unit {unit!r} for {fname!r}.")
     if fm.get("expected_count") is not None:
         coerce_yaml_int(fm["expected_count"], f"{fname} expected_count")
-    secs = split_markdown_sections(body)
+    clean_body = HTML_COMMENT_RE.sub("", body)
+    secs = split_markdown_sections(clean_body)
     if not fm and not any(k in secs for k in ("story", "media", "media captions")):
         raise ValueError(f"Bundled description {fname!r} is missing YAML frontmatter and ## Story / ## Media sections.")
+    media_lines = secs.get("media") or secs.get("media captions") or []
+    for line in media_lines:
+        if line.strip() and not MEDIA_BULLET_RE.match(line):
+            raise ValueError(f"Bundled description {fname!r} has malformed ## Media bullet: {line.strip()[:80]!r}.")

@@ -15,7 +15,6 @@ import json
 import math
 from pathlib import Path
 import re
-import shutil
 
 from cairn_log.config import (
     CairnConfig,
@@ -25,6 +24,8 @@ from cairn_log.config import (
     resolve_cli_path,
 )
 from cairn_log.core.descriptions import discover_description_files
+from cairn_log.core.field_notes import load_field_notes
+from cairn_log.core.gpx_alignment import load_optional_waypoints
 from cairn_log.core.gpx_io import format_gpx_provenance, load_gpx_dir_resolved
 from cairn_log.core.pack_state import resolve_energy_snapshot_path
 from cairn_log.core.photo_sources import resolve_photo_sources
@@ -32,6 +33,7 @@ from cairn_log.core.summaries import discover_day_summary_files, find_trip_summa
 from cairn_log.core.telemetry_db import read_telemetry_db_stats
 from cairn_log.core.telemetry_slices import BIO_SLICE_FILENAMES, WEATHER_SLICE_FILENAME
 from cairn_log.domain.constants import DEM_CACHE_SUBDIR, GNIS_CACHE_SUBDIR, ISO_DATE_RE, TRIP_LOCK_FILENAME
+from cairn_log.domain.fs_io import rmtree_force, unlink_force
 from cairn_log.domain.geo import extract_date_str
 from cairn_log.domain.telemetry_models import utc_ms_to_iso
 from cairn_log.domain.time_windows import validate_timezone_name
@@ -180,8 +182,17 @@ def run_init(args: argparse.Namespace, cfg: CairnConfig) -> int:
     )
     notes_md = (
         f"# Field Notes — {title}\n\n"
-        "## Trip Notes\n\n"
-        "<!-- Add trip-wide gear, permit, or route notes here. -->\n"
+        "<!--\n"
+        "Persistent, timestamped, GPS-tagged, and frame-anchored trail notes.\n"
+        "Optional leading `[...]` metadata tokens (pipe-delimited, any order):\n"
+        "  - Time     : 14:45  or  14:45:10  or  2:45 PM  (interpreted in trip.timezone)\n"
+        "  - GPS      : 37.8124, -107.6641\n"
+        "  - Filename : 20260810_132015.jpg  (pins note to that photo/video's #NN row)\n"
+        "  - Privacy  : private  (archived here; omitted from manifests/journal by default)\n"
+        "  - Source   : audio  |  retro  (optional provenance tags)\n"
+        "-->\n\n"
+        "## Trip\n"
+        "<!-- Add trip-wide gear, nutrition, pacing, or route notes here. -->\n"
     )
 
     overwrite = bool(args.overwrite)
@@ -261,6 +272,15 @@ def _print_trip_status(t_cfg: CairnConfig) -> None:
     desc_files = discover_description_files(t_cfg.paths.descriptions_dir)
     day_sums = discover_day_summary_files(t_cfg.paths.descriptions_dir)
     has_trip_sum = find_trip_summary_file(t_cfg.paths.descriptions_dir) is not None
+    notes_book = load_field_notes(t_cfg.paths.field_notes)
+    wpt_warns: list[str] = []
+    waypoints = load_optional_waypoints(t_cfg.paths.waypoints_csv, warnings_out=wpt_warns)
+    notes_status = (
+        f"{notes_book.total_notes} note(s) ({notes_book.private_count} private)"
+        if notes_book.exists
+        else "none"
+    )
+    wpt_status = f"{len(waypoints)} landmark(s)" if t_cfg.paths.waypoints_csv.is_file() else "none"
 
     unit_dirs = sorted(t_cfg.paths.output_dir.glob("20??-??-??/Day??_??")) if t_cfg.paths.output_dir.is_dir() else []
     map_files = sorted(t_cfg.paths.output_dir.glob(f"20??-??-??/{t_cfg.maps.output_subdir}/*.jpg")) if t_cfg.paths.output_dir.is_dir() else []
@@ -272,7 +292,12 @@ def _print_trip_status(t_cfg: CairnConfig) -> None:
     print(f"  photo sources : {photo_status}")
     print(f"  telemetry     : weather={wx_tier}, biometrics={bio_tier}, energy_snapshot={en_status}, trip.lock={lock_status}")
     print(f"  narratives    : {len(desc_files)} unit description(s), {len(day_sums)} day summary(ies), trip_summary={'yes' if has_trip_sum else 'no'}")
+    print(f"  context files : field_notes={notes_status}, waypoints={wpt_status}")
     print(f"  output        : {len(unit_dirs)} story unit folder(s), {len(map_files)} map card(s), journal={'ready' if journal_idx.is_file() else 'not built'}")
+    for sh in notes_book.skipped_headings:
+        print(f"  [WARN] field_notes.md: ignored unrecognized section heading '## {sh}'")
+    for ww in wpt_warns:
+        print(f"  [WARN] {ww}")
 
 
 def run_status(args: argparse.Namespace, cfg: CairnConfig) -> int:
@@ -383,7 +408,7 @@ def run_clean_cache(args: argparse.Namespace, cfg: CairnConfig) -> int:
         if tile_pngs:
             if not args.dry_run:
                 for p in tile_pngs:
-                    p.unlink()
+                    unlink_force(p)
             verb = "Would remove" if args.dry_run else "Removed"
             print(f"{prefix}{verb} tiles : {len(tile_pngs):,} file(s) ({n_bytes / (1024 * 1024):.2f} MB) at {tile_root}")
 
@@ -409,7 +434,7 @@ def run_clean_cache(args: argparse.Namespace, cfg: CairnConfig) -> int:
         total_files += len(files)
         verb = "Would remove" if args.dry_run else "Removed"
         if not args.dry_run:
-            shutil.rmtree(resolved)
+            rmtree_force(resolved)
         print(f"{prefix}{verb} {label:<14s}: {len(files):,} file(s) ({n_bytes / (1024 * 1024):.2f} MB) at {resolved}")
 
     if total_files == 0:

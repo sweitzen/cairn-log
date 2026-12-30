@@ -15,6 +15,7 @@ import math
 from pathlib import Path
 from typing import Any, Sequence
 
+from cairn_log.domain.fs_io import unlink_force
 from cairn_log.domain.telemetry_models import (
     BioActivityRow,
     BioSampleRow,
@@ -254,7 +255,7 @@ def write_biometrics_slices_dir(
                 w.writerow([utc_ms_to_iso(r.start_ms), utc_ms_to_iso(r.end_ms), r.source, r.steps])
         written.append(p_st)
     elif p_st.is_file():
-        p_st.unlink()
+        unlink_force(p_st)
 
     p_sm = bdir / BIO_SAMPLES_SLICE_FILENAME
     if samples:
@@ -265,7 +266,7 @@ def write_biometrics_slices_dir(
                 w.writerow([utc_ms_to_iso(r.ts_ms), r.source, r.metric, f"{r.value:.2f}"])
         written.append(p_sm)
     elif p_sm.is_file():
-        p_sm.unlink()
+        unlink_force(p_sm)
 
     p_sl = bdir / BIO_SLEEP_SLICE_FILENAME
     if sleep:
@@ -276,7 +277,7 @@ def write_biometrics_slices_dir(
                 w.writerow([utc_ms_to_iso(r.start_ms), utc_ms_to_iso(r.end_ms), r.source, r.stage])
         written.append(p_sl)
     elif p_sl.is_file():
-        p_sl.unlink()
+        unlink_force(p_sl)
 
     p_ac = bdir / BIO_ACTIVITIES_SLICE_FILENAME
     if activities:
@@ -327,6 +328,6 @@ def write_biometrics_slices_dir(
                 ])
         written.append(p_ac)
     elif p_ac.is_file():
-        p_ac.unlink()
+        unlink_force(p_ac)
 
     return written

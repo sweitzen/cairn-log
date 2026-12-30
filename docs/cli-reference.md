@@ -50,7 +50,7 @@ Bootstraps a new expedition workspace under `trips/<slug>/` containing standard 
 **Scope:** Global (trip optional)
 **Synopsis:** `cairn status [options]`
 
-Read-only diagnostic command that inspects `shared/telemetry.sqlite` row counts, registered sensor devices, and ingested archive history alongside every discovered trip workspace (or a single trip when `--trip` is passed). For each trip, reports GPX day count and multi-source provenance, configured external photo source directory counts from `sources.yml`, archival slice vs. SQLite coverage (`weather`, `biometrics`, `energy`), `trip.lock.yml` status, and authored description progress. Never creates or mutates `shared/telemetry.sqlite` or `output/`.
+Read-only diagnostic command that inspects `shared/telemetry.sqlite` row counts, registered sensor devices, and ingested archive history alongside every discovered trip workspace (or a single trip when `--trip` is passed). For each trip, reports GPX day count and multi-source provenance, configured external photo source directory counts from `sources.yml`, archival slice vs. SQLite coverage (`weather`, `biometrics`, `energy`), `trip.lock.yml` status, and authored description progress, and optional `field_notes.md` / `waypoints.csv` counts (plus header or section warnings). Never creates or mutates `shared/telemetry.sqlite` or `output/`.
 
 | Flag | Description |
 | :--- | :--- |
@@ -409,7 +409,8 @@ Validates every `descriptions/DayXX_YY_descriptions.md` (and `DayXX_summary.md` 
 | `--no-write-tags` | Skip writing keyword/subject tag lists onto tagged files. |
 | `--verify` | Read back XMP fields via ExifTool after writing to verify UTF-8 round-trip fidelity. |
 | `--no-verify` | Skip post-write ExifTool XMP readback verification. |
-| `--validate-only` | Validate description/summary lengths, frontmatter, and disk filename parity without invoking ExifTool. |
+| `--strict` | Promote missing unit/day description files, frontmatter `date` mismatches, unknown frontmatter keys, and `> 64`-byte UTF-8 `IPTC:ObjectName` titles from `[WARN]` to hard `[ERROR]` failures (recommended before final tagging and NAS archival). |
+| `--validate-only` | Validate description/summary lengths, single-line `## Media` syntax, frontmatter, and disk filename parity without invoking ExifTool. |
 | `--dry-run` | Run full validation, build the ExifTool JSON payload, and report target counts without modifying files. |
 
 ---

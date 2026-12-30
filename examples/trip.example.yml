@@ -7,7 +7,7 @@ trip:
   default_days: null                    # null = all discovered days, or ["1", "2"] / ["2026-09-01"]
 
 story_units:
-  # Optional explicit unit-start anchor filenames per date (populated by hand or via `cairn sync-splits`)
+  # Optional explicit unit-start anchor filenames per date (for Unit 02 onward; DayXX_01 starts automatically)
   manual_splits: {}
   # manual_splits:
   #   "2026-09-01":

@@ -37,6 +37,8 @@ from tests.helpers import REPO_ROOT
 from cairn_log import USER_AGENT as PKG_USER_AGENT, __version__
 from cairn_log.cli import iter_cli_command_specs
 from cairn_log.config import DEFAULT_CONFIG, load_config, save_trip_lock
+from cairn_log.core.field_notes import load_field_notes
+from cairn_log.core.gpx_alignment import load_optional_waypoints
 from cairn_log.domain.constants import PACKAGE_VERSION, STATIC_BASEMAP_CHOICES, USER_AGENT, normalize_static_basemap
 from cairn_log.domain.geo import compute_framed_mercator_bounds, coords_in_us_3dep_bounds, extract_date_str
 from cairn_log.domain.telemetry_models import iso_to_utc_ms, parse_iso_utc
@@ -273,7 +275,7 @@ class TestArchitectureAndDrift(unittest.TestCase):
             REPO_ROOT / "requirements.txt",
             REPO_ROOT / "cairn.py",
             *sorted((REPO_ROOT / "docs").glob("*.md")),
-            *sorted((REPO_ROOT / "examples").glob("*.yml")),
+            *sorted((REPO_ROOT / "examples").glob("*")),
             *sorted((REPO_ROOT / "src").rglob("*")),
             *sorted((REPO_ROOT / "tests").rglob("*.py")),
         ]
@@ -302,6 +304,19 @@ class TestArchitectureAndDrift(unittest.TestCase):
         for ex in example_files:
             parsed = load_yaml_file(ex)
             self.assertIsInstance(parsed, dict, f"Invalid YAML dict in {ex.name}")
+
+        fn_example = REPO_ROOT / "examples" / "field_notes.example.md"
+        wpt_example = REPO_ROOT / "examples" / "waypoints.example.csv"
+        self.assertTrue(fn_example.is_file())
+        self.assertTrue(wpt_example.is_file())
+        ex_book = load_field_notes(fn_example)
+        self.assertEqual(ex_book.skipped_headings, ())
+        self.assertGreaterEqual(ex_book.total_notes, 6)
+        self.assertGreaterEqual(ex_book.private_count, 2)
+        ex_wpt_warns: list[str] = []
+        ex_wpts = load_optional_waypoints(wpt_example, warnings_out=ex_wpt_warns)
+        self.assertEqual(ex_wpt_warns, [])
+        self.assertEqual(len(ex_wpts), 4)
 
         # Verify user.example.yml and trip.example.yml pass strict load_config validation
         with tempfile.TemporaryDirectory() as tmp:
@@ -337,6 +352,17 @@ class TestArchitectureAndDrift(unittest.TestCase):
 
         cli_doc_text = (REPO_ROOT / "docs" / "cli-reference.md").read_text(encoding="utf-8")
         cfg_doc_text = (REPO_ROOT / "docs" / "configuration-and-schemas.md").read_text(encoding="utf-8")
+        story_doc_text = (REPO_ROOT / "docs" / "storytelling-workflow.md").read_text(encoding="utf-8")
+        self.assertIn("## Two Interlocking Workflows", readme_text)
+        self.assertIn("## Two Interlocking Workflows", story_doc_text)
+        for required_prompt_heading in (
+            "#### Prompt 1: Suggested Initial Drafting Prompt",
+            "#### Prompt 2: Suggested Post-Chat Field Notes Harvest Prompt",
+            "#### Prompt 3: Suggested Whole-Trip Editorial Audit Prompt",
+            "#### Prompt 4: Suggested Recursive Deep De-AI Follow-Up Prompt",
+            "#### Prompt 5: Suggested Day Summaries & Trip Intro/Outro Prompt",
+        ):
+            self.assertIn(required_prompt_heading, story_doc_text)
 
         global_flags, cmd_specs = iter_cli_command_specs()
         self.assertEqual(len(cmd_specs), 18)

@@ -24,6 +24,7 @@ from cairn_log.domain.constants import (
     RESOLVED_ENERGY_RELPATH,
     TRIP_LOCK_FILENAME,
 )
+from cairn_log.domain.fuel_schema import validate_catalog_mapping, validate_fuel_log_dict
 from cairn_log.domain.geo import G_PER_LB, KG_PER_LB, LB_PER_L_WATER
 from cairn_log.domain.telemetry_models import dt_to_utc_ms
 from cairn_log.domain.time_windows import local_day_bounds_utc, parse_local_hhmm
@@ -165,6 +166,8 @@ class FuelLogModel:
     catalog: dict[str, FoodItemSpec]
     days: dict[str, DayFuelPlan]
     raw_dict: dict[str, Any]
+    drink_l_per_hr_camp: float = 0.0
+    stove_fuel_start_g: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -292,16 +295,8 @@ def _build_intake_event(
         }
 
     return IntakeEvent(
-        date_str=date_s,
-        item_key=item_k,
-        label=label,
-        qty=qty,
-        phase=phase,
-        carried=carried,
-        time_hhmm=t_hhmm,
-        gross_g=e_gross if carried else 0.0,
-        net_g=min(e_gross, e_net) if carried else 0.0,
-        **macros,
+        date_s, item_k, label, qty, phase, carried, t_hhmm,
+        e_gross if carried else 0.0, min(e_gross, e_net) if carried else 0.0, **macros,
     )
 
 
@@ -331,6 +326,7 @@ def load_fuel_log_model(
     else:
         return None
 
+    validate_fuel_log_dict(raw_fuel, target_path.name)
     prefer_snapshot = (is_locked_archive and not prefer_shared) or (scope == "snapshot")
 
     ath_dict: dict[str, Any] = {}
@@ -349,6 +345,7 @@ def load_fuel_log_model(
         catalog.update(_parse_catalog_items(snap_raw["food_catalog"]))
     if not prefer_snapshot and cfg.paths.shared_food_catalog.is_file():
         raw_cat = load_yaml_mapping(cfg.paths.shared_food_catalog, label="Food catalog")
+        validate_catalog_mapping(raw_cat, cfg.paths.shared_food_catalog.name)
         items_block = raw_cat.get("items") if isinstance(raw_cat.get("items"), dict) else raw_cat
         catalog.update(_parse_catalog_items(items_block))
     if not catalog and snap_raw is not None and isinstance(snap_raw.get("food_catalog"), dict):
@@ -410,13 +407,7 @@ def load_fuel_log_model(
                 )
             )
 
-        days_out[date_s] = DayFuelPlan(
-            date_str=date_s,
-            terrain_factor=day_tf,
-            intake=intakes,
-            water=waters,
-            pack_events=p_evts,
-        )
+        days_out[date_s] = DayFuelPlan(date_s, day_tf, intakes, waters, p_evts)
 
     return FuelLogModel(
         source_path=target_path,
@@ -433,6 +424,12 @@ def load_fuel_log_model(
         ),
         drink_l_per_hr_trail=_require_bound(
             coerce_yaml_finite_float(pack_raw.get("drink_l_per_hr_trail", 0.45), "pack.drink_l_per_hr_trail"), 0.0, "pack.drink_l_per_hr_trail"
+        ),
+        drink_l_per_hr_camp=_require_bound(
+            coerce_yaml_finite_float(pack_raw.get("drink_l_per_hr_camp", 0.0), "pack.drink_l_per_hr_camp"), 0.0, "pack.drink_l_per_hr_camp"
+        ),
+        stove_fuel_start_g=_require_bound(
+            coerce_yaml_finite_float(pack_raw.get("stove_fuel_start_g", 0.0), "pack.stove_fuel_start_g"), 0.0, "pack.stove_fuel_start_g"
         ),
         catalog=catalog,
         days=days_out,
@@ -566,8 +563,10 @@ class PackStateTimeline:
                 return 0.0
             return sum(max(0.0, min(t1, sp1) - max(t0, sp0)) / 3600.0 for sp0, sp1 in active_spans)
 
-        def _drain_to(t0: float, l0: float, t1: float, rate_hr: float, *, on_trail_only: bool) -> float:
-            """Advance water from ``(t0, l0)`` to ``t1``, inserting flat camp/sleep boundary nodes."""
+        camp_rate_hr = self.model.drink_l_per_hr_camp
+
+        def _drain_to(t0: float, l0: float, t1: float, rate_hr: float, *, on_trail_only: bool, camp_rate: float = 0.0) -> float:
+            """Advance water from ``(t0, l0)`` to ``t1`` across trail and camp spans."""
             if t1 <= t0:
                 return l0
             if not on_trail_only:
@@ -579,6 +578,7 @@ class PackStateTimeline:
                 if sp0 >= t1:
                     break
                 if sp0 > t_cur:
+                    l_cur = max(0.0, l_cur - camp_rate * ((sp0 - t_cur) / 3600.0))
                     nodes.append((sp0, l_cur, l_cur))
                     t_cur = sp0
                 seg_end = min(t1, sp1)
@@ -587,6 +587,8 @@ class PackStateTimeline:
                     t_cur = seg_end
                     if seg_end < t1:
                         nodes.append((seg_end, l_cur, l_cur))
+            if t_cur < t1 and camp_rate > 0.0:
+                l_cur = max(0.0, l_cur - camp_rate * ((t1 - t_cur) / 3600.0))
             return l_cur
 
         idx = 0
@@ -626,7 +628,7 @@ class PackStateTimeline:
                 idx = anchor_idx + 1
             else:
                 wt, _, w_refill, w_add = water_obs[idx]
-                before_w = _drain_to(cur_t, cur_l, wt, default_rate_l_per_hr, on_trail_only=True)
+                before_w = _drain_to(cur_t, cur_l, wt, default_rate_l_per_hr, on_trail_only=True, camp_rate=camp_rate_hr)
                 after_w = min(cap_l, w_refill) if w_refill is not None else (
                     max(0.0, min(cap_l, before_w + w_add)) if w_add is not None else before_w
                 )
@@ -635,7 +637,7 @@ class PackStateTimeline:
                 idx += 1
 
         if cur_t < last_e:
-            end_l = _drain_to(cur_t, cur_l, last_e, default_rate_l_per_hr, on_trail_only=True)
+            end_l = _drain_to(cur_t, cur_l, last_e, default_rate_l_per_hr, on_trail_only=True, camp_rate=camp_rate_hr)
             nodes.append((last_e, end_l, end_l))
             cur_l = end_l
         nodes.append((last_e + 86400.0, cur_l, cur_l))
@@ -660,7 +662,7 @@ class PackStateTimeline:
 
     def evaluate_at(self, ts_sec: float) -> PackMassSnapshot:
         """Return ``PackMassSnapshot`` (base, food, trash, water) at Unix timestamp ``ts_sec``."""
-        base_lb = self.model.base_weight_lb + self.model.food_container_lb
+        base_lb = self.model.base_weight_lb + self.model.food_container_lb + (self.model.stove_fuel_start_g / G_PER_LB)
         food_lb = self._initial_food_lb
         trash_lb = 0.0
 
@@ -686,9 +688,4 @@ class PackStateTimeline:
                 base_lb = max(0.0, base_lb + val1)
 
         water_lb = self._water_liters_at(ts_sec) * LB_PER_L_WATER
-        return PackMassSnapshot(
-            base_weight_lb=round(base_lb, 4),
-            food_rem_lb=round(food_lb, 4),
-            trash_lb=round(trash_lb, 4),
-            water_lb=round(water_lb, 4),
-        )
+        return PackMassSnapshot(round(base_lb, 4), round(food_lb, 4), round(trash_lb, 4), round(water_lb, 4))
