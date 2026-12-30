@@ -125,7 +125,7 @@ trips/<slug>/
         └── Day02_01_descriptions.md
 ```
 
-*(Flat `descriptions/DayXX_YY_descriptions.md` and `descriptions/DayXX_summary.md` layouts are also discovered recursively, though grouping by `<YYYY-MM-DD>/` keeps 50–100+ file expeditions organized and matches `cairn unbundle --summaries` target paths in `trip_summary_input.md`.)*
+*(Complete starter templates for all three narrative tiers live in [`examples/Day01_01_descriptions.example.md`](../examples/Day01_01_descriptions.example.md), [`examples/Day01_summary.example.md`](../examples/Day01_summary.example.md), and [`examples/trip_summary.example.md`](../examples/trip_summary.example.md). Flat `descriptions/DayXX_YY_descriptions.md` and `descriptions/DayXX_summary.md` layouts are also discovered recursively, though grouping by `<YYYY-MM-DD>/` keeps 50–100+ file expeditions organized and matches `cairn unbundle --summaries` target paths in `trip_summary_input.md`.)*
 
 ### 3.1 Unit-by-Unit Initial Drafting (`descriptions/<YYYY-MM-DD>/DayXX_YY_descriptions.md`)
 

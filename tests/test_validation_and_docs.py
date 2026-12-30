@@ -20,7 +20,23 @@ from unittest.mock import patch
 from tests.helpers import REPO_ROOT, ensure_gpxpy_available, make_geotagged_jpg, run_cli_quiet, write_synthetic_gpx
 
 from cairn_log.config import load_config
-from cairn_log.core.descriptions import parse_description_file, validate_unit_description
+from cairn_log.core.bearings import parse_caption_bearings
+from cairn_log.core.descriptions import (
+    bundle_descriptions_text,
+    parse_description_file,
+    unbundle_descriptions_text,
+    validate_unbundled_description_entry,
+    validate_unit_description,
+)
+from cairn_log.core.summaries import (
+    bundle_existing_summaries_text,
+    parse_day_summary_file,
+    parse_trip_summary_file,
+    unbundle_summaries_text,
+    validate_day_summary,
+    validate_trip_summary,
+    validate_unbundled_summary_entry,
+)
 from cairn_log.core.energy_scenarios import run_scenario_comparison
 from cairn_log.core.field_notes import load_field_notes, resolve_day_field_notes
 from cairn_log.core.gpx_alignment import load_optional_waypoints
@@ -299,3 +315,49 @@ class TestValidationReadonlyAndPrompts(unittest.TestCase):
                 self.assertTrue(bool((u1_dir / "IMG_01.jpg").stat().st_mode & stat.S_IWRITE))
             finally:
                 os.chmod(u1_dir / "IMG_01.jpg", stat.S_IREAD | stat.S_IWRITE)
+
+    def test_narrative_example_templates_pass_strict_validation_bearings_and_bundling(self) -> None:
+        """Verify Day01_01_descriptions, Day01_summary, and trip_summary example templates pass strict checks."""
+        with tempfile.TemporaryDirectory() as tmp:
+            desc_root = Path(tmp) / "descriptions"
+            day_dir = desc_root / "2026-08-10"
+            day_dir.mkdir(parents=True)
+
+            u_dst = copy_writable(REPO_ROOT / "examples" / "Day01_01_descriptions.example.md", day_dir / "Day01_01_descriptions.md")
+            d_dst = copy_writable(REPO_ROOT / "examples" / "Day01_summary.example.md", day_dir / "Day01_summary.md")
+            t_dst = copy_writable(REPO_ROOT / "examples" / "trip_summary.example.md", desc_root / "trip_summary.md")
+
+            u_obj = parse_description_file(u_dst)
+            disk_fns = [entry.filename for entry in u_obj.media_entries]
+            self.assertEqual(len(disk_fns), 5)
+            u_errs, u_warns = validate_unit_description(
+                u_obj, disk_filenames=disk_fns, expected_date="2026-08-10", strict=True
+            )
+            self.assertEqual((u_errs, u_warns), ([], []))
+
+            # Verify Tier 2 caption bearings (single direction + panoramic sweep) parse cleanly from example captions
+            b1 = parse_caption_bearings(u_obj.media_entries[0].description)
+            b2 = parse_caption_bearings(u_obj.media_entries[1].description)
+            self.assertEqual(len(b1), 1)
+            self.assertAlmostEqual(b1[0].bearing_deg, 45.0, places=1)
+            self.assertEqual(len(b2), 1)
+            self.assertGreater(b2[0].sweep_deg, 36.0)
+
+            d_obj = parse_day_summary_file(d_dst)
+            d_errs, d_warns = validate_day_summary(d_obj, expected_date="2026-08-10", strict=True)
+            self.assertEqual((d_errs, d_warns), ([], []))
+
+            t_obj = parse_trip_summary_file(t_dst)
+            self.assertIsNotNone(t_obj)
+            if t_obj is not None:
+                t_errs, t_warns = validate_trip_summary(t_obj, strict=True)
+                self.assertEqual((t_errs, t_warns), ([], []))
+
+            # Verify bundle/unbundle round-trips on both unit and summary example templates
+            u_bundle = bundle_descriptions_text([u_dst], desc_root)
+            for rel_p, body in unbundle_descriptions_text(u_bundle):
+                validate_unbundled_description_entry(rel_p, body)
+            s_bundle, s_files = bundle_existing_summaries_text(desc_root)
+            self.assertEqual(len(s_files), 2)
+            for rel_p, body in unbundle_summaries_text(s_bundle):
+                validate_unbundled_summary_entry(rel_p, body)

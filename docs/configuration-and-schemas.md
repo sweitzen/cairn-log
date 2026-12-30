@@ -19,7 +19,7 @@ Canonical trip-scoped build stages writing artifacts under `trips/<slug>/output/
 cairn-log/
 ├── cairn.py                                  # Root CLI launcher (`python cairn.py <cmd>`)
 ├── config.yml                                # Tier 1 git-tracked generic defaults
-├── examples/                                 # 9 starter templates (*.example.yml, field_notes.example.md, waypoints.example.csv)
+├── examples/                                 # 12 starter templates (7 *.example.yml, 4 *.example.md, waypoints.example.csv)
 ├── shared/                                   # Gitignored personal/workstation resources
 │   ├── user.yml                              # Tier 2 workstation paths & personal timezone defaults
 │   ├── athlete_profile.yml                   # Physiological baseline for Mifflin-St Jeor BMR & Looney LCDA
@@ -94,7 +94,7 @@ To ensure archived trips on a NAS rebuild identically years later even if `share
 
 ## 3. Gitignored Workspace & Shared YAML Schemas
 
-Checked-in starter templates for all nine gitignored input files live in `examples/` and are validated automatically by `tests/test_architecture.py`:
+Checked-in starter templates for all twelve gitignored configuration, context, and narrative files live in `examples/` and are validated automatically by `tests/test_architecture.py`:
 
 - **`shared/user.yml` (`examples/user.example.yml`):** Partial `config.yml` overlay for workstation tool paths (`paths.exiftool_path`, `paths.ors_api_key_path`, `paths.credentials_path`, `paths.token_path`) and personal home timezone defaults.
 - **`shared/athlete_profile.yml` (`examples/athlete_profile.example.yml`):** Reusable physiological baseline consumed by Mifflin-St Jeor BMR, Looney LCDA load-ratio scaling, and Keytel heart-rate cross-checks (`body_weight_lb`, `height_in`, `age`, `sex`, optional `rmr_kcal_day` and `vo2_max`).
@@ -123,7 +123,7 @@ Checked-in starter templates for all nine gitignored input files live in `exampl
 
 Beyond YAML configuration, `cairn-log` parses five human- or LLM-authored Markdown and CSV file formats inside `trips/<slug>/`.
 
-### 4.1 Story Unit Descriptions (`trips/<slug>/descriptions/<YYYY-MM-DD>/DayXX_YY_descriptions.md`)
+### 4.1 Story Unit Descriptions (`trips/<slug>/descriptions/<YYYY-MM-DD>/DayXX_YY_descriptions.md` — Template: `examples/Day01_01_descriptions.example.md`)
 
 Consumed by `cairn tag`, `cairn maps`, `cairn journal`, `cairn bundle`/`unbundle`, `cairn status`, and `cairn units --summary-input`. Discovered recursively under `descriptions/` (accepting plural `DayXX_YY_descriptions.md` canonically as well as singular `DayXX_YY_description.md`).
 
@@ -160,7 +160,7 @@ Morning shade held along the upper limestone alcoves as the grade steepened abov
 - **How All 9 Frontmatter Fields Are Used:** `unit` binds the file to `output/<date>/DayXX_YY/`; `title` and `tags` embed into XMP/IPTC/EXIF/QuickTime metadata (`cairn tag`), title `DayXX_YY_map.jpg` (`cairn maps`), and headline the Story Unit card + tag filter chips in `cairn journal`; `date`, `location`, `trail_mile`, `elevation_ft`, and `time` populate Story Unit metadata headers in `cairn journal` (falling back to raw GPX interpolation and `waypoints.csv` `nearest_waypoint` only when omitted); `expected_count` enforces exact `## Media` item count parity.
 - **Accepted `## Media` Bullet Formats:** Either ``- **#01** (`filename.jpg`): Caption...`` (recommended) or ``1. `filename.jpg` — Caption...``. Every entry **must stay on a single unwrapped line** with backticks enclosing the exact media basename.
 
-### 4.2 Day Summaries (`trips/<slug>/descriptions/<YYYY-MM-DD>/DayXX_summary.md`)
+### 4.2 Day Summaries (`trips/<slug>/descriptions/<YYYY-MM-DD>/DayXX_summary.md` — Template: `examples/Day01_summary.example.md`)
 
 Consumed by `cairn tag --tag-overview-maps` (embedded into `output/<date>/_maps/DayXX_overview_map.jpg`), `cairn journal` (rendered at the top of each `Day X` chapter), `cairn status`, and `cairn bundle --summaries` / `cairn unbundle --summaries`.
 
@@ -184,7 +184,7 @@ tags:
 Nine-mile climb from valley spruce forest onto alpine benches above timberline, settling into camp before dusk.
 ```
 
-### 4.3 Trip Summary (`trips/<slug>/descriptions/trip_summary.md`)
+### 4.3 Trip Summary (`trips/<slug>/descriptions/trip_summary.md` — Template: `examples/trip_summary.example.md`)
 
 Consumed by `cairn journal` (rendered on the `Overview` landing chapter and OpenGraph metadata), `cairn tag` validation, `cairn status`, and `cairn bundle --summaries` / `cairn unbundle --summaries`.
 

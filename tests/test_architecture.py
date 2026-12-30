@@ -299,8 +299,23 @@ class TestArchitectureAndDrift(unittest.TestCase):
         self.assertNotIn("shared_weather_dir", disk_cfg["paths"])
         self.assertNotIn("shared_biometrics_dir", disk_cfg["paths"])
 
+        expected_examples = (
+            "Day01_01_descriptions.example.md",
+            "Day01_summary.example.md",
+            "athlete_profile.example.yml",
+            "field_notes.example.md",
+            "food_catalog.example.yml",
+            "fuel_log.example.yml",
+            "sources.example.yml",
+            "timezone_windows.example.yml",
+            "trip.example.yml",
+            "trip_summary.example.md",
+            "user.example.yml",
+            "waypoints.example.csv",
+        )
+        all_example_files = sorted(p.name for p in (REPO_ROOT / "examples").iterdir() if p.is_file())
+        self.assertEqual(tuple(all_example_files), expected_examples)
         example_files = sorted((REPO_ROOT / "examples").glob("*.example.yml"))
-        self.assertEqual(len(example_files), 7)
         for ex in example_files:
             parsed = load_yaml_file(ex)
             self.assertIsInstance(parsed, dict, f"Invalid YAML dict in {ex.name}")
@@ -349,6 +364,8 @@ class TestArchitectureAndDrift(unittest.TestCase):
                 re.search(rf"\]\((?:\./)?{re.escape(rel_doc)}(?:#[^)\s]+)?\)", readme_text),
                 f"Documentation guide {rel_doc} is not linked from README.md",
             )
+        for ex_name in expected_examples:
+            self.assertIn(f"](examples/{ex_name})", readme_text, f"examples/{ex_name} not linked in README.md")
 
         cli_doc_text = (REPO_ROOT / "docs" / "cli-reference.md").read_text(encoding="utf-8")
         cfg_doc_text = (REPO_ROOT / "docs" / "configuration-and-schemas.md").read_text(encoding="utf-8")

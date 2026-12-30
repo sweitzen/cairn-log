@@ -65,6 +65,9 @@ Starter templates for every gitignored shared and trip input file live in [`exam
 - [`examples/fuel_log.example.yml`](examples/fuel_log.example.yml) -> `trips/<slug>/fuel_log.yml`
 - [`examples/field_notes.example.md`](examples/field_notes.example.md) -> `trips/<slug>/field_notes.md`
 - [`examples/waypoints.example.csv`](examples/waypoints.example.csv) -> `trips/<slug>/waypoints.csv`
+- [`examples/Day01_01_descriptions.example.md`](examples/Day01_01_descriptions.example.md) -> `trips/<slug>/descriptions/<YYYY-MM-DD>/DayXX_YY_descriptions.md`
+- [`examples/Day01_summary.example.md`](examples/Day01_summary.example.md) -> `trips/<slug>/descriptions/<YYYY-MM-DD>/DayXX_summary.md`
+- [`examples/trip_summary.example.md`](examples/trip_summary.example.md) -> `trips/<slug>/descriptions/trip_summary.md`
 
 ## Quickstart
 
